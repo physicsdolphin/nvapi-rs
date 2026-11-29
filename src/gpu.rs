@@ -643,32 +643,47 @@ impl PhysicalGpu {
         use crate::sys::gpu::NV_GPU_VBIOS_IMAGE;
         use crate::sys::nvapi::NvVersion;
 
-        // 4 MiB buffer. The handler writes min(image_size, buffer_size) and
-        // reports the actual length — the old 1 MiB cap silently truncated
-        // modern ROMs (Blackwell flash ~1.9 MB, legacy+E0 chain ~1.1 MB) to
-        // a "core segment" illusion while Turing (~328 KB) fit and
-        // byte-verified clean. 4 MiB matches the RmLinuxVbiosOverride
-        // ceiling and every shipping flash size.
-        const BUF_CAP: usize = 4 * 1024 * 1024;
-        let mut buf = vec![0u8; BUF_CAP];
-        let mut image = NV_GPU_VBIOS_IMAGE {
-            // V2 stamp: handler compares the raw dword == 0x20010 (not the
-            // size|version<<16 formula), so stamp the literal.
-            version: NvVersion::with_version(0x20010),
-            size: BUF_CAP as u32,
-            pImage: buf.as_mut_ptr() as usize,
-        };
-        let st = unsafe { NvAPI_GPU_GetVbiosImage(self.0, &mut image) };
-        let () = crate::status_result(sys::Api::NvAPI_GPU_GetVbiosImage, st)?;
-        let actual = image.size as usize;
-        if actual > BUF_CAP {
-            return Err(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_GetVbiosImage,
-                crate::Status::Error,
-            ));
+        // Size ladder. Kernel-side handler behind escape 0x0700004F rejects
+        // oversized `size` fields with NVAPI_INSUFFICIENT_BUFFER even when
+        // the buffer exceeds the image (GA106: 4 MiB → -174 while nvflash
+        // reads 2,048,000 bytes) and silently truncates at the accepted cap
+        // (the Blackwell "core segment" observation). 1,024,000 is the
+        // known-good rung; 4 MiB stays first so any driver that accepts it
+        // gets the full image.
+        const INSUFFICIENT_CAP: usize = 1024000;
+        let mut last_err = None;
+        for cap in [4 * 1024 * 1024, INSUFFICIENT_CAP] {
+            let mut buf = vec![0u8; cap];
+            let mut image = NV_GPU_VBIOS_IMAGE {
+                // V2 stamp: handler compares the raw dword == 0x20010 (not
+                // the size|version<<16 formula), so stamp the literal.
+                version: NvVersion::with_version(0x20010),
+                size: cap as u32,
+                pImage: buf.as_mut_ptr() as usize,
+            };
+            let st = unsafe { NvAPI_GPU_GetVbiosImage(self.0, &mut image) };
+            match crate::status_result(sys::Api::NvAPI_GPU_GetVbiosImage, st) {
+                Ok(()) => {
+                    let actual = image.size as usize;
+                    if actual > cap {
+                        continue; // driver overfilled — guard, next rung
+                    }
+                    buf.truncate(actual);
+                    return Ok(buf);
+                }
+                Err(e) => {
+                    let insufficient = matches!(
+                        &e,
+                        crate::NvapiError { status: crate::Status::InsufficientBuffer, .. }
+                    );
+                    if !insufficient {
+                        return Err(e);
+                    }
+                    last_err = Some(e); // next rung
+                }
+            }
         }
-        buf.truncate(actual);
-        Ok(buf)
+        Err(last_err.expect("ladder non-empty"))
     }
 
     pub fn driver_model(&self) -> crate::NvapiResult<DriverModel> {
