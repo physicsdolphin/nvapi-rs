@@ -14,7 +14,7 @@
 //!
 //! Run: cargo test --release --test thermal_channel_probe -- --ignored --nocapture
 //! 默认 GET-only；T6/T6d 写臂需 NVOC_ALLOW_THERM_WRITE=1。
-
+#![cfg(windows)]
 #![allow(unused_must_use)]
 
 use nvapi::PhysicalGpu;
