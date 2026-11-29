@@ -8101,6 +8101,18 @@ impl PhysicalGpu {
         Ok(out)
     }
 
+    /// Non-Windows stub: the compact thermal-policy lane scans the loaded
+    /// `nvapi64_impl.dll` for a build-stable transport signature — Windows
+    /// only (kernel32 externs in the body). Linux/POSIX reports None.
+    #[cfg(not(windows))]
+    pub fn thermal_policy_compact_status(
+        &self,
+    ) -> crate::Result<Option<Vec<crate::thermal::CompactThermalPolicy>>> {
+        trace!("gpu.thermal_policy_compact_status()");
+        let _ = self;
+        Ok(None)
+    }
+
     /// Compact per-slot thermal-policy STATUS via the RM lane — the mVolt+
     /// 0.50.13 "Thermal limits" readout, live-verified on RTX 2070/621.01 and
     /// RTX 5060 Ti/621.24. NOT a QueryInterface surface: the transport is an
@@ -8115,6 +8127,7 @@ impl PhysicalGpu {
     /// (1440 B) at +56. Returns `Ok(None)` when nvapi64_impl.dll is not
     /// loaded (the shim loads it on the first QueryInterface — any prior
     /// NVAPI call primes it) or the signature scan finds no transport.
+    #[cfg(windows)]
     pub fn thermal_policy_compact_status(
         &self,
     ) -> crate::Result<Option<Vec<crate::thermal::CompactThermalPolicy>>> {
