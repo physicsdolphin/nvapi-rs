@@ -631,22 +631,25 @@ impl PhysicalGpu {
     }
 
     /// Reads the full VBIOS image via `NvAPI_GPU_GetVbiosImage` (0xFC13EE11).
-    /// Uses the V2 stamp (0x20010) with a 1 MiB buffer to capture the whole
-    /// image (typical VBIOS is 64–256 KiB). On legacy drivers (391.35) the
-    /// underlying RM escape 0x0700004F succeeds where the VFP-curve escape
-    /// 0x0700004A is kernel-unimplemented, so this is the viable path to the
-    /// V/F curve on old GPUs: read the image, then parse the BIT VoltageTable.
-    /// Returns the image bytes (actual length, not the full 1 MiB).
+    /// Uses the V2 stamp (0x20010) with a 4 MiB buffer. On legacy drivers
+    /// (391.35) the underlying RM escape 0x0700004F succeeds where the
+    /// VFP-curve escape 0x0700004A is kernel-unimplemented, so this is the
+    /// viable path to the V/F curve on old GPUs: read the image, then parse
+    /// the BIT VoltageTable. Returns the image bytes (actual length written
+    /// by the driver, not the full buffer).
     pub fn vbios_image(&self) -> crate::NvapiResult<Vec<u8>> {
         trace!("gpu.vbios_image()");
         use crate::sys::api::NvAPI_GPU_GetVbiosImage;
         use crate::sys::gpu::NV_GPU_VBIOS_IMAGE;
         use crate::sys::nvapi::NvVersion;
 
-        // 1 MiB buffer (V2 capacity). The handler truncates to actual size on
-        // output. Boxed because 1 MiB on the main thread stack risks overflow
-        // in debug builds (same hazard as the private VFP structs).
-        const BUF_CAP: usize = 1024000;
+        // 4 MiB buffer. The handler writes min(image_size, buffer_size) and
+        // reports the actual length — the old 1 MiB cap silently truncated
+        // modern ROMs (Blackwell flash ~1.9 MB, legacy+E0 chain ~1.1 MB) to
+        // a "core segment" illusion while Turing (~328 KB) fit and
+        // byte-verified clean. 4 MiB matches the RmLinuxVbiosOverride
+        // ceiling and every shipping flash size.
+        const BUF_CAP: usize = 4 * 1024 * 1024;
         let mut buf = vec![0u8; BUF_CAP];
         let mut image = NV_GPU_VBIOS_IMAGE {
             // V2 stamp: handler compares the raw dword == 0x20010 (not the
