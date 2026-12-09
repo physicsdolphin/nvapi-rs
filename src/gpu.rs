@@ -674,7 +674,10 @@ impl PhysicalGpu {
                 Err(e) => {
                     let insufficient = matches!(
                         &e,
-                        crate::NvapiError { status: crate::Status::InsufficientBuffer, .. }
+                        crate::NvapiError {
+                            status: crate::Status::InsufficientBuffer,
+                            ..
+                        }
                     );
                     if !insufficient {
                         return Err(e);
