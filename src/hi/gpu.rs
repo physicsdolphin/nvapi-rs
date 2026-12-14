@@ -2025,10 +2025,17 @@ impl Gpu {
         }
     }
 
-    /// PowerChannels control write (raw driver-unit value: mA on OCP
-    /// current channels, mW on the board-power row; any populated channel
-    /// identity, full RMW recipe inside). HIGH RISK — raising an OCP
-    /// ceiling disables a safety net.
+    /// PowerChannels control write keyed by the **unique info-table index**
+    /// (the bit position from [`Self::power_channel_policies`] /
+    /// `get-pwr-cur-info`; raw driver-unit value: mA on OCP current
+    /// channels, mW on the board-power row; full RMW recipe inside).
+    /// HIGH RISK — raising an OCP ceiling disables a safety net.
+    pub fn set_power_channel_index(&self, index: u32, value_raw: u32) -> crate::Result<u32> {
+        self.gpu.set_power_channel_index(index, value_raw)
+    }
+
+    /// Legacy identity-keyed write; refuses ambiguous `(policy_id, subtype)`
+    /// pairs (not unique on GB10) — use [`Self::set_power_channel_index`].
     pub fn set_power_channel_value(
         &self,
         policy_id: u32,

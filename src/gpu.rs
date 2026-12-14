@@ -3552,9 +3552,15 @@ impl PhysicalGpu {
         let all = self.power_channel_policies()?;
         let pick = |ids: &[(u32, u32)]| {
             ids.iter().find_map(|id| {
-                all.iter()
-                    .find(|c| (c.policy_id, c.subtype) == *id)
-                    .copied()
+                // identity must resolve to exactly one row — duplicate
+                // (policy_id, subtype) pairs exist (live GB10) and picking the
+                // first match would alias an arbitrary row.
+                let mut matches = all.iter().filter(|c| (c.policy_id, c.subtype) == *id);
+                let first = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                Some(*first)
             })
         };
         Ok((
@@ -3629,27 +3635,33 @@ impl PhysicalGpu {
         Ok((values, compact))
     }
 
-    /// Write one power-channel control value (raw driver unit: mA on OCP
-    /// current channels, mW on the board-power row; any identity the info
-    /// table populates) with the full RMW recipe mirroring xOCD's non-50
-    /// `SetPowerChannelLimit`: info (channel lookup + [min,max] clamp) →
-    /// mask-seeded GET control (stamp 0x0001_0A4C) → geometry-detect →
-    /// patch value, write mask = exactly `1<<index` → SET (0xAFFC2279) →
-    /// mask-seeded GET readback → SET-restore on mismatch. The xOCD hard
-    /// clamp 1000..=5001000 mA applies to the OCP current identities.
-    /// DANGEROUS protection-limit write — raising an OCP ceiling disables
-    /// a safety net; the caller owns the risk.
-    pub fn set_power_channel_value(
-        &self,
-        policy_id: u32,
-        subtype: u32,
-        value_raw: u32,
-    ) -> crate::Result<u32> {
-        trace!("gpu.set_power_channel_value(({policy_id},{subtype}), {value_raw} raw)");
+    /// Write one power-channel control value **by its unique info-table
+    /// index** (raw driver unit: mA on OCP current channels, mW on the
+    /// board-power row). The index is the info-mask bit position reported by
+    /// [`Self::power_channel_policies`] / `get-pwr-cur-info` and is the
+    /// unique key of the table: `(policy_id, subtype)` is NOT unique on every
+    /// platform (live GB10/GB20B 2026-12-15: `(19,8)` sits at bits 5 and 11
+    /// and `(19,9)` at 6 and 12 — the NVAPI info view omits the RM-side
+    /// domain field), so an identity lookup can silently hit the wrong row.
+    /// Applies the xOCD RMW recipe mirroring non-50 `SetPowerChannelLimit`:
+    /// info (index lookup + [min,max] clamp) → mask-seeded GET control
+    /// (stamp 0x0001_0A4C) → geometry-detect → patch value, write mask =
+    /// exactly `1<<index` → SET (0xAFFC2279) → mask-seeded GET readback →
+    /// SET-restore on mismatch. The xOCD hard clamp 1000..=5001000 mA
+    /// applies to the OCP current identities. DANGEROUS protection-limit
+    /// write — raising an OCP ceiling disables a safety net; the caller owns
+    /// the risk.
+    pub fn set_power_channel_index(&self, index: u32, value_raw: u32) -> crate::Result<u32> {
+        trace!("gpu.set_power_channel_index({index}, {value_raw} raw)");
         use power::undocumented::power_channels_info_v4;
 
+        let all = self.power_channel_policies()?;
+        let policy = all
+            .iter()
+            .find(|p| p.index == index)
+            .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
         if matches!(
-            (policy_id, subtype),
+            (policy.policy_id, policy.subtype),
             power_channels_info_v4::OCP_NVVDD
                 | power_channels_info_v4::OCP_MSVDD
                 | power_channels_info_v4::OCP_NVVDD_AMPERE
@@ -3660,15 +3672,32 @@ impl PhysicalGpu {
         {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
+        self.set_channel_raw_core(&all, index as usize, value_raw)
+    }
 
-        // resolve the row, then hand off to the shared compact write core.
+    /// Legacy identity-keyed write — refuses when `(policy_id, subtype)`
+    /// does not resolve to exactly ONE populated row (0 matches or ambiguous
+    /// duplicates such as GB10's `(19,8)`/`(19,9)` pairs both return
+    /// `ArgumentRange`). Prefer [`Self::set_power_channel_index`].
+    pub fn set_power_channel_value(
+        &self,
+        policy_id: u32,
+        subtype: u32,
+        value_raw: u32,
+    ) -> crate::Result<u32> {
+        trace!("gpu.set_power_channel_value(({policy_id},{subtype}), {value_raw} raw)");
         let all = self.power_channel_policies()?;
-        let index = all
+        let mut matches = all
             .iter()
-            .find(|p| (p.policy_id, p.subtype) == (policy_id, subtype))
-            .map(|p| p.index as usize)
-            .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-        self.set_channel_raw_core(&all, index, value_raw)
+            .filter(|p| (p.policy_id, p.subtype) == (policy_id, subtype));
+        let Some(first) = matches.next() else {
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        };
+        if matches.next().is_some() {
+            // Ambiguous identity — an index-keyed write is required.
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        }
+        self.set_power_channel_index(first.index, value_raw)
     }
 
     /// Shared compact-table write core for the 0x8B3E7343/0xAFFC2279 power
@@ -3677,7 +3706,7 @@ impl PhysicalGpu {
     /// patch `value_raw` at entry `index`, write mask = exactly `1<<index` →
     /// SET → mask-seeded GET readback → SET-restore on mismatch. This is the
     /// single write path for BOTH the OCP/board rows
-    /// ([`Self::set_power_channel_value`]) and the TGP slider
+    /// ([`Self::set_power_channel_index`]) and the TGP slider
     /// ([`Self::set_tgp_watt`]) — the compact view is the more widely
     /// accepted stamp (R465+), where the wide 0x12720 view is 538+ only.
     ///
