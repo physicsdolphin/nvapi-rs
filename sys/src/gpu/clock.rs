@@ -1688,7 +1688,7 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT_V1(1) = 0xC }
 
-    /// V3 batch MEASURE_FREQ (magic 196984 = 0x30038; IDA sub_18021DC90
+    /// V3 batch MEASURE_FREQ (magic 196984 = 0x30178; IDA sub_18021DC90
     /// V3 arm + disasm @0x18021DF03). One RM round-trip measures MANY
     /// domains: header 16B (magic@+0, count u8@+11), then `count` packed
     /// 24B entries from +16. Per entry the counter/timestamp qwords are
@@ -1728,9 +1728,10 @@ pub mod undocumented {
         }
     }
 
-    // NOTE: no `= size` assert here — the magic's 0x38 is the DRIVER's
-    // baseline size (header + 1 entry); the actual struct is sized for 32
-    // entries and the handler validates only the magic dword.
+    // NOTE: no `= size` assert here — the struct is the V3 15-entry geometry
+    // (0x178 = 16B header + 15 × 24B); the handler validates only the magic
+    // dword, so the size literal is the version+size stamp, not a layout
+    // assertion.
     nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3 NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_V3(3) = 0x178 }
 
     impl NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_V3 {
@@ -1738,7 +1739,12 @@ pub mod undocumented {
             if i >= clk_measure_v3::MAX_ENTRIES {
                 return None;
             }
-            let off = clk_measure_v3::ENTRIES + clk_measure_v3::STRIDE * i + field_off - 4;
+            // `entries` already begins at absolute +ENTRIES (16), so the
+            // slice-relative index is STRIDE*i + field_off. (The historical
+            // `+ ENTRIES - 4` put every write/read 12 bytes past the driver's
+            // entry layout: the driver saw domain 0 in every slot and the
+            // requested domain indices landed in the counter seeds.)
+            let off = clk_measure_v3::STRIDE * i + field_off;
             let end = off.checked_add(len)?;
             if end <= self.entries.len() {
                 Some(off)
@@ -1784,6 +1790,64 @@ pub mod undocumented {
             let e = self.ent_off(i, clk_measure_v3::EXTRA, 4)?;
             let extra = u32::from_le_bytes(self.entries[e..e + 4].try_into().ok()?);
             Some((counter, ts, extra))
+        }
+    }
+
+    #[cfg(test)]
+    mod clk_measure_v3_tests {
+        use super::*;
+
+        /// V3 absolute geometry: version@0, header@4..16 (count u8@+11),
+        /// entries@16 with a 24B stride. The old slice-relative `ent_off`
+        /// subtracted 4 instead of 16 and silently shifted every field by
+        /// 12 bytes, so the driver saw domain 0 in every entry and the
+        /// requested domain indices landed in the counter seeds.
+        #[test]
+        fn entry_offsets_match_the_driver_layout() {
+            assert_eq!(
+                core::mem::size_of::<NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3>(),
+                0x178
+            );
+            let mut m = NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3::default();
+            assert_eq!(m.version.version(), 3);
+            assert_eq!(m.version.size(), 0x178);
+            m.set_count(2);
+            assert_eq!(m.count(), 2);
+            assert_eq!(m.header[clk_measure_v3::COUNT - 4], 2);
+
+            m.set_entry(0, 0, 0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00)
+                .unwrap();
+            // entry 0: domain@+16, extra@+20, counter@+24, timestamp@+32
+            assert_eq!(m.entries[clk_measure_v3::DOMAIN], 0);
+            assert_eq!(
+                &m.entries[clk_measure_v3::COUNTER..clk_measure_v3::COUNTER + 8],
+                &0x1122_3344_5566_7788u64.to_le_bytes()
+            );
+            assert_eq!(
+                &m.entries[clk_measure_v3::TIMESTAMP..clk_measure_v3::TIMESTAMP + 8],
+                &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes()
+            );
+
+            m.set_entry(1, 7, 1, 2).unwrap();
+            let entry1 = clk_measure_v3::STRIDE;
+            assert_eq!(m.entries[entry1 + clk_measure_v3::DOMAIN], 7);
+            assert_eq!(
+                &m.entries[entry1 + clk_measure_v3::COUNTER..entry1 + clk_measure_v3::COUNTER + 8],
+                &1u64.to_le_bytes()
+            );
+            assert_eq!(
+                &m.entries
+                    [entry1 + clk_measure_v3::TIMESTAMP..entry1 + clk_measure_v3::TIMESTAMP + 8],
+                &2u64.to_le_bytes()
+            );
+
+            m.entries[clk_measure_v3::EXTRA..clk_measure_v3::EXTRA + 4]
+                .copy_from_slice(&5u32.to_le_bytes());
+            assert_eq!(
+                m.entry(0),
+                Some((0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00, 5))
+            );
+            assert_eq!(m.entry(clk_measure_v3::MAX_ENTRIES), None);
         }
     }
 

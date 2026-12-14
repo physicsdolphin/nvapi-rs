@@ -2602,16 +2602,24 @@ impl PhysicalGpu {
     }
 
     /// Batch physical clocks for many domains in ONE RM round-trip family —
-    /// the V3 MEASURE_FREQ (magic 0x30038): up to 32 packed 24B entries,
-    /// each carrying its own {counter, timestamp} seed. Two calls ~50 ms
-    /// apart give every domain's Δcounter/Δtimestamp × 1e9 Hz. Falls back
+    /// the V3 MEASURE_FREQ (magic 0x30178): 15 packed 24B entries, each
+    /// carrying its own {counter, timestamp} seed. Two calls ~50 ms apart
+    /// give every domain's Δcounter/Δtimestamp × 1e9 Hz. Falls back
     /// per-domain to the V1/V2 single measure when the driver rejects the
     /// batch form (Pascal observed).
+    ///
+    /// `allow_batch` must be false on generations whose V3 handler is not
+    /// live-verified (pre-Ada; notably the ServerTuringTesla GRID stack,
+    /// where an unsupported multi-entry batch stalls the clock-measurement
+    /// path and marks the GPU lost — live T10 ERR!). The caller owns that
+    /// generation gate (see `GpuType::supports_clk_measure_batch`); the
+    /// per-domain V1/V2 path is the safe fallback (live: T10 gpc reads).
     pub fn clk_domain_freqs_batch(
         &self,
         domains: &[u32],
+        allow_batch: bool,
     ) -> crate::Result<Vec<crate::clock::ClockDomainFreq>> {
-        trace!("gpu.clk_domain_freqs_batch({domains:?})");
+        trace!("gpu.clk_domain_freqs_batch({domains:?}, allow_batch={allow_batch})");
         use crate::sys::api::NvAPI_GPU_ClockCounterMeasureAvgFreq;
         use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3;
 
@@ -2626,7 +2634,7 @@ impl PhysicalGpu {
             gpu: sys::handles::NvPhysicalGpuHandle,
             domains: &[u32],
         ) -> crate::Result<NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3> {
-            // stamp V3 magic 0x30038 (version 3, size 0x38)
+            // stamp V3 magic 0x30178 (version 3, size 0x178 = 15 entries)
             let mut m = NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3 {
                 version: sys::api::NvVersion::new(0x178, 3),
                 ..Default::default()
@@ -2657,40 +2665,48 @@ impl PhysicalGpu {
                 .collect())
         };
 
-        match sample(&domains[..n]) {
-            // KNOWN OPEN ISSUE: on R610.74 the V3 call SUCCEEDS but returns
-            // a frozen snapshot — the per-entry outputs don't advance
-            // between samples (even with RMW seeding), so Δcounter/Δt is
-            // always 0. Detect that and fall back per-domain.
-            Ok(deltas) if deltas.iter().any(|&(dc, _)| dc > 0) => Ok(deltas
-                .iter()
-                .zip(&domains[..n])
-                .map(|(&(dc, dt), &bit)| {
-                    let freq_hz = if dt > 0 {
-                        (dc as f64 / dt as f64) * 1e9
-                    } else {
-                        0.0
-                    };
-                    crate::clock::ClockDomainFreq {
-                        domain: crate::clock::ClockDomainId::try_from(bit as i32)
-                            .unwrap_or(crate::clock::ClockDomainId::Gpc),
-                        freq_mhz: freq_hz / 1e6,
-                    }
-                })
-                .collect()),
-            // batch rejected OR frozen — fall back per-domain to V1/V2,
-            // skipping domains the driver refuses (e.g. Disp type 0x02,
-            // Pascal's RM-rejected gpc/xbar) instead of failing the set
-            _ => {
-                let mut out = Vec::new();
-                for &bit in &domains[..n] {
-                    if let Ok(f) = self.clk_domain_freq(bit) {
-                        out.push(f);
-                    }
+        if allow_batch {
+            match sample(&domains[..n]) {
+                // KNOWN OPEN ISSUE: on R610.74 the V3 call SUCCEEDS but
+                // returns a frozen snapshot — the per-entry outputs don't
+                // advance between samples (even with RMW seeding), so
+                // Δcounter/Δt is always 0. Detect that and fall back
+                // per-domain. (The historical -12 entry-offset bug is fixed;
+                // re-test whether the frozen verdict still reproduces on a
+                // driver where V3 is live before trusting this path.)
+                Ok(deltas) if deltas.iter().any(|&(dc, _)| dc > 0) => {
+                    return Ok(deltas
+                        .iter()
+                        .zip(&domains[..n])
+                        .map(|(&(dc, dt), &bit)| {
+                            let freq_hz = if dt > 0 {
+                                (dc as f64 / dt as f64) * 1e9
+                            } else {
+                                0.0
+                            };
+                            crate::clock::ClockDomainFreq {
+                                domain: crate::clock::ClockDomainId::try_from(bit as i32)
+                                    .unwrap_or(crate::clock::ClockDomainId::Gpc),
+                                freq_mhz: freq_hz / 1e6,
+                            }
+                        })
+                        .collect());
                 }
-                Ok(out)
+                // batch rejected OR frozen — fall through to per-domain
+                _ => {}
             }
         }
+        // Per-domain V1/V2 fallback, skipping domains the driver refuses
+        // (e.g. Disp type 0x02, Pascal's RM-rejected gpc/xbar) instead of
+        // failing the set. This is also the only path on pre-Ada GPUs
+        // (allow_batch == false).
+        let mut out = Vec::new();
+        for &bit in &domains[..n] {
+            if let Ok(f) = self.clk_domain_freq(bit) {
+                out.push(f);
+            }
+        }
+        Ok(out)
     }
 
     /// Write a signed kHz offset into one clock-domain's control record and
