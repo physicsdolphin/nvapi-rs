@@ -2287,6 +2287,31 @@ impl PhysicalGpu {
     // commands wrapped via private NVAPI IDs (escape 0x07000049). All GET paths
     // live-verified on Ada 4060 Laptop / R575.74.
 
+    /// GB10 / GB20B (Grace-Blackwell SoC) — integrated GPU whose GSP/PMU
+    /// halts on the counter-based ClockClient MEASURE path (RM 0x20809018;
+    /// live 2026-12-14: Xid 62 "PMU halted" → NV_ERR_RESET_REQUIRED, GPU
+    /// unrecoverable until host reboot). The `GB20B` short name is the
+    /// primary marker; the `GB10` product name covers drivers that report a
+    /// different short name.
+    fn is_gb10_soc(&self) -> bool {
+        if self
+            .short_name()
+            .ok()
+            .is_some_and(|s| s.eq_ignore_ascii_case("GB20B"))
+        {
+            return true;
+        }
+        self.full_name().ok().is_some_and(|n| n.contains("GB10"))
+    }
+
+    /// True when the counter-based MEASURE family must be avoided on this
+    /// GPU. Scoped to the V3 batch + single-domain counter paths only;
+    /// `NVOC_GB10_ALLOW_COUNTER_MEASURE=1` re-enables them for deliberate
+    /// post-reboot bisection (live: they halt the GB10 PMU).
+    fn gb10_counter_measure_blocked(&self) -> bool {
+        self.is_gb10_soc() && std::env::var_os("NVOC_GB10_ALLOW_COUNTER_MEASURE").is_none()
+    }
+
     /// Controllable clock-domain block from the private ClockClient
     /// GetControl (RM 0x2080901b, ID 0xF58938F5). Returns the controllable
     /// mask + per-domain type/range/offset entries. The article's XBAR
@@ -2306,12 +2331,16 @@ impl PhysicalGpu {
         // (record type != 0). Mask acceptance is capped by the driver: on
         // Ada/R610 bits 0..=9 are individually addressable (0x3FF accepted,
         // records at bits 8=Pclk0/9=Pclk1 are real, type 0x0A) and any bit
-        // >= 10 makes V2 reject the whole call — so seed 0x3FF first and fall
-        // back to the historical 0xFF if the driver refuses the wider mask.
-        // u32::MAX is rejected outright. The acceptance cap is NOT
-        // monotonic by generation (live 2026-08-31): GTX16 also accepts
-        // 0x3FF (10 records, MSD + bits 8/9 present) while the newer
-        // RTX20/Ampere30 stop at 8 records (0x3FF falls back to 0xFF).
+        // >= 10 makes V2 reject the whole call. GB10/GB20B is stricter: the
+        // historical 0x3FF AND 0xFF seeds are rejected outright (RM
+        // NV_ERR_INVALID_DATA 0x25) even though bits 0..=4 are individually
+        // valid, because the call is all-or-nothing — so try 0x3FF then
+        // 0xFF and, if both fail, discover the accepted set one bit at a
+        // time and retry with the union (live GB10: 0x1F). u32::MAX is
+        // rejected outright. The acceptance cap is NOT monotonic by
+        // generation (live 2026-08-31): GTX16 also accepts 0x3FF (10
+        // records, MSD + bits 8/9 present) while the newer RTX20/Ampere30
+        // stop at 8 records (0x3FF falls back to 0xFF).
         //
         // V2 (magic 0x261A4, 24996B) is preferred: it marshals value dwords
         // for the type-0x0A records modern drivers report; V1 only fills
@@ -2320,16 +2349,34 @@ impl PhysicalGpu {
         let probe_mask = std::env::var("NVOC_CLK_MASK_SEED")
             .ok()
             .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-        let seeded = probe_mask
+        // Reset the buffer before every probe: a rejected attempt must not
+        // leave its mask behind to leak into the next seed. Probe failures
+        // are expected here, so they use the raw status and do NOT populate
+        // the process-wide last-error ledger the CLI renders.
+        let try_mask = |v2: &mut NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2, mask: u32| -> bool {
+            *v2 = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
+            v2.set_mask(mask);
+            let st =
+                unsafe { NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(v2).cast()) };
+            matches!(sys::Status::from_raw(st), Ok(sys::Status::Ok))
+        };
+        let seeds = probe_mask
             .map(|m| vec![m])
             .unwrap_or_else(|| vec![0x3FF, 0xFF]);
-        let seeded_ok = seeded.iter().any(|&m| {
-            v2.set_mask(m);
-            let st = unsafe {
-                NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut v2).cast())
-            };
-            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st).is_ok()
-        });
+        let mut seeded_ok = seeds.into_iter().any(|m| try_mask(&mut v2, m));
+        if !seeded_ok {
+            // Per-bit discovery: find the bits this platform accepts, then
+            // retry GET_CONTROL with exactly that union.
+            let mut accepted = 0u32;
+            for bit in 0..32u32 {
+                if try_mask(&mut v2, 1u32 << bit) {
+                    accepted |= 1u32 << bit;
+                }
+            }
+            if accepted != 0 {
+                seeded_ok = try_mask(&mut v2, accepted);
+            }
+        }
         if seeded_ok {
             let mask = v2.controllable_mask();
             let entries = (0..32u32)
@@ -2411,6 +2458,15 @@ impl PhysicalGpu {
     /// sequential domain INDEX (GPC=0, XBAR=1, SYS=2, MCLK=4).
     pub fn clk_domain_freq(&self, domain_bit: u32) -> crate::Result<crate::clock::ClockDomainFreq> {
         trace!("gpu.clk_domain_freq({domain_bit})");
+        if self.gb10_counter_measure_blocked() {
+            // RM 0x20809018 halts the GB10 PMU (live Xid 62) — the direct
+            // MEASURE path (clk_domain_freq_direct / freqs_direct) is the
+            // supported substitute. Env override exists for bisection only.
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockCounterMeasureAvgFreq,
+                Status::NotSupported,
+            )));
+        }
         use crate::sys::api::NvAPI_GPU_ClockCounterMeasureAvgFreq;
         use clock::undocumented::{
             NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE, NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE2,
@@ -2476,6 +2532,13 @@ impl PhysicalGpu {
         domain_bit: u32,
     ) -> crate::Result<crate::clock::ClockDomainFreqDetail> {
         trace!("gpu.clk_domain_freq_detail({domain_bit})");
+        if self.gb10_counter_measure_blocked() {
+            // Same GB10 PMU hazard as clk_domain_freq.
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockCounterMeasureAvgFreq,
+                Status::NotSupported,
+            )));
+        }
         use crate::sys::api::NvAPI_GPU_ClockCounterMeasureAvgFreq;
         use clock::undocumented::{
             NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE, NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE2,
@@ -2601,6 +2664,39 @@ impl PhysicalGpu {
         })
     }
 
+    /// Direct (non-counter) physical clocks for several domains — the
+    /// GB10-safe replacement for the counter-based batch. One RM round-trip
+    /// per domain (MEASURE_FREQ direct, RM 0x20809006) instead of the
+    /// counter path's RM 0x20809018, which halts the GB10 PMU. Domains the
+    /// driver refuses or reports as 0 kHz are skipped (the same contract as
+    /// the per-domain fallback in [`clk_domain_freqs_batch`]).
+    ///
+    /// `NVOC_GB10_DISABLE_DIRECT_MEASURE=1` also suppresses this path (kill
+    /// switch for the post-reboot bisection: if RM 0x20809006 turns out to
+    /// be fatal on GB10 too, dashboard fabric-clock fill degrades to
+    /// GetAllClocks-only without a rebuild).
+    pub fn clk_domain_freqs_direct(
+        &self,
+        domains: &[u32],
+    ) -> crate::Result<Vec<crate::clock::ClockDomainFreq>> {
+        trace!("gpu.clk_domain_freqs_direct({domains:?})");
+        if self.is_gb10_soc() && std::env::var_os("NVOC_GB10_DISABLE_DIRECT_MEASURE").is_some() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for &bit in domains {
+            if let Ok(d) = self.clk_domain_freq_direct(bit) {
+                if d.freq_khz > 0 {
+                    out.push(crate::clock::ClockDomainFreq {
+                        domain: d.domain,
+                        freq_mhz: d.freq_khz as f64 / 1000.0,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch physical clocks for many domains in ONE RM round-trip family —
     /// the V3 MEASURE_FREQ (magic 0x30178): 15 packed 24B entries, each
     /// carrying its own {counter, timestamp} seed. Two calls ~50 ms apart
@@ -2614,6 +2710,9 @@ impl PhysicalGpu {
     /// path and marks the GPU lost — live T10 ERR!). The caller owns that
     /// generation gate (see `GpuType::supports_clk_measure_batch`); the
     /// per-domain V1/V2 path is the safe fallback (live: T10 gpc reads).
+    ///
+    /// GB10/GB20B bypasses the whole counter family (V3 and V1/V2) for
+    /// [`clk_domain_freqs_direct`] — RM 0x20809018 halts its PMU.
     pub fn clk_domain_freqs_batch(
         &self,
         domains: &[u32],
@@ -2625,6 +2724,11 @@ impl PhysicalGpu {
 
         if domains.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.gb10_counter_measure_blocked() {
+            // GB10: never touch the V3/V1/V2 counter handlers — redirect the
+            // whole batch to the direct MEASURE path.
+            return self.clk_domain_freqs_direct(domains);
         }
         let n = domains
             .len()
@@ -2737,6 +2841,16 @@ impl PhysicalGpu {
         trace!(
             "gpu.set_clk_domain_offset({domain_bit}, {offset_kHz}, slot={slot}, temporary={temporary})"
         );
+        if self.is_gb10_soc() {
+            // GB10/GB20B: the ClockDomains control family is not verified on
+            // this SoC and its PMU is fragile (zero-Xid halt on the sibling
+            // MEASURE path) — refuse the write unconditionally. There is no
+            // env override: write safety is not a bisection variable.
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkDomainsSetControl,
+                Status::NotSupported,
+            )));
+        }
         use crate::sys::api::{
             NvAPI_GPU_ClockClkDomainsGetControl, NvAPI_GPU_ClockClkDomainsSetControl,
         };
