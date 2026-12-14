@@ -1403,14 +1403,18 @@ impl Gpu {
     }
 
     /// Batch physical clocks for many domains via the V3 MEASURE_FREQ
-    /// (magic 0x30038) — one RM round-trip per sample instead of one per
+    /// (magic 0x30178) — one RM round-trip per sample instead of one per
     /// domain. Per-domain V1/V2 fallback when the driver rejects the batch
-    /// form. `Ok(None)` where the family is absent.
+    /// form. `allow_batch` is the caller's generation gate (see
+    /// [`crate::ClockDomainFreq`] consumers; pre-Ada/GRID branches must pass
+    /// false — an unsupported V3 batch stalls RM and marks the GPU lost).
+    /// `Ok(None)` where the family is absent.
     pub fn clk_domain_freqs_batch(
         &self,
         domains: &[u32],
+        allow_batch: bool,
     ) -> crate::Result<Option<Vec<crate::ClockDomainFreq>>> {
-        match self.gpu.clk_domain_freqs_batch(domains) {
+        match self.gpu.clk_domain_freqs_batch(domains, allow_batch) {
             Ok(v) => Ok(Some(v)),
             Err(crate::Error::Nvapi(e))
                 if matches!(
