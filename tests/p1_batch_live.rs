@@ -159,7 +159,7 @@ fn p1_batch_live_dump() {
     }
 
     // ---------------- ClkDomainFreqsEnum (P1, MHz) ----------------
-    println!("\n########## 0x40BDDDB36 ClockClkDomainFreqsEnum (P1, MHz) ##########");
+    println!("\n########## 0x40BDDB36 ClockClkDomainFreqsEnum (P1, MHz) ##########");
     for sel in 0u8..8 {
         match gpu.clk_domain_freqs_enum(sel) {
             Ok(fe) => {

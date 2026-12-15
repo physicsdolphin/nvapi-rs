@@ -291,7 +291,7 @@ pub mod driver_v1 {
     #[derive(Copy, Clone, Debug, Default)]
     #[repr(C)]
     pub struct NV_I2C_INFO_DRIVER_V3 {
-        /// Must stamp exactly `0x30060` (V3 | 96).
+        /// Must stamp exactly `0x30040` (V3, 64-byte record).
         pub version: u32,
         /// +0x04. DDC routing needs this nonzero (DDC without mask = -5).
         pub display_mask: u32,

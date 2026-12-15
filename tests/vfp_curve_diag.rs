@@ -159,7 +159,7 @@ fn private_control_probe() {
     }
 }
 
-/// Probe NvAPI_GPU_GetVbiosImage (0xFC13EE11) — does escape 0x0700004F
+/// Probe NvAPI_GPU_GetVbiosImage (0xFC13EE11) — does escape 0x0700003E
 /// succeed on 391.35 where the VFP escape 0x0700004A is kernel-unimplemented?
 /// Both V1 (0x10008, 64 KiB) and V2 (0x20010, 1 MiB) stamps, plus the
 /// size-query mode (size=0).

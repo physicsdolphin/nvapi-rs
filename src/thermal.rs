@@ -1228,6 +1228,22 @@ mod thermal_tier_tests {
     use super::*;
 
     #[test]
+    fn thermal_policy_status_v3_decodes_policy_id_zero() {
+        use thermal::undocumented::*;
+        let mut raw = NV_GPU_CLIENT_THERMAL_POLICY_STATUS_V3::default();
+        raw.temp_limit_C = 83 * 256;
+        raw.remove_tdp_limit = false.into();
+        // Default policy_id is 0 = Unspecified (live 621.40 AD107 status
+        // table entry 0); conversion must not fail the whole vector.
+        let limit: ThermalLimit = raw.convert_raw().expect("policy_id 0 must decode");
+        assert_eq!(limit.policy, ThermalPolicyId::Unspecified);
+        assert_eq!(limit.value.0, 83 << 8);
+        assert_eq!(limit.value.get(), 83);
+        let roundtrip = limit.to_raw();
+        assert_eq!(roundtrip.policy_id, raw.policy_id);
+    }
+
+    #[test]
     fn cooler_settings_to_raw_manual_bit0_mapping() {
         let policies = [
             CoolerPolicy::None,

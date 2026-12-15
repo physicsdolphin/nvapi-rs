@@ -132,7 +132,7 @@ fn vbios_status_string_enum_sweep() {
         let s = String::from_utf8_lossy(&buf[4..])
             .trim_end_matches('\0')
             .to_string();
-        if st == 0 && !s.is_empty() && s != "Unexpected value" {
+        if st == 0 && !s.is_empty() && !s.trim_end().eq("Unexpected value") {
             eprintln!("code={code:3}  {s:?}");
         }
     }

@@ -772,10 +772,12 @@ NvAPI_GPU_ClockClientClkVfPointsGetStatus = 0x21537ad4, // aka NVAPI_ID_VFP_CURV
 NvAPI_GPU_PerfClientLimitsGetStatus = 0xe440b867, // aka NVAPI_ID_CURVE_GET / NvAPI_GPU_GetClockBoostLock
 NvAPI_GPU_PerfClientLimitsSetStatus = 0x39442cfb, // aka NVAPI_ID_CURVE_SET / NvAPI_GPU_SetClockBoostLock
 NvAPI_GPU_ClientVoltRailsGetControl = 0x9df23ca1, // aka NVAPI_ID_VOLTBOOST_GET / NvAPI_{DLL,GPU}_GetCoreVoltageBoostPercent
-// NOTE (melonVolt RE): the impl hard-validates version 0x10048 (V1, 72 B) and internally
-// walks the FULL V2 path (rail builder 0x2C73AFDC + getter 0xA3070DB0 with 6220/2760-byte
-// private structs) — but only surfaces ONE byte back (ctrl byte @+8 -> user struct @+4).
-// The per-rail offset object is only reachable via the private VoltVoltRails family.
+// NOTE (melonVolt RE + 621.40 handler check): GetControl/SetControl handlers
+// 0x1801CB810 / 0x1801CC330 hard-validate version 0x10028 (V1, 40 B) and the
+// getter internally walks the FULL V2 path (rail builder 0x2C73AFDC + getter
+// 0xA3070DB0 with 6220/2760-byte private structs) — but only surfaces ONE byte
+// back (ctrl byte @+8 -> user struct @+4). The per-rail offset object is only
+// reachable via the private VoltVoltRails family.
 NvAPI_GPU_ClientVoltRailsSetControl = 0xb9306d9b, // aka NVAPI_ID_VOLTBOOST_SET / NvAPI_{DLL,GPU}_SetCoreVoltageBoostPercent
 
 NvAPI_GPU_ClientFanArbitersGetControl = 0x600f612e,

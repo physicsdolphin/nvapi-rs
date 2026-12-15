@@ -45,9 +45,18 @@ fn with_session<T>(
     }
 }
 
-/// Read the global frame rate limiter fps cap; `None` when unset/failed
-/// (AB-faithful: the ref implementation returns 0 on any GetSetting error).
-pub fn framerate_limit() -> crate::Result<Option<u32>> {
+/// Result of reading the legacy DRS framerate-limit setting without
+/// collapsing a refusal into `fps: None`. `status_code == 0` means GetSetting
+/// answered; `-160` (`NVAPI_SETTING_NOT_FOUND`) is the 621.40 blacklist
+/// response for `0x10834FEE` (table 1 index 96 flag 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramerateLimitProbe {
+    pub status_code: i32,
+    pub fps: Option<u32>,
+}
+
+/// Read the legacy framerate-limit setting plus the raw GetSetting status.
+pub fn framerate_limit_probe() -> crate::Result<FramerateLimitProbe> {
     with_session(|session, profile| {
         let mut setting = NV_DRS_SETTING::default();
         let status = unsafe {
@@ -58,12 +67,27 @@ pub fn framerate_limit() -> crate::Result<Option<u32>> {
                 core::ptr::from_mut(&mut setting).cast(),
             )
         };
-        if raw_status_result(status).is_err() {
-            return Ok(None);
+        match raw_status_result(status) {
+            Ok(()) => {
+                let fps = setting.value & !FRAME_RATE_LIMIT_FLAG;
+                Ok(FramerateLimitProbe {
+                    status_code: 0,
+                    fps: (fps != 0).then_some(fps),
+                })
+            }
+            Err(st) => Ok(FramerateLimitProbe {
+                status_code: st.raw(),
+                fps: None,
+            }),
         }
-        let fps = setting.value & !FRAME_RATE_LIMIT_FLAG;
-        Ok(if fps == 0 { None } else { Some(fps) })
     })
+}
+
+/// Read the global frame rate limiter fps cap; `None` when unset/failed
+/// (AB-faithful: the ref implementation returns 0 on any GetSetting error).
+/// Use [`framerate_limit_probe`] for the raw status code.
+pub fn framerate_limit() -> crate::Result<Option<u32>> {
+    Ok(framerate_limit_probe()?.fps)
 }
 
 /// Set the global frame rate limiter to `Some(fps)` fps, or clear it with
@@ -132,24 +156,13 @@ mod tests {
 /// when GetSetting answers). False on branches where SetSetting would fail
 /// with `NVAPI_SETTING_NOT_FOUND` (-160).
 pub fn framerate_limit_supported() -> crate::Result<bool> {
-    with_session(|session, profile| {
-        let mut setting = NV_DRS_SETTING::default();
-        let status = unsafe {
-            api::NvAPI_DRS_GetSetting(
-                session,
-                profile,
-                FRAME_RATE_LIMIT_SETTING_ID,
-                core::ptr::from_mut(&mut setting).cast(),
-            )
-        };
-        Ok(raw_status_result(status).is_ok())
-    })
+    Ok(framerate_limit_probe()?.status_code == 0)
 }
 
 #[cfg(test)]
 mod i2c_stamp_tests {
     /// The live R610 nvapi64_impl handler gates the I2C Ex family on exactly
-    /// {0x10030, 0x20038, 0x30040} — our 64-byte V3 form must stamp 0x30060.
+    /// {0x10030, 0x20038, 0x30040} — our 64-byte V3 form must stamp 0x30040.
     #[test]
     fn driver_v3_stamp_matches_live_gate() {
         use crate::sys::i2c::driver_v1::*;

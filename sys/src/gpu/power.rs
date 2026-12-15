@@ -919,14 +919,16 @@ pub mod undocumented {
         }
     }
 
-    // IDA R610.74 (both System32 nvamsi and the impl SKU): the GetStatus
-    // handler accepts EXACTLY {0x11C28, 0x21C28, 0x35B0C} and the
-    // GetControl/SetControl handlers accept {0x12420, 0x12421, 0x22420,
-    // 0x22421} — the legacy 0x10434/1076B magics that third-party tools
-    // (aiup/LACT, pre-R610 drivers) use are REJECTED with -9 here, and
-    // there is NO GPU-arch dispatch inside these handlers: the 0x1C28
-    // status and 0x2420 control layouts are driver-version-fixed and
-    // marshaled verbatim to RM (escape 0x07000049, cmds 0x2080902A/C/D).
+    // 621.40 handlers (0x18020ADA0 GetStatus / 0x180209AF0 GetControl /
+    // 0x18020BA20 SetControl): GetStatus accepts EXACTLY {0x11C28, 0x21C28,
+    // 0x35B0C}; GetControl and SetControl gate on
+    // ((stamp - 0x12420) & 0xFFFEFFFF) == 0, i.e. EXACTLY {0x12420, 0x22420}
+    // (0x12421/0x22421 are rejected -9). There is NO GPU-arch dispatch in
+    // the stamp gates. GetStatus/GetControl call helpers 0x180209490
+    // (ClkDomainsGetInfo) and 0x18015ED60 (public clock info) before RM, so
+    // they are not verbatim pass-throughs: RM commands are 0x2080902B
+    // (GetStatus), 0x2080902C (GetControl), and for SetControl GET shadow
+    // 0x2080902A + SET 0x2080D02D, all under escape 0x07000049.
     nvversion! { NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1(1) = 0x1c28 }
     nvversion! { NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1(2) = 0x1c28 }
     nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3(3) = 0x15b0c }
@@ -1590,7 +1592,11 @@ pub mod undocumented {
             pub version: NvVersion,
             /// channel-populated mask. xOCD seeds GETs with 0x7FFF (bits
             /// 0..=14), but live masks set higher bits — the P100 returns
-            /// 0xc49f (bit 15) — so callers must scan all 32 bits.
+            /// 0xc49f (bit 15). Only [`power_channels_info_v4::MATERIALIZED_ENTRIES`]
+            /// (bits 0..=15) are materialized in the v4 payload: the 621.40
+            /// converter writes 16 entries at stride 88 while copying the
+            /// full canonical mask, so bits >= 16 (seen on AD107) have no
+            /// backing entry and must not be scanned as rows.
             pub mask: u32,
             /// Opaque body; per-channel entries decoded by accessors.
             pub payload: Array<[u8; 2672 - 8]>,
@@ -1617,6 +1623,10 @@ pub mod undocumented {
         pub const ENTRY_BASE: usize = 56;
         /// per-channel entry stride
         pub const ENTRY_STRIDE: usize = 88;
+        /// Number of entries the v4 converter materializes in the payload
+        /// (bits 0..=15). High mask bits may be set (AD107 bits 16/18 live)
+        /// but carry zeroed, non-instantiated slots — clamp scans to this.
+        pub const MATERIALIZED_ENTRIES: usize = 16;
         pub const POLICY_ID: usize = 4;
         pub const SUBTYPE: usize = 8;
         pub const MIN: usize = 16;
@@ -1688,7 +1698,7 @@ pub mod undocumented {
                 } else {
                     legacy.unwrap()
                 };
-                for bit in 0..32u32 {
+                for bit in 0..power_channels_info_v4::MATERIALIZED_ENTRIES as u32 {
                     if mask_bits & (1 << bit) == 0 {
                         continue;
                     }
@@ -3166,6 +3176,11 @@ pub mod undocumented {
             w(&mut buf, 60, 13);
             w(&mut buf, 64, 19);
             assert_eq!(buf.find_channel(0x7FFF, 19, 14, Some((13, 19))), Some(0));
+            // A mask bit above the 16 materialized slots must not be matched
+            // even if the bytes at that offset happen to look like an entry.
+            w(&mut buf, 56 + 88 * 16 + 4, 7);
+            w(&mut buf, 56 + 88 * 16 + 8, 9);
+            assert_eq!(buf.find_channel(1 << 16, 7, 9, None), None);
             assert!(buf.payload.len() >= 2672 - 8);
         }
 

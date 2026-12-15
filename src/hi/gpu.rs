@@ -1055,7 +1055,7 @@ impl Gpu {
         }
     }
 
-    /// Per-domain legal frequency enumeration (ID 0x40BDDDB36, MHz).
+    /// Per-domain legal frequency enumeration (ID 0x40BDDB36, MHz).
     /// `Ok(None)` when the selector is unsupported on this part.
     pub fn clk_domain_freqs_enum(
         &self,
@@ -1075,10 +1075,12 @@ impl Gpu {
         }
     }
 
-    /// Physical clock for one domain from MEASURE_FREQ (RM 0x20809006,
-    /// ID 0xFB8F61EC) via two-sample Δcounter/Δtimestamp. `domain_bit` is the
-    /// sequential domain index (GPC=0, XBAR=1, SYS=2, MCLK=4). `Ok(None)`
-    /// where the driver doesn't expose the private interface.
+    /// Physical clock for one domain from the counter-based MEASURE_FREQ
+    /// (RM 0x20809018, ID 0xFB8F61EC) via two-sample Δcounter/Δtimestamp;
+    /// the direct one-call path is `clk_domain_freq_direct` (RM 0x20809006,
+    /// ID 0x527FC458). `domain_bit` is the sequential domain index
+    /// (GPC=0, XBAR=1, SYS=2, MCLK=4). `Ok(None)` where the driver doesn't
+    /// expose the private interface.
     pub fn clk_domain_freq(
         &self,
         domain_bit: u32,
@@ -1598,12 +1600,12 @@ impl Gpu {
         self.gpu.set_vfe_var_entry(index, dword_off, value)
     }
 
-    /// Batch physical clocks for many domains via the V3 MEASURE_FREQ
-    /// (magic 0x30178) — one RM round-trip per sample instead of one per
-    /// domain. Per-domain V1/V2 fallback when the driver rejects the batch
-    /// form. `allow_batch` is the caller's generation gate (see
-    /// [`crate::ClockDomainFreq`] consumers; pre-Ada/GRID branches must pass
-    /// false — an unsupported V3 batch stalls RM and marks the GPU lost).
+    /// Measure physical clocks for many domains via the safe direct
+    /// MEASURE_FREQ path, with per-domain V1/V2 counter fallback where
+    /// allowed. The multi-entry V3 form (0x30178) is intentionally removed
+    /// from runtime callers because it triggers RM stalls/TDRs (see
+    /// [`crate::ClockDomainFreq`] consumers); `allow_batch` is retained only
+    /// for source compatibility and ignored.
     /// `Ok(None)` where the family is absent.
     pub fn clk_domain_freqs_batch(
         &self,
@@ -1695,7 +1697,7 @@ impl Gpu {
     }
 
     /// Reads the full VBIOS image via `NvAPI_GPU_GetVbiosImage`
-    /// (0xFC13EE11, escape 0x0700004F). On legacy drivers (391.35) this escape
+    /// (0xFC13EE11, escape 0x0700003E). On legacy drivers (391.35) this escape
     /// succeeds where the VFP-curve escape 0x0700004A is kernel-unimplemented,
     /// so this is the viable path to the V/F curve on old GPUs: read the
     /// image, then parse the BIT VoltageTable offline.
@@ -1716,23 +1718,31 @@ impl Gpu {
         self.gpu.vbios_version_string()
     }
 
+    /// VBIOS security info via `NvAPI_GPU_GetVbiosSecurityInfo` (0x8d3ac6b9,
+    /// struct stamp 0x1000C; 621.40 also accepts 0x21010/0x31014). Returns
+    /// the raw flags dword plus decoded status/mode/day/month/year fields.
+    pub fn vbios_security_info(&self) -> crate::NvapiResult<crate::VbiosSecurityInfo> {
+        self.gpu.vbios_security_info()
+    }
+
     /// VBIOS security configuration word via
     /// `NvAPI_GPU_GetVbiosSecurityInfo` (0x8d3ac6b9, struct stamp 0x1000C).
-    /// P100 server/TCC reads 0x0203; bit semantics driver-opaque (see the
-    /// medium-layer doc for the server-OC-cap research hypothesis).
+    /// Compatibility accessor for the raw +4 dword.
     pub fn vbios_security_flags(&self) -> crate::NvapiResult<u32> {
         self.gpu.vbios_security_flags()
     }
 
     /// Human-readable VBIOS status via `NvAPI_GPU_GetVbiosStatusString`
-    /// (0x8011c22c, plain out-string). State-dependent text — don't parse.
+    /// (0x8011c22c, plain out-string). On 621.40 passing the GPU handle hits
+    /// the handler's `"Unexpected value "` default branch — treat as sentinel.
     pub fn vbios_status_string(&self) -> crate::NvapiResult<String> {
         self.gpu.vbios_status_string()
     }
 
     /// Fan-policy capabilities via the private ClientFanPoliciesGetInfo
     /// (0x52B76D12): V2 block (0x2004C, raw) on modern drivers, legacy V1
-    /// block (0x1003C, decoded policy entries) on R391-era drivers.
+    /// block (0x1003C, decoded policy entries) on older drivers including
+    /// R391-era and legacy Windows/Turing fallback.
     /// `Ok(None)` where the driver doesn't expose the private interface.
     pub fn fan_policy_info(&self) -> crate::Result<Option<crate::FanPolicyInfo>> {
         match self.gpu.fan_policy_info() {
@@ -2168,9 +2178,9 @@ impl Gpu {
         }
     }
 
-    /// TopRels relation ratio (raw U16.16 at the resolved offset); the
-    /// control GET answers on 50-series only. See
-    /// [`Self::power_channel_policies`] for the refusal mapping.
+    /// TopRels relation ratio (raw U16.16 at the resolved offset); the control
+    /// GET answers on 50-series/GB10 (Pascal/Turing -103, Ampere/Ada -1 live).
+    /// See [`Self::power_channel_policies`] for the refusal mapping.
     pub fn top_rels_ratio(&self) -> crate::Result<Option<(usize, u32)>> {
         match self.gpu.top_rels_ratio() {
             Ok(v) => Ok(Some(v)),
@@ -2210,7 +2220,8 @@ impl Gpu {
     }
 
     /// TopRels relation-ratio write (0.7–1.2; 0.9 = the 0xE660 literal).
-    /// DANGEROUS driver-wide clock-tree write; 50-series only.
+    /// DANGEROUS driver-wide clock-tree write; documented on 50-series/Blackwell
+    /// (GB10 relations exist on rows 3-6 but its write path is not live-verified).
     pub fn set_top_rels_ratio(&self, ratio: f64) -> crate::Result<f64> {
         self.gpu.set_top_rels_ratio(ratio)
     }

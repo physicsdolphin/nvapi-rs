@@ -126,12 +126,17 @@ pub mod undocumented {
 
     nvenum! {
         pub enum NV_GPU_CLIENT_THERMAL_POLICIES_POLICY_ID / ThermalPolicyId {
+            /// Driver-reported policy id 0 (live 621.40 AD107 status table);
+            /// not a documented writable policy, kept so status decoding does
+            /// not fail the whole vector on an unspecified slot.
+            NV_GPU_CLIENT_THERMAL_POLICIES_POLICY_ID_UNSPECIFIED / Unspecified = 0,
             NV_GPU_CLIENT_THERMAL_POLICIES_POLICY_ID_DEFAULT / Default = 1,
         }
     }
 
     nvenum_display! {
         ThermalPolicyId => {
+            Unspecified = "Unspecified Thermal Policy",
             Default = "GPU Thermal Policy",
         }
     }
@@ -1090,6 +1095,13 @@ pub mod undocumented {
             &self.payload.data[..]
         }
     }
+
+    /// Private ClientThermalPolicies GetInfo V1 stamp (0x1034C =
+    /// (1<<16)|844). Accepted by the 621.40 handler 0x1801EBE80 (and
+    /// converted internally to V4); its field layout is unmodeled, so the
+    /// raw ladder only falls back to it for a clean capability error.
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V1_MAGIC: u32 = 0x1034C;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V1_SIZE: usize = 844;
 
     /// Private ClientThermalPolicies GetInfo V2 stamp (0x2038C =
     /// (2<<16)|908). Accepted by the Linux 620 handler; packed GPS/acoustic

@@ -428,15 +428,19 @@ impl RawConversion for clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO
 // family as VoltRails). All live-verified on Ada 4060 Laptop / R575.74.
 
 /// One controllable clock-domain entry from the private ClockClient
-/// GetControl (RM 0x2080901b, ID 0xF58938F5). `domain` is the
-/// [`ClockDomainId`] (its value also = the controllable-mask bit position =
-/// the MEASURE_FREQ `domain_index`). The article's XBAR domain is
-/// [`ClockDomainId::Xbar`] = 1 (mask bit 0x2).
+/// GetControl (RM 0x2080901b, ID 0xF58938F5). `bit` is the controllable-mask
+/// bit position in the ClkDomains RECORD universe — NOT the MEASURE_FREQ
+/// `domain_index` and NOT the ClkDomainFreqsEnum selector. Translate
+/// explicitly before calling measure/direct APIs (record 2=Mem → measure 4,
+/// 3=Sys → 2, 4=Hub → 3, 7=Disp → 6, 9=Host → 5; records 5/6/8 have no
+/// direct measure mapping). The article's XBAR domain is bit 1 (mask bit
+/// 0x2).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[allow(nonstandard_style)] // kHz suffix matches the sys-layer field naming
 pub struct ClkDomainControlEntry {
-    /// mask bit position (== domain index)
+    /// controllable-mask bit position (ClkDomains record index, NOT the
+    /// MEASURE_FREQ domain_index)
     pub bit: u32,
     /// record type byte (live 0x0A=10 on GPC/XBAR/SYS/MCLK on Ada 4060 Laptop)
     pub entry_type: u8,
@@ -688,9 +692,11 @@ pub struct VfeTablesSnapshot {
     pub var_control_error: Option<String>,
 }
 
-/// Physical clock measurement from MEASURE_FREQ (RM 0x20809006, ID
-/// 0xFB8F61EC). Windows returns raw {counter, timestamp}, NOT the article's
-/// direct kHz; the medium layer samples twice and computes
+/// Physical clock measurement from the counter-based MEASURE_FREQ
+/// (RM 0x20809018, ID 0xFB8F61EC; direct one-call RM 0x20809006 / ID
+/// 0x527FC458 returns kHz in `ClockDomainFreqDirect`). Windows returns raw
+/// {counter, timestamp}, NOT the article's direct kHz; the medium layer
+/// samples twice and computes
 /// `freq = Δcounter / Δtimestamp_ns × 1e9 Hz`, reported here as MHz.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -2645,7 +2651,7 @@ pub struct ClkPropRegimesControl {
 }
 
 /// Per-clock-domain legal frequency enumeration
-/// (ID 0x40BDDDB36). **`freqs_mhz` is in MHz** — the only non-kHz table
+/// (ID 0x40BDDB36). **`freqs_mhz` is in MHz** — the only non-kHz table
 /// in the family (live: selector 0 → 141 core points 30..2130 step 15;
 /// 2 → memory [405, 810, 5001, 5751, 6001]).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

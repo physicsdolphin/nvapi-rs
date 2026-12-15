@@ -155,10 +155,11 @@ nvapi! {
     pub unsafe fn NvAPI_GPU_GetVbiosVersionString;
 }
 
-// VBIOS image retrieval (ID 0xFC13EE11). IDA-verified against deployed
-// 391.35 nvapi64.dll (handler @0x18014E5A0): the handler issues RM escape
-// 0x0700004F (distinct from the VFP family's 0x0700004A) to read the full
-// VBIOS image into the caller's buffer.
+// VBIOS image retrieval (ID 0xFC13EE11). 621.40 handler 0x1801A9B50 (and
+// earlier shims) issues RM escape 0x0700003E to read the full VBIOS image
+// into the caller's buffer; 621.40 gate accepts only stamps 0x10008 (V1,
+// exact size 0x10000) and 0x20010 (V2, exact size 1,024,000), returning
+// -174 for any other size (including the null-pointer query path).
 //
 // Layout (16 bytes):
 // - `version` (u32 @+0): struct stamp. Handler accepts 0x10008 (V1, 64 KiB
@@ -186,30 +187,28 @@ nvstruct! {
 nvapi! {
     pub type GPU_GetVbiosImageFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pVbiosImage: *mut NV_GPU_VBIOS_IMAGE) -> NvAPI_Status;
 
-    /// Reads the full VBIOS image. On legacy drivers (391.35) the escape
-    /// 0x0700004F succeeds where the VFP-curve escape 0x0700004A is
-    /// kernel-unimplemented — so this is the viable path to the V/F curve on
-    /// old GPUs: read the image, then parse the BIT VoltageTable offline.
+    /// Reads the full VBIOS image (RM escape 0x0700003E on 621.40; older
+    /// shims use the same family). On legacy drivers this succeeds where the
+    /// VFP-curve path is kernel-unimplemented — read the image, then parse
+    /// the BIT VoltageTable offline.
     pub unsafe fn NvAPI_GPU_GetVbiosImage;
 }
 
-// VBIOS security word (ID 0x8d3ac6b9, live-cracked on P100/TCC 582.41 by a
-// version/size magic sweep: only v1/12B = 0x1000C passes the gate). The
-// payload is one flags dword — on the P100 server card it reads 0x0203
-// (bit0|bit1 + bit9). Bit semantics are driver-opaque so far; the working
-// hypothesis (server-OC-cap research) is that a server/consumer policy
-// difference lives in this word. Compare against a consumer card before
-// assigning meaning to individual bits.
-//
-// Layout (12 bytes):
+// VBIOS security info (ID 0x8d3ac6b9). 621.40 handler 0x1801AA9D0 accepts
+// stamps 0x1000C (V1, 12B), 0x21010 and 0x31014. For V1 the 12-byte payload
+// is a structured block, not an opaque bitmask:
 // - `version` (u32 @+0): struct stamp 0x1000C (version 1, size 12)
-// - `flags` (u32 @+4): security configuration word (out)
-// - padding (u32 @+8): zero
+// - `flags` (u32 @+4): bytes [+4]=status (1..6), [+5]=mode (0..2; mode 3 is
+//   coerced to 2 for stamps < 0x31014), [+6]=day, [+7]=month
+// - `padding` (u32 @+8): low u16 = year, high u16 = 0 (out)
+// P100/582.41 read 0x0203 which decodes as status 3, mode 2, day/month 0.
+// V2/V3 layouts are larger and not modeled here.
 nvstruct! {
     pub struct NV_GPU_VBIOS_SECURITY_INFO {
         pub version: NvVersion,
-        /// Security configuration word (out). P100 server: 0x0203.
+        /// V1 payload dword (out): status|mode<<8|day<<16|month<<24.
         pub flags: u32,
+        /// V1 payload dword (out): low u16 = year, high u16 = 0.
         pub padding: u32,
     }
 }
@@ -217,8 +216,9 @@ nvstruct! {
 nvapi! {
     pub type GPU_GetVbiosSecurityInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pSecurityInfo: *mut NV_GPU_VBIOS_SECURITY_INFO) -> NvAPI_Status;
 
-    /// Reads the VBIOS security configuration word. Struct stamp 0x1000C
-    /// (v1, 12B); wrong stamps return IncompatibleStructVersion.
+    /// Reads the VBIOS security info block. Struct stamp 0x1000C (v1, 12B);
+    /// 621.40 also accepts 0x21010/0x31014; wrong stamps return
+    /// IncompatibleStructVersion.
     pub unsafe fn NvAPI_GPU_GetVbiosSecurityInfo;
 }
 
@@ -226,9 +226,10 @@ nvapi! {
     pub type GPU_GetVbiosStatusStringFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, szStatus: *mut NvAPI_String) -> NvAPI_Status;
 
     /// Reads the VBIOS status as a plain (handle, out-string) call — no
-    /// struct, no version gate. On the P100/TCC card it returns the literal
-    /// "Unexpected value"; treat the text as driver-state-dependent and
-    /// compare across cards/states rather than parsing it.
+    /// struct, no version gate. 621.40 handler 0x18010BB30 actually switches
+    /// on arg1 as a status enum 0..52; passing a GPU handle hits the default
+    /// and returns the literal "Unexpected value " (trailing space). Treat
+    /// the text as a driver sentinel rather than a GPU VBIOS status.
     pub unsafe fn NvAPI_GPU_GetVbiosStatusString;
 }
 
@@ -1107,7 +1108,7 @@ impl Default for NV_GPU_UUID_V1 {
 // ------------------------------------------------------------------
 //
 // GetBarInfo (ID 0xE4B701E3):
-// - R465 handler @0x1801C9910 has NO version check: escape 0x0700004E,
+// - R465 handler @0x1801C9910 has NO version check: escape 0x0700004D,
 //   192-byte scratch (gpu handle at +0x30, BAR table at +0x40). Caller
 //   struct has no version dword; handler writes count at +4 (≤ 8) and
 //   16-byte records at +8: {u32 tag, u32 size-or-flags, u64 base}.
@@ -1228,7 +1229,7 @@ impl NV_GPU_BAR_INFO_LEGACY {
 }
 
 nvapi! {
-    /// Undocumented (ID 0xE4B701E3, escape 0x0700004E): read the GPU's PCI
+    /// Undocumented (ID 0xE4B701E3, escape 0x0700004D): read the GPU's PCI
     /// BAR topology — count + per-BAR {tag, size/flags, base} records.
     pub unsafe fn NvAPI_GPU_GetBarInfo(hPhysicalGPU: NvPhysicalGpuHandle, pBarInfo: *mut NV_GPU_BAR_INFO) -> NvAPI_Status;
 }

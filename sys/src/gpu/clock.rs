@@ -1553,12 +1553,12 @@ pub mod undocumented {
     nvstruct! {
         /// GetStatus output (36B, magic 0x10024). Memory-sequential Rust
         /// fields `mode_0..mode_4` sit at +16,+20,+24,+28,+32, but the
-        /// documented driver fill order takes five dwords from the buf+0x48
-        /// array and stores them at **+16, +32, +20, +24, +28** (array order
-        /// 0..4). Use `rated_tdp_status_documented_slots()` (or the field map
-        /// below) when exporting logical slots:
+        /// 621.40 handler 0x1802B3320 fill order takes five dwords from the
+        /// buf+0x48 array and stores them at **+16, +32, +20, +28, +24**
+        /// (array order 0..4). Use `rated_tdp_status_documented_slots()` (or
+        /// the field map below) when exporting logical slots:
         ///   logical slot 0 = mode_0 (+16), slot 1 = mode_4 (+32),
-        ///   slot 2 = mode_1 (+20), slot 3 = mode_2 (+24), slot 4 = mode_3 (+28).
+        ///   slot 2 = mode_1 (+20), slot 3 = mode_3 (+28), slot 4 = mode_2 (+24).
         pub struct NV_GPU_RATED_TDP_STATUS_V1 {
             pub version: NvVersion,
             pub dword_04: u32,
@@ -1873,168 +1873,16 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT_V1(1) = 0xC }
 
-    /// V3 batch MEASURE_FREQ (magic 196984 = 0x30178; IDA sub_18021DC90
-    /// V3 arm + disasm @0x18021DF03). One RM round-trip measures MANY
-    /// domains: header 16B (magic@+0, count u8@+11), then `count` packed
-    /// 24B entries from +16. Per entry the counter/timestamp qwords are
-    /// SEED inputs and new-value outputs (read-modify-write, same as the
-    /// single-domain forms); `extra` is output-only.
-    pub mod clk_measure_v3 {
-        /// magic 0x30178 (196984 decimal) = version 3 | size 0x178 = 376B
-        /// = 16B header + 24B × 15 entries — the driver's FIXED capacity.
-        pub const MAGIC: u32 = 0x30178;
-        /// count u8
-        pub const COUNT: usize = 11;
-        /// first 24B entry (absolute)
-        pub const ENTRIES: usize = 16;
-        /// per-entry stride
-        pub const STRIDE: usize = 24;
-        /// max entries the internal 0x98240 buffer accommodates (far above
-        /// any domain count in practice)
-        pub const MAX_ENTRIES: usize = 15;
-        /// entry+0: domain index u8
-        pub const DOMAIN: usize = 0;
-        /// entry+4: extra dword OUT
-        pub const EXTRA: usize = 4;
-        /// entry+8: cycle counter u64 (seed in / new value out)
-        pub const COUNTER: usize = 8;
-        /// entry+16: QPC timestamp ns u64 (seed in / new value out)
-        pub const TIMESTAMP: usize = 16;
-    }
-
-    nvstruct! {
-        /// V3 batch MEASURE_FREQ params — see [`clk_measure_v3`].
-        pub struct NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_V3 {
-            pub version: NvVersion,
-            /// +4 .. +16: reserved (count byte lives at +11)
-            pub header: [u8; 12],
-            /// +16 .. +376: 15 packed 24B entries
-            pub entries: [u8; 360],
-        }
-    }
-
-    // NOTE: no `= size` assert here — the struct is the V3 15-entry geometry
-    // (0x178 = 16B header + 15 × 24B); the handler validates only the magic
-    // dword, so the size literal is the version+size stamp, not a layout
-    // assertion.
-    nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3 NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_V3(3) = 0x178 }
-
-    impl NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_V3 {
-        fn ent_off(&self, i: usize, field_off: usize, len: usize) -> Option<usize> {
-            if i >= clk_measure_v3::MAX_ENTRIES {
-                return None;
-            }
-            // `entries` already begins at absolute +ENTRIES (16), so the
-            // slice-relative index is STRIDE*i + field_off. (The historical
-            // `+ ENTRIES - 4` put every write/read 12 bytes past the driver's
-            // entry layout: the driver saw domain 0 in every slot and the
-            // requested domain indices landed in the counter seeds.)
-            let off = clk_measure_v3::STRIDE * i + field_off;
-            let end = off.checked_add(len)?;
-            if end <= self.entries.len() {
-                Some(off)
-            } else {
-                None
-            }
-        }
-
-        /// number of entries (u8 @+11)
-        pub fn count(&self) -> u8 {
-            // +11 absolute = header[7]
-            self.header[clk_measure_v3::COUNT - 4]
-        }
-
-        /// Set the entry count (u8 @+11).
-        pub fn set_count(&mut self, n: u8) {
-            self.header[clk_measure_v3::COUNT - 4] = n;
-        }
-
-        /// Program entry `i`: domain index + counter/timestamp seeds.
-        pub fn set_entry(
-            &mut self,
-            i: usize,
-            domain: u32,
-            counter: u64,
-            timestamp_ns: u64,
-        ) -> Option<()> {
-            let d = self.ent_off(i, clk_measure_v3::DOMAIN, 1)?;
-            self.entries[d] = domain as u8;
-            let c = self.ent_off(i, clk_measure_v3::COUNTER, 8)?;
-            self.entries[c..c + 8].copy_from_slice(&counter.to_le_bytes());
-            let t = self.ent_off(i, clk_measure_v3::TIMESTAMP, 8)?;
-            self.entries[t..t + 8].copy_from_slice(&timestamp_ns.to_le_bytes());
-            Some(())
-        }
-
-        /// Read entry `i`'s returned {counter, timestamp, extra}.
-        pub fn entry(&self, i: usize) -> Option<(u64, u64, u32)> {
-            let c = self.ent_off(i, clk_measure_v3::COUNTER, 8)?;
-            let counter = u64::from_le_bytes(self.entries[c..c + 8].try_into().ok()?);
-            let t = self.ent_off(i, clk_measure_v3::TIMESTAMP, 8)?;
-            let ts = u64::from_le_bytes(self.entries[t..t + 8].try_into().ok()?);
-            let e = self.ent_off(i, clk_measure_v3::EXTRA, 4)?;
-            let extra = u32::from_le_bytes(self.entries[e..e + 4].try_into().ok()?);
-            Some((counter, ts, extra))
-        }
-    }
-
-    #[cfg(test)]
-    mod clk_measure_v3_tests {
-        use super::*;
-
-        /// V3 absolute geometry: version@0, header@4..16 (count u8@+11),
-        /// entries@16 with a 24B stride. The old slice-relative `ent_off`
-        /// subtracted 4 instead of 16 and silently shifted every field by
-        /// 12 bytes, so the driver saw domain 0 in every entry and the
-        /// requested domain indices landed in the counter seeds.
-        #[test]
-        fn entry_offsets_match_the_driver_layout() {
-            assert_eq!(
-                core::mem::size_of::<NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3>(),
-                0x178
-            );
-            let mut m = NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE3::default();
-            assert_eq!(m.version.version(), 3);
-            assert_eq!(m.version.size(), 0x178);
-            m.set_count(2);
-            assert_eq!(m.count(), 2);
-            assert_eq!(m.header[clk_measure_v3::COUNT - 4], 2);
-
-            m.set_entry(0, 0, 0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00)
-                .unwrap();
-            // entry 0: domain@+16, extra@+20, counter@+24, timestamp@+32
-            assert_eq!(m.entries[clk_measure_v3::DOMAIN], 0);
-            assert_eq!(
-                &m.entries[clk_measure_v3::COUNTER..clk_measure_v3::COUNTER + 8],
-                &0x1122_3344_5566_7788u64.to_le_bytes()
-            );
-            assert_eq!(
-                &m.entries[clk_measure_v3::TIMESTAMP..clk_measure_v3::TIMESTAMP + 8],
-                &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes()
-            );
-
-            m.set_entry(1, 7, 1, 2).unwrap();
-            let entry1 = clk_measure_v3::STRIDE;
-            assert_eq!(m.entries[entry1 + clk_measure_v3::DOMAIN], 7);
-            assert_eq!(
-                &m.entries[entry1 + clk_measure_v3::COUNTER..entry1 + clk_measure_v3::COUNTER + 8],
-                &1u64.to_le_bytes()
-            );
-            assert_eq!(
-                &m.entries
-                    [entry1 + clk_measure_v3::TIMESTAMP..entry1 + clk_measure_v3::TIMESTAMP + 8],
-                &2u64.to_le_bytes()
-            );
-
-            m.entries[clk_measure_v3::EXTRA..clk_measure_v3::EXTRA + 4]
-                .copy_from_slice(&5u32.to_le_bytes());
-            assert_eq!(
-                m.entry(0),
-                Some((0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00, 5))
-            );
-            assert_eq!(m.entry(clk_measure_v3::MAX_ENTRIES), None);
-        }
-    }
+    // V3 batch MEASURE_FREQ (stamp 0x30178) was removed from the wrapper.
+    // 621.40 handler 0x180222560 accepts the stamp on every GPU, validates
+    // only the header `a2[1]` domain index via 0x18017C820 (single RM mask
+    // bit), copies up to the caller-supplied u8 count @+11 with no bounds
+    // check against the 0x178 buffer, and forwards raw per-entry domain bytes
+    // to RM 0x20809018 (escape 0x07000109). Windows 621.40 Ada returns
+    // NVAPI_ERROR (-1) for domain entries >=3 and leaves subsequent in-process
+    // measure calls at -104; repeated V3 calls were tied to GPU TDR/RM stalls
+    // (pre-Ada T10 also marked the GPU lost). Runtime code uses the direct
+    // one-call MEASURE (0x527FC458) and per-domain V1/V2 counter instead.
 
     /// Byte offsets into the bit-sparse per-domain records of
     /// [`NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL_V2`] (absolute struct
@@ -2368,9 +2216,15 @@ pub mod undocumented {
     }
 
     nvapi! {
-        /// Private ClockClient MEASURE_FREQ (RM 0x20809006, ID 0xFB8F61EC).
-        /// Returns {counter, timestamp}; sample twice and divide for physical
-        /// Hz. WORKS live on Ada 4060 Laptop.
+        /// Private ClockClient counter-based MEASURE_FREQ (RM 0x20809018,
+        /// ID 0xFB8F61EC; the direct one-call path is
+        /// `NvAPI_GPU_ClockClkDomainsMeasureFreq`, RM 0x20809006, ID
+        /// 0x527FC458). Returns {counter, timestamp}; sample twice and divide
+        /// for physical Hz. Use only the V1 (0x10020) / V2 (0x20020)
+        /// single-domain forms; the V3 batch stamp 0x30178 is removed from the
+        /// wrapper (no arch gate, unbounded count + raw per-entry domains to
+        /// RM 0x20809018, tied to RM stalls/TDRs). Never call this counter
+        /// path on GB10/SoC (PMU halt hazard).
         pub unsafe fn NvAPI_GPU_ClockCounterMeasureAvgFreq(hPhysicalGPU: NvPhysicalGpuHandle, pMeasure: *mut NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE) -> NvAPI_Status;
     }
 
@@ -3920,7 +3774,8 @@ pub mod undocumented {
     /// Byte offsets into the private ClockClient V/F-POINTS GetControl /
     /// SetControl block (IDs 0xDA025C3E / 0xFEC00D04, RM cmd 117440585).
     ///
-    /// IDA (sub_180215FC0 GET / sub_180218090 SET, R610.74): the canonical
+    /// IDA (621.40 handlers 0x18021A880 GET / 0x18021C950 SET; earlier
+    /// R610.74 IDA named sub_180215FC0 GET / sub_180218090 SET): the canonical
     /// magic is 4670980 (0x474604) over a 4343300-byte (0x424604) buffer —
     /// once again magic ≠ version<<16|sizeof. Both handlers ALSO accept the
     /// smaller magics {82976, 401472, 737404, 1348740}, in which case they
@@ -4273,8 +4128,9 @@ pub mod undocumented {
     //
     // All 6 IDs: `fn(hGpu, versioned-struct*)` — arg1 is the PHYSICAL GPU
     // handle (`!a1 -> -101`), NOT a domain selector. Escape buffer 0x100440;
-    // hGpu @ dword[12]; RM cmd @ dword[13]. SETs are elevation-gated
-    // (sub_18038FE40 -> -104 without admin).
+    // hGpu @ dword[12]; RM cmd @ dword[13]. EquSet is elevation-gated; the
+    // 621.40 VarSet handler (0x1802B78F0) showed no early sub_18039F3C0
+    // gate, so VarSet elevation behavior remains unverified.
 
     /// PerfVFE tier pairing table (audit 09-gap-fill-2 F-04 / struct note
     /// [32]). EquInfo and EquControl capacity classes must be paired — a
@@ -4290,9 +4146,11 @@ pub mod undocumented {
 
         /// Per-stamp EquInfo/EquControl layout. Every tier shares the
         /// invariant `entries_base = 4 + mask_len + 64`; entries are
-        /// bit-indexed by the output mask. Verified against the 621.01
-        /// handlers (`sub_1802B5E90` / `sub_1802B5440`, conversions
-        /// `sub_18026D140` / `sub_180273020`):
+        /// bit-indexed by the output mask. Verified against the 621.40
+        /// handlers (`0x1802B5110` / `0x1802B4640`; 621.01 historic
+        /// `sub_1802B5E90` / `sub_1802B5440`), conversions
+        /// `0x1802738E0` / `0x180273BE0` (Equ) and
+        /// `0x18026C090` / `0x180273F10` (Var):
         ///
         /// EquInfo:
         ///   83996   32B mask, base 100,  stride 72,  255 slots
@@ -4430,8 +4288,8 @@ pub mod undocumented {
 
     /// Byte offsets for PerfVfeEquGetInfo (ID 0x8D49471C, RM 0x2080A0B5).
     ///
-    /// 621.01 handler `sub_1802B5E90` accepts exactly
-    /// `{83996, 209092, 221508, 885828}` (anything else -> -9). The RM call
+    /// 621.40 handler `0x1802B5110` (621.01 `sub_1802B5E90`) accepts
+    /// exactly `{83996, 209092, 221508, 885828}` (anything else -> -9). The RM call
     /// always fills the internal 885828 layout (0x98444 = 623,684 B) and
     /// converts to the caller's stamp layout via `sub_180273320`. Geometry is
     /// per-stamp (see [`super::vfe_tiers::EQU_INFO_GEOMETRY`]); the mask at
@@ -4494,8 +4352,8 @@ pub mod undocumented {
     /// Byte offsets for PerfVfeEquGetControl / SetControl (IDs 0x4C75C9FE /
     /// 0x68B798C4, RM 0x2080A0B6 / 0x2080E0B7).
     ///
-    /// 621.01 handler `sub_1802B5440` accepts exactly
-    /// `{85016, 209092, 221508, 352580, 1410116}` (anything else -> -9);
+    /// 621.40 handler `0x1802B4640` (621.01 `sub_1802B5440`) accepts
+    /// exactly `{85016, 209092, 221508, 352580, 1410116}` (anything else -> -9);
     /// each is its own layout (see [`super::vfe_tiers::EQU_CONTROL_GEOMETRY`],
     /// invariant `entries_base = 4 + mask_len + 64`). The mask at +4 is INPUT
     /// (copied from EquInfo, echoed back expanded) and its width is per-tier
@@ -4542,11 +4400,14 @@ pub mod undocumented {
 
     /// Byte offsets for PerfVfeVarGetInfo (ID 0xB9DA41D6, RM 0x2080A0B1).
     ///
-    /// IDA sub_1802AD1C0: accepted magics {70344, 70600, 489736, 3118440};
-    /// the handler works in the 3118440 (0x2F9568-magic) layout = 0x2B9568
-    /// (2856296) bytes: 32-byte mask (256 bits) @+4, byte @+36, then up to
-    /// 255 entries of 11200 bytes each starting at +36. Per-entry type tag
-    /// @entry+296 (types 2/3/5/7/8/9/10/11/13/15/17/18), name bytes near
+    /// 621.40 handler `0x1802B6810` (earlier IDA sub_1802AD1C0) accepts
+    /// {70344, 70600, 489736, 3118440, 0x15F424}; the canonical internal
+    /// tier is 0x15F424 (1,111,076 B = 296 + 255×4356, internal stride 196),
+    /// while the other tiers convert through `0x180273F10`. The calibrated
+    /// 3118440 layout (0x2F9568-magic) is 0x2B9568 (2856296) bytes:
+    /// 32-byte mask (256 bits) @+4, byte @+36, then up to 255 entries of
+    /// 11200 bytes each starting at +36. Per-entry type tag @entry+296
+    /// (types 2/3/5/7/8/9/10/11/13/15/17/18), name bytes near
     /// +1916/+1917, deep sub-record arrays at +1920.. (20-byte elements).
     pub mod vfe_var_info {
         /// live-verified magic (0x112C8) — layout below calibrated against
@@ -4593,12 +4454,15 @@ pub mod undocumented {
     }
 
     /// Byte offsets for PerfVfeVarGetControl / SetControl (IDs 0x5D387298 /
-    /// 0x79FA23A2, RM 0x2080A0B3 / 0x2080E0B0).
+    /// 0x79FA23A2; 621.40 handlers 0x1802B6550 / 0x1802B78F0; RM 0x2080A0B3
+    /// / 0x2080E0B4).
     ///
-    /// Accepted magics {68300 (0x10ACC), 171976 (0x29FC8)} — capacity
-    /// classes; the layout below is calibrated against 68300 (the other
-    /// tier differs — do not blindly re-stamp). Header: magic @+0, input
-    /// mask u32 @+4, u32 record count @+8 (live 0x46=70). Records from
+    /// Accepted magics {68300 (0x10ACC), 171976 (0x29FC8), 0x3ABBC
+    /// (240572)}. The canonical handler layout is 0x3ABBC (43964 B: entries
+    /// @+104 stride 172, 255 entries); 68300/171976 convert to it via
+    /// `0x18026AE10`. The layout below is calibrated against 68300 (the
+    /// other tiers differ — do not blindly re-stamp). Header: magic @+0,
+    /// input mask u32 @+4, u32 record count @+8 (live 0x46=70). Records from
     /// +0x4C stride 0x58=88: {u32 type (live 13), float-ish payload}.
     pub mod vfe_var_control {
         /// live-verified magic (0x10ACC)
@@ -5119,9 +4983,10 @@ pub mod undocumented {
     }
 
     nvapi! {
-        /// Private PerfVfeVar SET_CONTROL (ID 0x79FA23A2, RM 0x2080E0B0).
-        /// DANGEROUS variable write, elevation-gated. Not exposed beyond the
-        /// medium layer.
+        /// Private PerfVfeVar SET_CONTROL (ID 0x79FA23A2, 621.40 handler
+        /// 0x1802B78F0, RM 0x2080E0B4 under escape 0x070001C6). DANGEROUS
+        /// variable write; elevation gate not observed on 621.40 and
+        /// unverified. Not exposed beyond the medium layer.
         pub unsafe fn NvAPI_GPU_PerfVfeVarSetControl(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *const NV_PERF_VFE_VAR_CONTROL) -> NvAPI_Status;
     }
 
@@ -5835,7 +5700,7 @@ pub mod undocumented {
     nvversion! { @=NV_GPU_CLOCK_CLK_PROP_REGIMES_CONTROL NV_GPU_CLOCK_CLK_PROP_REGIMES_CONTROL_V1(1) = 0x2148 }
 
     nvstruct! {
-        /// Per-clock-domain legal frequency enumeration (ID 0x40BDDDB36,
+        /// Per-clock-domain legal frequency enumeration (ID 0x40BDDB36,
         /// RM 0x2080901A, magic 0x10808 = 8 + 512×4). Selector u8@+4 picks
         /// the domain (live: 0=core 141 pts 30..2130 step 15, 2=memory
         /// [405,810,5001,5751,6001], 4=[147,324,405,540,648,810]); the
@@ -6434,7 +6299,7 @@ pub mod undocumented {
     }
 
     nvapi! {
-        /// Per-domain legal frequency enumeration (ID 0x40BDDDB36, magic
+        /// Per-domain legal frequency enumeration (ID 0x40BDDB36, magic
         /// 0x10808) — MHz units, selector-driven.
         pub unsafe fn NvAPI_GPU_ClockClkDomainFreqsEnum(hPhysicalGPU: NvPhysicalGpuHandle, pFreqsEnum: *mut NV_GPU_CLOCK_CLK_DOMAIN_FREQS_ENUM) -> NvAPI_Status;
     }
