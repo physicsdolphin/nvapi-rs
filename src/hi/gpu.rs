@@ -911,7 +911,7 @@ impl Gpu {
         }
     }
 
-    /// Generalized payload-slot write (writable slots 0..3; 4/5 refused) — see the low-level
+    /// Generalized payload-slot write (slots 0..5, all six payload dwords) — see the low-level
     /// [`crate::Gpu::set_volt_rail_slot`] for the empirically pinned slot
     /// semantics (slot 2 = VRM max wall offset, slot 3 = VMIN/min-hold
     /// offset on P100/582.41).

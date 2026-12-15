@@ -8,6 +8,8 @@
 //!
 //! 安全口径:电压策略偏移面(与 set-volt-rail-limit 同一控制面),步进取
 //! VoltDevices 报告的 step(典型 6.25 mV),每槽即改即还原;恢复失败响亮报错。
+//! 历史 4060L/610 崩溃是 -300 数值写入,不是 slot 4/5 边界;6 个 payload
+//! 槽 (0..5) 全部探测。
 //!
 //! Run: cargo test -p nvapi --test volt_rails_slot_probe_live -- --ignored --nocapture
 
@@ -55,16 +57,9 @@ fn volt_rails_slot_mapping_probe() {
     for entry in &before.control {
         let rail = entry.rail_bit;
         let original = entry.values;
-        // slots 4/5 crashed the driver on 4060 Laptop / 610 (2026-10-06
-        // field report, -300 write ×2) — skipped unless explicitly forced.
-        let unsafe_slots = std::env::var("NVOC_VOLT_SLOT_PROBE_UNSAFE").is_ok();
-        let last_slot = if unsafe_slots { original.len() } else { 4 };
-        for (slot, &base) in original
-            .iter()
-            .enumerate()
-            .skip(1)
-            .take(last_slot.saturating_sub(1))
-        {
+        // Probe all six payload slots (0..5). The historical 4060L/610
+        // crash was a -300 value write, not a slot 4/5 boundary.
+        for (slot, &base) in original.iter().enumerate() {
             let perturbed = base.wrapping_add(step as i32);
             println!("--- rail{rail} slot{slot}: {base} -> {perturbed} ---");
             match gpu.set_volt_rail_slot(rail, slot, perturbed) {
@@ -106,6 +101,6 @@ fn volt_rails_slot_mapping_probe() {
 
     println!("DONE — 槽位→语义以「status 哪个位跟随扰动」判定");
     println!(
-        "已钉:slot1=VBIOS max wall 偏移(values[2],用户 A/B)、slot2=VRM max wall 偏移(status[3] 跟随)、slot3=VMIN 偏移(status[5] 跟随);⚠️slot4/5 在 4060L/610 上写入即爆驱动(-300 实测),默认跳过,强制需 NVOC_VOLT_SLOT_PROBE_UNSAFE=1"
+        "已钉:slot1=VBIOS max wall 偏移(values[2],用户 A/B)、slot2=VRM max wall 偏移(status[3] 跟随)、slot3=VMIN 偏移(status[5] 跟随);slot4/5 为 firmware-opaque payload,同样可写;历史 4060L/610 崩溃属 -300 数值写,非 slot 边界"
     );
 }

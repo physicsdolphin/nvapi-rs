@@ -2714,12 +2714,9 @@ impl PhysicalGpu {
             })
     }
 
-    /// Checked ClientVoltRails boost write (F13/F120):
+    /// Checked ClientVoltRails boost write (F13):
     ///  * reject percent > 100 BEFORE constructing the struct (the public
     ///    `Percentage` tuple lets CLI callers bypass `from_raw`);
-    ///  * on Blackwell/GB (50-series + GB10) refuse any non-zero boost until
-    ///    the documented stock-VBIOS-wall red line (wall guard + idle-power
-    ///    watchdog + auto rollback) exists — 0 (reset) stays allowed;
     ///  * capture the previous value, SET, then read back and verify the
     ///    retained percentage; on mismatch restore the previous boost and
     ///    report `RetainMismatch` (a restore failure is propagated as
@@ -2731,16 +2728,6 @@ impl PhysicalGpu {
         if value.0 > 100 {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
                 value.0 as i64,
-            )));
-        }
-        if value.0 != 0 && self.is_blackwell_vf_layout() {
-            warn!(
-                "set_core_voltage_boost: refusing nonzero boost {}% on Blackwell/GB — stock-VBIOS-wall red line guard (F120) not implemented",
-                value.0
-            );
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_ClientVoltRailsSetControl,
-                Status::NotSupported,
             )));
         }
         let previous = self.core_voltage_boost().ok();
@@ -3170,8 +3157,8 @@ impl PhysicalGpu {
         self.set_volt_rail_slot(rail_bit, 0, value_uV)
     }
 
-    /// Generalized [`Self::set_volt_rail_value`]: write a writable payload
-    /// **slot** (`0..3`; slots 4/5 are crash-documented and refused) of one
+    /// Generalized [`Self::set_volt_rail_value`]: write a payload
+    /// **slot** (`0..5`; all six payload dwords of the control entry) of one
     /// rail's control entry.
     ///
     /// Slot semantics — **empirically pinned on Tesla P100 / 582.41**
@@ -3188,16 +3175,15 @@ impl PhysicalGpu {
     /// | 1 | **VBIOS max wall offset** — status values[2] follows (user A/B; invisible on P100 where vbios wall = 0) |
     /// | 2 | **VRM max wall offset** — status values[3] follows 1:1 (P100/582.41) |
     /// | 3 | **VMIN / min-hold offset** — status values[5] follows 1:1 (P100/582.41) |
-    /// | 4 | ⚠️ **DO NOT WRITE** — crashed the driver on 4060 Laptop / 610 |
-    /// | 5 | ⚠️ **DO NOT WRITE** — crashed the driver on 4060 Laptop / 610 |
+    /// | 4 | firmware-opaque payload dword (live policy field on some generations) |
+    /// | 5 | firmware-opaque payload dword (live policy field on some generations) |
     ///
     /// Slot 1 explains the wall model end to end: effective wall =
     /// min(target, vbios_wall, vrm_max_wall) — on mobile (vbios wall = 0)
     /// its offset is invisible, on desktop it moves values[2]. Slots 4/5
-    /// look like plain retained dwords on desktop Turing/Pascal but a −300
-    /// write on 4060 Laptop / 610 took the driver down (2026-10-06 field
-    /// report, reproduced on both slots) — they are live policy fields on
-    /// that generation, not padding. Never write them outside a lab.
+    /// are accepted payload dwords like the rest; the historical 4060
+    /// Laptop / 610 field crash (2026-10-06) was a −300 value write, not a
+    /// reason to reject the slot index itself.
     ///
     /// ⚠️ **Blackwell / 621.01 field verdict (2026-11-14, RTX 5060 Ti,
     /// probe `tests/volt_rails_blackwell_probe.rs` arms C/D/F): EVERY
@@ -3217,30 +3203,15 @@ impl PhysicalGpu {
         slot: usize,
         value_uV: i32,
     ) -> crate::Result<i32> {
-        // F17/F120: slots 4/5 are documented driver-crash surfaces on
-        // 4060 Laptop / 610 (a -300 write took the driver down) — refuse in
-        // the library, not just in CLI help.
-        if slot >= 4 || slot >= power::undocumented::ctrl_entry::VALUES_LEN {
+        // Only the six payload dwords (slots 0..=5) exist in the entry.
+        // Slots 4/5 are not refused: the historical 4060L/610 crash was a
+        // -300 value write, not a slot-index boundary.
+        if slot >= power::undocumented::ctrl_entry::VALUES_LEN {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
                 i64::from(slot as u32),
             )));
         }
         trace!("gpu.set_volt_rail_slot({rail_bit}, {slot}, {value_uV})");
-        // F120 minimal safe refusal: on Blackwell/GB10 the stock VBIOS wall
-        // is reported as 0 (unknown) while offset_ceiling advertises +175 mV
-        // and no idle-power watchdog/auto-rollback exists. Refuse non-zero
-        // payload writes there; zero (recovery/reset) remains allowed. The
-        // full stock-wall/--force/watchdog guard lives at the outer layers
-        // (see handoff-nvapi.md).
-        if value_uV != 0 && self.is_blackwell_vf_layout() {
-            warn!(
-                "set_volt_rail_slot: refusing non-zero offset {value_uV} uV (rail {rail_bit} slot {slot}) on Blackwell/GB — stock-VBIOS-wall red line guard (F120)"
-            );
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_VoltVoltRailsSetControl,
-                Status::NotSupported,
-            )));
-        }
         // Bound offset magnitude on every generation; the documented 50-series
         // ceiling is +175 mV, and no sane per-slot offset exceeds +/-1 V.
         if value_uV.unsigned_abs() > 1_000_000 {

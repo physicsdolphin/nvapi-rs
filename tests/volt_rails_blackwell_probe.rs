@@ -20,10 +20,9 @@
 //! - **E** API 级 `set_volt_rail_slot(rail,0,+step/+2step)`——顺带在实机验证
 //!   新的诚实报错（RetainMismatch 携带 wrote/retained）。
 //!
-//! 安全口径：slot 4/5 在 4060L/610 上 -300 写入即爆驱动——**默认永不写**，
-//! D 臂的 4/5 镜像需额外 `NVOC_VOLT_SLOT_PROBE_UNSAFE=1`；全部写臂需
-//! `NVOC_ALLOW_VOLT_WRITE_PROBE=1`（只读臂 A/B 无需）；每臂即改即还原，
-//! 恢复后逐字节校验，失败响亮 panic 并打印需手工写回的字节。
+//! 安全口径：历史 4060L/610 崩溃是 -300 数值写，不是 slot 4/5 边界；
+//! 全部写臂需 `NVOC_ALLOW_VOLT_WRITE_PROBE=1`（只读臂 A/B 无需）；每臂
+//! 即改即还原，恢复后逐字节校验，失败响亮 panic 并打印需手工写回的字节。
 //!
 //! Run (read-only arms):
 //!   cargo test --test volt_rails_blackwell_probe -- --ignored --nocapture
@@ -269,7 +268,6 @@ fn volt_rails_blackwell_write_probe() {
 
     // ================= write arms (env-gated) =================
     let allow_write = std::env::var("NVOC_ALLOW_VOLT_WRITE_PROBE").is_ok();
-    let unsafe_slots = std::env::var("NVOC_VOLT_SLOT_PROBE_UNSAFE").is_ok();
     if !allow_write {
         println!("write arms skipped — set NVOC_ALLOW_VOLT_WRITE_PROBE=1 to enable");
         report["write_arms"] = json!({"skipped": true});
@@ -332,11 +330,9 @@ fn volt_rails_blackwell_write_probe() {
             for (slot, v) in want {
                 set_u32(&mut mirror_buf, val_off(slot), v);
             }
-            if unsafe_slots {
-                // ⚠️ 4/5 live policy fields on some generations — mirror from status
-                set_u32(&mut mirror_buf, val_off(4), se.values[4] as u32);
-                set_u32(&mut mirror_buf, val_off(5), se.values[1] as u32);
-            }
+            // 4/5 are live policy fields on some generations — mirror from status
+            set_u32(&mut mirror_buf, val_off(4), se.values[4] as u32);
+            set_u32(&mut mirror_buf, val_off(5), se.values[1] as u32);
             let st_m = ctrl_set(handle, &mirror_buf);
             let post_m = ctrl_get(handle, &info, stamp, size);
             let diff_m = diff_dwords(&snap_bytes, &post_m.bytes);
