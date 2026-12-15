@@ -315,7 +315,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SYS_GetDriverAndBranchVersionEx` (ID `0xbf75a81e`; family `SYS_`).
     ///
-    /// Audit matrix: handler_va `0x7db00`; accepted_stamps `unknown (Linux-only)`; rm_cmd `handler 0x7db00`.
+    /// Audit matrix: handler_va `0x7db00`; accepted_stamps `Linux-only: 0x10084`; rm_cmd `handler 0x7db00`.
     /// Matrix note: Linux-only; unwrapped; 610 doc handler 0x88C00
     ///
     /// ABI (Linux-only; 620.73.04 shim handler `0x7db00`; 610 doc `0x88c00`):

@@ -718,10 +718,12 @@ nvapi! {
     /// Documented user-layout offsets (not typed in the sys structs): byte@+4
     /// caps (bit0 = kernel "editable" — the bit the public SetPstates20
     /// validation REQUIRES set, else -104), u32@+8 numPstates, @+12 numClocks,
-    /// @+16 numVoltages; per-pstate 968 B blocks at +20 (pstateId u32, 16 =
-    /// wildcard; enabled bit @+24; 22 x 44 B clock slots at +28: domain u32
-    /// (32 = wildcard), fmt dword @+4, enabled bit @+8, delta dword @+12 …),
-    /// voltage entries 32 B at +732.
+    /// @+16 numVoltages; per-pstate 968 B blocks at +20 (block layout:
+    /// 8-byte header: pstateId u32 at +0 (16 = wildcard), enabled bit at +4;
+    /// then 16 x 44 B clock slots at +8: domain u32 (32 = wildcard), fmt
+    /// dword @+4, enabled bit @+8, delta dword @+12 …; then 8 x 32 B voltage
+    /// entries at +712. Buffer-absolute offsets for pstate 0 are +20 pstateId,
+    /// +28 clock slot 0, and +732 voltage entry 0).
     ///
     /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
     /// `hPhysicalGPU` is a valid handle, and `pPstatesPrivateInfo` points to a

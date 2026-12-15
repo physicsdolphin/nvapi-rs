@@ -1896,9 +1896,11 @@ mod promoted_helper_tests {
     #[test]
     fn volt_policies_info_fixture_mask_entries_and_payload() {
         use sys::gpu::power::{NV_GPU_VOLT_POLICIES_INFO_V1, NV_GPU_VOLT_POLICIES_INFO_V1_STAMP};
-        let mut wire = NV_GPU_VOLT_POLICIES_INFO_V1::default();
-        wire.mask = 0b101;
-        wire.selected_index = 2;
+        let mut wire = NV_GPU_VOLT_POLICIES_INFO_V1 {
+            mask: 0b101,
+            selected_index: 2,
+            ..Default::default()
+        };
         wire.entries[0].type_code = 0;
         wire.entries[0].payload[0..4].copy_from_slice(&0x1122_3344u32.to_ne_bytes());
         wire.entries[2].type_code = 4;

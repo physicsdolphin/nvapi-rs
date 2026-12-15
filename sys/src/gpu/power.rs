@@ -3345,8 +3345,11 @@ pub struct NV_GPU_VOLT_POLICIES_STATUS_HEADER {
 
 impl Default for NV_GPU_VOLT_POLICIES_STATUS_HEADER {
     fn default() -> Self {
+        // The newest accepted tier, so a raw header/`Fn` caller gets a valid
+        // default stamp instead of the rejected zero stamp. V1/V2 callers set
+        // `version` explicitly (their tier defaults already do).
         Self {
-            version: 0,
+            version: NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
             mask: 0,
             _pad: [0; 64],
         }
@@ -3576,6 +3579,10 @@ mod volt_policies_wire_tests {
         assert_eq!(
             NV_GPU_VOLT_POLICIES_INFO_V1::default().version,
             NV_GPU_VOLT_POLICIES_INFO_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VOLT_POLICIES_STATUS_HEADER::default().version,
+            NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP
         );
         assert_eq!(
             NV_GPU_VOLT_POLICIES_STATUS_V1::default().header.version,

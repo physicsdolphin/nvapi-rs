@@ -409,6 +409,8 @@ impl Default for NV_GPU_VBIOS_SECURITY_INFO_V3 {
 }
 
 nvapi! {
+    // Multi-tier (V1/V2/V3) entry point: the pointer type stays opaque because
+    // the caller-selected stamp at +0 determines the concrete layout.
     pub type GPU_GetVbiosSecurityInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pSecurityInfo: *mut c_void) -> NvAPI_Status;
 
     /// Reads the VBIOS security info block. Struct stamps 0x1000C (V1, 12 B),
@@ -1728,6 +1730,8 @@ impl Default for NV_GPU_VBIOS_OEM_INFO_V1 {
 }
 
 nvapi! {
+    // Multi-tier (V1..V4) entry point: the pointer type stays opaque because
+    // the caller-selected stamp at +0 determines the concrete layout.
     pub type GPU_GetPCIEInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetPCIEInfo` (ID `0xe3795199`; family `Get`).
@@ -1754,7 +1758,7 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetPCIELinkSwitchErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+    pub type GPU_GetPCIELinkSwitchErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (ID `0xa96bddf9`; family `Get`).
     ///
@@ -1776,7 +1780,7 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetPCIELtrInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+    pub type GPU_GetPCIELtrInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_PCIE_LTR_INFO_V1) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELtrInfo` (ID `0xd662113a`; family `Get`).
     ///
@@ -1820,7 +1824,7 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetVbiosMxmVersionFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+    pub type GPU_GetVbiosMxmVersionFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut u32) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosMxmVersion` (ID `0xe1d5daba`; family `Get`).
     ///
@@ -1843,7 +1847,7 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetVbiosOemInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+    pub type GPU_GetVbiosOemInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_VBIOS_OEM_INFO_V1) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosOemInfo` (ID `0xbca92ad5`; family `Get`).
     ///

@@ -225,12 +225,19 @@ nvstruct! {
     /// V2 GSync display entry (96 B, exact stamp
     /// [`NV_GSYNC_DISPLAY_V2_STAMP`]).
     ///
-    /// The 621.40 helper `0x1803B0120` expands V1 16-byte entries into this
-    /// 0x60-stride internal layout; fields beyond `version` are opaque in the
-    /// audit (not decoded).
+    /// The 621.x helpers expand V1 16-byte entries into this 0x60-stride
+    /// layout (621.01 `sub_1803B11A0`/`sub_1803B1060`; 621.40
+    /// `0x1803B0120`). The first four fields mirror V1; the trailing 80 bytes
+    /// are driver-private and opaque.
     pub struct NV_GSYNC_DISPLAY_V2 {
         pub version: NvVersion,
-        pub payload: Array<[u8; 0x5C]>,
+        /// display identifier for displays.
+        pub displayId: u32,
+        /// Can this display be the master? (Read only)
+        pub isMasterable: BoolU32,
+        /// Is this display slave/master
+        pub syncState: NVAPI_GSYNC_DISPLAY_SYNC_STATE,
+        pub payload: Array<[u8; 0x50]>,
     }
 }
 
@@ -239,8 +246,12 @@ pub const NV_GSYNC_DISPLAY_V1_STAMP: u32 = 0x0001_0010;
 /// V2 display-entry stamp (`version = 2`, size `0x60` = 96 B).
 pub const NV_GSYNC_DISPLAY_V2_STAMP: u32 = 0x0002_0060;
 
-nvversion! { @NV_GSYNC_DISPLAY_V1(1) = 0x10 }
-nvversion! { @=NV_GSYNC_DISPLAY NV_GSYNC_DISPLAY_V2(2) = 0x60 }
+// Keep the public `NV_GSYNC_DISPLAY` alias on the documented V1 16-byte
+// field-decoded layout (matches nvapi.h and the pre-audit API). The 96-byte
+// V2 tier is available explicitly via `NV_GSYNC_DISPLAY_V2`; the 621.x
+// handlers accept both stamps.
+nvversion! { @=NV_GSYNC_DISPLAY NV_GSYNC_DISPLAY_V1(1) = 0x10 }
+nvversion! { @NV_GSYNC_DISPLAY_V2(2) = 0x60 }
 
 nvapi! {
     pub type GSync_GetTopologyFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, gsyncGpuCount: *mut u32, gsyncGPUs: *mut NV_GSYNC_GPU, gsyncDisplayCount: *mut u32, gsyncDisplays: *mut NV_GSYNC_DISPLAY) -> NvAPI_Status;
@@ -266,8 +277,9 @@ nvapi! {
     /// `0x20060` ([`NV_GSYNC_DISPLAY_V2_STAMP`], 96 B); helper `0x1803B0120`
     /// expands V1 entries to the 0x60-stride native layout. Any other stamp
     /// returns `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
-    /// [`NV_GSYNC_DISPLAY`] aliases the preferred V2 tier (default stamp
-    /// `0x20060`).
+    /// [`NV_GSYNC_DISPLAY`] aliases the documented V1 16-byte tier (default
+    /// stamp `0x10010`); callers that want the 96-byte V2 layout can pass
+    /// [`NV_GSYNC_DISPLAY_V2`] explicitly (stamp `0x20060`).
     pub unsafe fn NvAPI_GSync_GetTopology;
 }
 
@@ -283,7 +295,8 @@ nvapi! {
     /// ([`NV_GSYNC_DISPLAY_V1_STAMP`], 16 B) or V2 `0x20060`
     /// ([`NV_GSYNC_DISPLAY_V2_STAMP`], 96 B); helper `0x1803B0120` expands
     /// V1 entries to the 96-byte internal stride. Any other stamp returns
-    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. [`NV_GSYNC_DISPLAY`] aliases
+    /// the documented V1 tier (default stamp `0x10010`).
     pub unsafe fn NvAPI_GSync_SetSyncStateSettings;
 }
 
@@ -400,17 +413,16 @@ nvstruct! {
     /// Native V1 control-parameter layout (72 B, exact stamp
     /// [`NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP`]).
     ///
-    /// Helper `0x1803B0BE0` converts legacy low-16 layouts to/from this native
-    /// layout; only the trailing `multiplyDivide*` fields at +0x40/+0x44 are
-    /// decoded in the 621.40 audit. The preceding 0x3C bytes are opaque.
+    /// The 621.01 converter helpers `sub_1803B1770` / `sub_1803B1C60` map
+    /// this 72-byte native layout to/from the 80-byte internal native V2
+    /// layout. It has the same 32-byte header and two 20-byte delays as the
+    /// first 72 bytes of native V2, so the trailing bytes are part of the
+    /// second delay; there are no native V1 `multiplyDivide*` fields.
+    /// The payload bytes are opaque in the typed model.
     pub struct NV_GSYNC_CONTROL_PARAMS_NATIVE_V1 {
         pub version: NvVersion,
-        pub payload: Array<[u8; 0x3C]>,
-        /// +0x40: multiplier/divider mode.
-        pub multiplyDivideMode: NVAPI_GSYNC_MULTIPLY_DIVIDE_MODE,
-        /// +0x44: multiplier/divider value.
-        pub multiplyDivideValue: u8,
-        pub padding0: Array<[u8; 3]>,
+        /// Opaque native payload (+0x04..+0x48, 68 bytes).
+        pub payload: Array<[u8; 0x44]>,
     }
 }
 
@@ -418,18 +430,18 @@ nvstruct! {
     /// Native V2 control-parameter layout (80 B, exact stamp
     /// [`NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP`]).
     ///
-    /// Extends the native V1 layout with an 8-byte trailing region (the
-    /// handler writes through +0x4C); those bytes are opaque in the audit.
+    /// Extends the native V1 72-byte prefix with the two multiply/divide
+    /// fields at `+0x48` and `+0x4C` (verified in the 621.01 GetControl
+    /// handler `sub_1803B5850` and SetControl converter `sub_1803B1770`).
     pub struct NV_GSYNC_CONTROL_PARAMS_NATIVE_V2 {
         pub version: NvVersion,
-        pub payload: Array<[u8; 0x3C]>,
-        /// +0x40: multiplier/divider mode.
+        /// Opaque native payload (+0x04..+0x48, 68 bytes).
+        pub payload: Array<[u8; 0x44]>,
+        /// +0x48: multiplier/divider mode.
         pub multiplyDivideMode: NVAPI_GSYNC_MULTIPLY_DIVIDE_MODE,
-        /// +0x44: multiplier/divider value.
+        /// +0x4C: multiplier/divider value.
         pub multiplyDivideValue: u8,
         pub padding0: Array<[u8; 3]>,
-        /// +0x48..+0x50: unmodeled native V2 extension.
-        pub extra: Array<[u8; 8]>,
     }
 }
 
@@ -443,9 +455,12 @@ pub const NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP: u32 = 0x0001_0048;
 pub const NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP: u32 = 0x0002_0050;
 
 nvversion! { @NV_GSYNC_CONTROL_PARAMS_V1(1) = 0x40 }
-nvversion! { @NV_GSYNC_CONTROL_PARAMS_V2(2) = 0x48 }
+// Restore the documented public alias: `nvapi.h` defines
+// `NV_GSYNC_CONTROL_PARAMS` as the field-exposed legacy V2 72-byte layout
+// (stamp 0x20048). The native 80-byte tier is explicit opt-in.
+nvversion! { @=NV_GSYNC_CONTROL_PARAMS NV_GSYNC_CONTROL_PARAMS_V2(2) = 0x48 }
 nvversion! { @NV_GSYNC_CONTROL_PARAMS_NATIVE_V1(1) = 0x48 }
-nvversion! { @=NV_GSYNC_CONTROL_PARAMS NV_GSYNC_CONTROL_PARAMS_NATIVE_V2(2) = 0x50 }
+nvversion! { @NV_GSYNC_CONTROL_PARAMS_NATIVE_V2(2) = 0x50 }
 
 nvapi! {
     pub type GSync_GetControlParametersFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, pGsyncControls: *mut NV_GSYNC_CONTROL_PARAMS) -> NvAPI_Status;
@@ -460,8 +475,9 @@ nvapi! {
     /// [`NV_GSYNC_CONTROL_PARAMS_V2`], crate stamps `0x10040`/`0x20048`),
     /// converting through helper `0x1803B0BE0`. Any other stamp returns
     /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. [`NV_GSYNC_CONTROL_PARAMS`]
-    /// aliases the preferred native V2 tier and its [`Default`] writes
-    /// `0x20050`.
+    /// aliases the documented field-exposed legacy V2 tier (default stamp
+    /// `0x20048`); callers that want native V2 pass
+    /// [`NV_GSYNC_CONTROL_PARAMS_NATIVE_V2`] explicitly (stamp `0x20050`).
     pub unsafe fn NvAPI_GSync_GetControlParameters;
 }
 
@@ -477,7 +493,8 @@ nvapi! {
     /// wildcard tiers `{0x40, 0x48}`; other stamps return
     /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. The handler allocates and
     /// converts through a temporary 0x50-byte native V2 buffer when the caller
-    /// supplies a legacy layout.
+    /// supplies a legacy layout. [`NV_GSYNC_CONTROL_PARAMS`] aliases the
+    /// documented legacy V2 tier (default stamp `0x20048`).
     pub unsafe fn NvAPI_GSync_SetControlParameters;
 }
 
@@ -626,30 +643,54 @@ mod gsync_layout_tests {
         assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_V2>(), 0x48);
         assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_NATIVE_V1>(), 0x48);
         assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_NATIVE_V2>(), 0x50);
-        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS>(), 0x50);
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS>(), 0x48);
 
-        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, version), 0x00);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, polarity), 0x04);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, vmode), 0x08);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, interval), 0x0C);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, source), 0x10);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, flags), 0x14);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, syncSkew), 0x18);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_V1, startupDelay), 0x2C);
+
         assert_eq!(
-            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, multiplyDivideMode),
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_V2, multiplyDivideMode),
             0x40
         );
         assert_eq!(
-            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, multiplyDivideValue),
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_V2, multiplyDivideValue),
             0x44
         );
         assert_eq!(
-            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, multiplyDivideMode),
+            offset_of!(NV_GSYNC_CONTROL_PARAMS, multiplyDivideMode),
             0x40
+        );
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS, multiplyDivideValue),
+            0x44
+        );
+
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, version), 0x00);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, payload), 0x04);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, version), 0x00);
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, payload), 0x04);
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, multiplyDivideMode),
+            0x48
         );
         assert_eq!(
             offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, multiplyDivideValue),
-            0x44
+            0x4C
         );
 
         assert_eq!(NV_GSYNC_CONTROL_PARAMS_V1_STAMP, 0x0001_0040);
         assert_eq!(NV_GSYNC_CONTROL_PARAMS_V2_STAMP, 0x0002_0048);
         assert_eq!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP, 0x0001_0048);
         assert_eq!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP, 0x0002_0050);
+        assert_eq!(
+            <NV_GSYNC_CONTROL_PARAMS as StructVersion<2>>::NVAPI_VERSION.data,
+            0x0002_0048
+        );
         assert_eq!(
             <NV_GSYNC_CONTROL_PARAMS_NATIVE_V1 as StructVersion<1>>::NVAPI_VERSION.data,
             0x0001_0048
@@ -658,7 +699,7 @@ mod gsync_layout_tests {
             <NV_GSYNC_CONTROL_PARAMS_NATIVE_V2 as StructVersion<2>>::NVAPI_VERSION.data,
             0x0002_0050
         );
-        assert_eq!(NV_GSYNC_CONTROL_PARAMS::default().version.data, 0x0002_0050);
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS::default().version.data, 0x0002_0048);
     }
 
     #[test]
@@ -673,7 +714,12 @@ mod gsync_layout_tests {
         assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, isMasterable), 0x08);
         assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, syncState), 0x0C);
         assert_eq!(size_of::<NV_GSYNC_DISPLAY_V2>(), 0x60);
-        assert_eq!(size_of::<NV_GSYNC_DISPLAY>(), 0x60);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V2, version), 0x00);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V2, displayId), 0x04);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V2, isMasterable), 0x08);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V2, syncState), 0x0C);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V2, payload), 0x10);
+        assert_eq!(size_of::<NV_GSYNC_DISPLAY>(), 0x10);
         assert_eq!(NV_GSYNC_DISPLAY_V1_STAMP, 0x0001_0010);
         assert_eq!(NV_GSYNC_DISPLAY_V2_STAMP, 0x0002_0060);
         assert_eq!(
@@ -684,7 +730,12 @@ mod gsync_layout_tests {
             <NV_GSYNC_DISPLAY_V2 as StructVersion<2>>::NVAPI_VERSION.data,
             0x0002_0060
         );
-        assert_eq!(NV_GSYNC_DISPLAY::default().version.data, 0x0002_0060);
+        assert_eq!(
+            <NV_GSYNC_DISPLAY as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0010
+        );
+        assert_eq!(NV_GSYNC_DISPLAY::default().version.data, 0x0001_0010);
+        assert_eq!(NV_GSYNC_DISPLAY_V2::default().version.data, 0x0002_0060);
     }
 
     #[test]

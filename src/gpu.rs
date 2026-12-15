@@ -14777,11 +14777,16 @@ pub fn validate_pstates20_private_table(table: &[u8]) -> crate::NvapiResult<u32>
 
 /// Restamp a base-tier table for the extended retry: ensure the V2 extended
 /// tail is addressable and zero-initialized, then write the extended stamp.
+///
+/// The caller may pass a base-stamped buffer longer than V1 (extra trailing
+/// bytes are accepted by validation), so always truncate to the exact V2
+/// layout and clear the extended tail `[V1_SIZE..V2_SIZE)` before restamping.
+/// Otherwise stale caller bytes would become active extended entries on retry.
 fn restamp_pstates20_private_extended(table: &[u8]) -> Vec<u8> {
-    let mut retry = table.to_vec();
-    if retry.len() < PSTATE20_PRIVATE_TABLE_V2_SIZE {
-        retry.resize(PSTATE20_PRIVATE_TABLE_V2_SIZE, 0);
-    }
+    let keep = table.len().min(PSTATE20_PRIVATE_TABLE_V2_SIZE);
+    let mut retry = table[..keep].to_vec();
+    retry.resize(PSTATE20_PRIVATE_TABLE_V2_SIZE, 0);
+    retry[PSTATE20_PRIVATE_TABLE_V1_SIZE..].fill(0);
     retry[..4].copy_from_slice(&PSTATE20_PRIVATE_STAMP_EXTENDED.to_ne_bytes());
     retry
 }
@@ -18370,6 +18375,39 @@ mod fixer_regression_tests {
     }
 
     #[test]
+    fn pstates20_private_extended_retry_clears_stale_or_oversized_tail() {
+        // A base-stamped buffer may be longer than V1 (validation accepts extra
+        // bytes); on restamp its tail must not surface as extended entries.
+        let mut oversized = vec![0xA5u8; PSTATE20_PRIVATE_TABLE_V2_SIZE + 64];
+        write_u32(&mut oversized, 0, PSTATE20_PRIVATE_STAMP_BASE);
+        oversized[0x100] = 0x5A;
+        let retry = restamp_pstates20_private_extended(&oversized);
+        assert_eq!(retry.len(), PSTATE20_PRIVATE_TABLE_V2_SIZE);
+        assert_eq!(read_u32(&retry, 0), PSTATE20_PRIVATE_STAMP_EXTENDED);
+        assert_eq!(retry[0x100], 0x5A);
+        assert!(
+            retry[PSTATE20_PRIVATE_TABLE_V1_SIZE..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // A base-stamped buffer between V1 and V2 length is padded/cleared too.
+        let mut mid = vec![0x3Cu8; PSTATE20_PRIVATE_TABLE_V1_SIZE + 17];
+        write_u32(&mut mid, 0, PSTATE20_PRIVATE_STAMP_BASE);
+        let retry = restamp_pstates20_private_extended(&mid);
+        assert_eq!(retry.len(), PSTATE20_PRIVATE_TABLE_V2_SIZE);
+        assert_eq!(
+            retry[4..PSTATE20_PRIVATE_TABLE_V1_SIZE],
+            mid[4..PSTATE20_PRIVATE_TABLE_V1_SIZE]
+        );
+        assert!(
+            retry[PSTATE20_PRIVATE_TABLE_V1_SIZE..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
     fn clk_domains_prefill_invariant_rejects_magic_or_mask_mismatch() {
         assert!(clk_domains_v2_prefill_ok(0x261A4, 0x3FF, 0x3FF));
         assert!(!clk_domains_v2_prefill_ok(0, 0x3FF, 0x3FF));
@@ -18636,15 +18674,17 @@ mod fixer_regression_tests {
     fn vbios_security_v2_v3_decode_layouts_and_esc_data() {
         use crate::sys::gpu::{NV_GPU_VBIOS_SECURITY_INFO_V2, NV_GPU_VBIOS_SECURITY_INFO_V3};
 
-        let mut v2 = NV_GPU_VBIOS_SECURITY_INFO_V2::default();
-        v2.status = 6;
-        v2.mode = 2;
-        v2.day = 30;
-        v2.month = 6;
-        v2.year = 2026;
-        v2.second_day = 15;
-        v2.second_month = 7;
-        v2.second_year = 2025;
+        let mut v2 = NV_GPU_VBIOS_SECURITY_INFO_V2 {
+            status: 6,
+            mode: 2,
+            day: 30,
+            month: 6,
+            year: 2026,
+            second_day: 15,
+            second_month: 7,
+            second_year: 2025,
+            ..Default::default()
+        };
         for (dst, src) in v2
             .esc_data_oem_info
             .iter_mut()
@@ -18666,17 +18706,19 @@ mod fixer_regression_tests {
         assert_eq!(d2.second_date_string().as_deref(), Some("2025-07-15"));
         assert_eq!(d2.esc_data_oem_info, "N152G614JV");
 
-        let mut v3 = NV_GPU_VBIOS_SECURITY_INFO_V3::default();
-        v3.status = 4;
-        v3.mode = 3;
-        v3.day = 1;
-        v3.month = 12;
-        v3.year = 2025;
-        v3.second_day = 2;
-        v3.second_month = 1;
-        v3.second_year = 2026;
-        v3.subcmd11_low16 = 0x1234;
-        v3.aux_24_word = 0xABCD;
+        let mut v3 = NV_GPU_VBIOS_SECURITY_INFO_V3 {
+            status: 4,
+            mode: 3,
+            day: 1,
+            month: 12,
+            year: 2025,
+            second_day: 2,
+            second_month: 1,
+            second_year: 2026,
+            subcmd11_low16: 0x1234,
+            aux_24_word: 0xABCD,
+            ..Default::default()
+        };
         for (dst, src) in v3.esc_data_oem_info.iter_mut().zip(b"GPU Board".iter()) {
             *dst = *src as _;
         }
@@ -19409,13 +19451,13 @@ pub struct PcieLtrInfo {
     pub flags: u8,
     /// Bit view of [`Self::flags`].
     pub flag_bits: [bool; 3],
-    /// RM response field at `+4` (opaque).
+    /// Wire field at `+6` (RM response `+54`, opaque).
     pub value_a: u16,
-    /// RM response field at `+6` (opaque).
+    /// Wire field at `+8` (RM response `+56`, opaque).
     pub scale_a: u8,
-    /// RM response field at `+8` (opaque).
+    /// Wire field at `+10` (RM response `+58`, opaque).
     pub value_b: u16,
-    /// RM response field at `+10` (opaque).
+    /// Wire field at `+12` (RM response `+60`, opaque).
     pub scale_b: u8,
 }
 
@@ -19629,10 +19671,6 @@ mod promoted_helper_tests {
         assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE, 0x0A0C);
         assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP, 0x0002_100C);
         assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE, 0x100C);
-        // The high-level parser reads counts at +0x04 and +0x408; both tiers
-        // must at least cover that header area (guards against size typos).
-        assert!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE >= 0x40C);
-        assert!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE >= 0x40C);
     }
 
     #[test]
@@ -19706,8 +19744,10 @@ mod promoted_helper_tests {
         assert!(decoded.trailer_may_be_zero);
         assert_eq!(decoded.raw.len(), 0xB4);
 
-        let mut wrong = NV_GPU_PCIE_INFO_V4::default();
-        wrong.version = NV_GPU_PCIE_INFO_V3_STAMP;
+        let wrong = NV_GPU_PCIE_INFO_V4 {
+            version: NV_GPU_PCIE_INFO_V3_STAMP,
+            ..Default::default()
+        };
         assert_eq!(
             PcieInfo::from_v4(wrong).unwrap_err().status,
             sys::Status::Error
@@ -19746,8 +19786,10 @@ mod promoted_helper_tests {
         assert!(!decoded_v2.trailer_may_be_zero);
         assert_eq!(decoded_v2.raw.len(), 0xA4);
 
-        let mut v3 = NV_GPU_PCIE_INFO_V3::default();
-        v3.flags_ac = 0;
+        let v3 = NV_GPU_PCIE_INFO_V3 {
+            flags_ac: 0,
+            ..Default::default()
+        };
         let decoded_v3 = PcieInfo::from_v3(v3).unwrap();
         assert_eq!(decoded_v3.version, 3);
         assert_eq!(decoded_v3.records.len(), 5);

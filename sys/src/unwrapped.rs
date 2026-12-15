@@ -1181,8 +1181,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPstateLimitsInfo,
         family: "Get",
         handler_va: 0x1a630,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "Win621.40: 0x10088",
+        rm_cmd: "Win621.40: 0x07000091 -> internal 0x238",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1191,8 +1191,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPstates,
         family: "Get",
         handler_va: 0x1b210,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "Win621.40: 0x12494",
+        rm_cmd: "Win621.40: delegates GetPstatesEx(flags=0)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1211,8 +1211,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPstatesInfo,
         family: "Get",
         handler_va: 0x1c720,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "Win621.40: 0x11890|0x22494|0x32494",
+        rm_cmd: "Win621.40: trampoline GetPstatesInfoEx(flags=0)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2561,8 +2561,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfVfTablesGetInfo,
         family: "PerfVf",
         handler_va: 0x6dfa0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "Win621.40: 0x10A0C|0x2100C",
+        rm_cmd: "undecoded (RM candidates 0x2080a0a0/0x2080a0a1)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2961,7 +2961,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetDriverAndBranchVersionEx,
         family: "SYS_",
         handler_va: 0x7db00,
-        accepted_stamps: "unknown (Linux-only)",
+        accepted_stamps: "Linux-only: 0x10084",
         rm_cmd: "handler 0x7db00",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4297,7 +4297,7 @@ const _: () = {
 // ---------------------------------------------------------------------------
 
 // Typed-wrapper implementation groups (audit remediation). Wrapper blocks
-// for the 360 MISSING/PARTIAL audit APIs were split into these files; all
+// for the 334 MISSING/PARTIAL audit APIs were split into these files; all
 // names remain re-exported here so `crate::api::*` coverage is unchanged.
 mod clock_power;
 mod fan_illum_misc;
