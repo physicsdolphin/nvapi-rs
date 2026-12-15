@@ -445,12 +445,34 @@ impl Gpu {
         // Sensor ordering matters: positional consumers (nvoc-python/TUI/GUI)
         // take `sensors.first()` as the core temperature, so Core MUST be
         // emitted first.
-        // Truly best-effort: a fault in the optional private ThermChannel
-        // pair (e.g. an unsupported stamp on another driver branch) must not
-        // fail the whole status query; fall back to thermal_settings below.
-        let therm_info = self.thermal_channel_info().ok();
+        // Best-effort only for absent-feature results: the private ThermChannel
+        // pair is optional (pre-Pascal may not expose GetInfo, some driver
+        // branches reject a stamp with NotSupported/NoImplementation), so
+        // those statuses fall back to `thermal_settings` below with a warning.
+        // Unexpected faults (generic -1, permission/transport errors) still
+        // propagate instead of silently dropping every sensor reading.
+        let therm_info = match allowable_result(self.thermal_channel_info())? {
+            Ok(info) => Some(info),
+            Err(e) => {
+                log::warn!(
+                    "ThermChannelGetInfo unavailable; falling back to thermal_settings: {e}"
+                );
+                None
+            }
+        };
         let therm_status = match therm_info.as_ref() {
-            Some(i) if i.channel_mask != 0 => self.thermal_channel_status(i.channel_mask).ok(),
+            Some(i) if i.channel_mask != 0 => {
+                match allowable_result(self.thermal_channel_status(i.channel_mask))? {
+                    Ok(status) => Some(status),
+                    Err(e) => {
+                        log::warn!(
+                            "ThermChannelGetStatus unavailable for mask {:#x}; falling back to thermal_settings: {e}",
+                            i.channel_mask
+                        );
+                        None
+                    }
+                }
+            }
             _ => None,
         };
 

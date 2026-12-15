@@ -2949,28 +2949,39 @@ impl PhysicalGpu {
     /// Records decode as (tag, size-in-MiB, physical base) — see
     /// [`BarRecord`] for the live-verified semantics.
     ///
-    /// Version ladder: try the unstamped legacy 136-byte R465 layout FIRST
-    /// (that handler ignores the caller's version dword) — 621.01 rejects an
-    /// unstamped/zero version with INCOMPATIBLE_STRUCT_VERSION, so on newer
-    /// drivers the request falls through to the stamped 328-byte layouts:
-    /// V2 0x20148 first, then V1 0x10088 (both use 40-byte records). Each
-    /// stamped echo is checked before decoding.
+    /// Version ladder: try the unstamped legacy R465 layout FIRST (that
+    /// handler ignores the caller's version dword) — newer drivers reject an
+    /// unstamped/zero version, so the request falls through to the stamped
+    /// 328-byte layouts: V2 0x20148 first, then V1 0x10088 (both use 40-byte
+    /// records). Each stamped echo is checked before decoding.
+    ///
+    /// The legacy probe deliberately uses a full 328-byte `NV_GPU_BAR_INFO`
+    /// backing allocation (cast to the 136-byte legacy view only after
+    /// success): the 621.01 V1/V2 handlers write 40-byte records, so handing
+    /// the driver a 136-byte stack buffer is only safe if every versioned
+    /// handler validates its version dword before writing.
     pub fn bar_info(&self) -> crate::NvapiResult<Vec<BarRecord>> {
         trace!("gpu.bar_info()");
         use crate::sys::gpu::{NV_GPU_BAR_INFO, NV_GPU_BAR_INFO_LEGACY};
+        let retryable = |status: Status| {
+            matches!(
+                status,
+                Status::IncompatibleStructVersion | Status::NotSupported | Status::NoImplementation
+            )
+        };
         // Legacy unstamped R465 layout (136 B, 16-byte records). The R465
         // handler has no version check and fills this layout even if the
         // dword is zeroed; probing stamped layouts first on R465 would pass
         // the echo check but misparse 16-byte records as 40-byte stride.
-        let mut legacy = unsafe { std::mem::zeroed::<NV_GPU_BAR_INFO_LEGACY>() };
-        let st = unsafe {
-            sys::api::NvAPI_GPU_GetBarInfo(
-                self.0,
-                ptr::from_mut(&mut legacy).cast::<NV_GPU_BAR_INFO>(),
-            )
-        };
+        let mut legacy_storage = unsafe { std::mem::zeroed::<NV_GPU_BAR_INFO>() };
+        let st = unsafe { sys::api::NvAPI_GPU_GetBarInfo(self.0, &mut legacy_storage) };
         let legacy_err = match crate::status_result(sys::Api::NvAPI_GPU_GetBarInfo, st) {
             Ok(()) => {
+                // SAFETY: the two layouts share the 8-byte header and a
+                // contiguous record area starting at +8; `legacy_storage` is
+                // the larger (328-byte) allocation and is 4-byte aligned.
+                let legacy =
+                    unsafe { &*ptr::from_ref(&legacy_storage).cast::<NV_GPU_BAR_INFO_LEGACY>() };
                 let count = legacy.bar_count();
                 let mut out = Vec::with_capacity(count);
                 for k in 0..count {
@@ -2987,6 +2998,9 @@ impl PhysicalGpu {
             }
             Err(e) => e,
         };
+        if !retryable(legacy_err.status) {
+            return Err(legacy_err);
+        }
         let mut last_err = legacy_err;
         for magic in [NV_GPU_BAR_INFO::MAGIC_V2, NV_GPU_BAR_INFO::MAGIC_V1] {
             let mut bar = unsafe { std::mem::zeroed::<NV_GPU_BAR_INFO>() };
@@ -2995,6 +3009,10 @@ impl PhysicalGpu {
             match crate::status_result(sys::Api::NvAPI_GPU_GetBarInfo, st) {
                 Ok(()) => {
                     if bar.version != magic {
+                        last_err = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_GetBarInfo,
+                            Status::IncompatibleStructVersion,
+                        );
                         continue;
                     }
                     let count = bar.bar_count();
@@ -3011,7 +3029,7 @@ impl PhysicalGpu {
                     }
                     return Ok(out);
                 }
-                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                Err(e) if retryable(e.status) => {
                     last_err = e;
                 }
                 Err(e) => return Err(e),
@@ -11762,7 +11780,7 @@ impl PhysicalGpu {
                     supported,
                     layout: "v2_4slot",
                     reason: (!supported)
-                        .then_some("driver returned an empty 0x200DC fan-curve table"),
+                        .then_some("driver returned an empty 0x200DC fan-curve table".to_string()),
                     legacy_flags: Vec::new(),
                 })
             }
@@ -11781,8 +11799,9 @@ impl PhysicalGpu {
                             curves,
                             supported,
                             layout: "v2_1slot",
-                            reason: (!supported)
-                                .then_some("driver returned an empty 0x2004C fan-curve table"),
+                            reason: (!supported).then_some(
+                                "driver returned an empty 0x2004C fan-curve table".to_string(),
+                            ),
                             legacy_flags: Vec::new(),
                         })
                     }
@@ -11798,7 +11817,8 @@ impl PhysicalGpu {
                                 supported: false,
                                 layout: "legacy_v1",
                                 reason: Some(
-                                    "legacy 0x10038 fan-policy table exposes policy IDs only; temperature/RPM curve points are not available on this driver",
+                                    "legacy 0x10038 fan-policy table exposes policy IDs only; temperature/RPM curve points are not available on this driver"
+                                        .to_string(),
                                 ),
                                 legacy_flags: flags,
                             }),
@@ -11807,7 +11827,8 @@ impl PhysicalGpu {
                                 supported: false,
                                 layout: "none",
                                 reason: Some(
-                                    "driver reports no fan-policy table (fanless/SoC GPU)",
+                                    "driver reports no fan-policy table (fanless/SoC GPU)"
+                                        .to_string(),
                                 ),
                                 legacy_flags: Vec::new(),
                             }),
@@ -11818,7 +11839,9 @@ impl PhysicalGpu {
                                 // undocumented status) must still degrade to
                                 // the historical empty/unsupported result
                                 // rather than turning get-fan-curve into an
-                                // error.
+                                // error. Keep the underlying driver error text
+                                // in the returned reason so library/Python
+                                // callers retain it without the CLI ledger.
                                 trace!(
                                     "gpu.fan_curves_detailed: legacy 0x10038 probe failed ({legacy_err}); reporting no fan-policy table"
                                 );
@@ -11826,9 +11849,9 @@ impl PhysicalGpu {
                                     curves: Vec::new(),
                                     supported: false,
                                     layout: "none",
-                                    reason: Some(
-                                        "driver reports no fan-policy table (legacy probe also failed)",
-                                    ),
+                                    reason: Some(format!(
+                                        "driver reports no fan-policy table (0x200DC: {big_err}; 0x2004C: {small_err}; legacy 0x10038: {legacy_err})"
+                                    )),
                                     legacy_flags: Vec::new(),
                                 })
                             }
@@ -15019,8 +15042,9 @@ pub struct FanCurvesInfo {
     /// `"v2_4slot"` (0x200DC), `"v2_1slot"` (0x2004C), `"legacy_v1"`
     /// (0x10038 policy-ID/enable-flag table, no curve points), or `"none"`.
     pub layout: &'static str,
-    /// Human-readable reason when `supported` is false.
-    pub reason: Option<&'static str>,
+    /// Human-readable reason when `supported` is false. Owned because
+    /// driver error text may be embedded in the degradation reason.
+    pub reason: Option<String>,
     /// Legacy `0x10038` policy id/flags when `layout == "legacy_v1"`.
     pub legacy_flags: Vec<FanPolicyFlag>,
 }
@@ -17404,6 +17428,10 @@ mod remediation_group2_tests {
         };
         assert_eq!(pair(885828)[0], 1410116);
         assert_eq!(pair(83996)[0], 85016);
+        // 209092 info (128-byte mask) keeps the larger-capacity 221508
+        // control fallback when the same-tier control handler refuses.
+        assert_eq!(pair(209092)[0], 209092);
+        assert!(pair(209092).contains(&221508));
         for c in vfe_tiers::EQU_CONTROL_STAMPS {
             assert!(
                 vfe_tiers::EQU_TIERS
@@ -18100,6 +18128,9 @@ mod fixer_regression_tests {
         use crate::sys::gpu::{NV_GPU_BAR_INFO, NV_GPU_BAR_INFO_LEGACY};
         assert_eq!(size_of::<NV_GPU_BAR_INFO>(), 328);
         assert_eq!(size_of::<NV_GPU_BAR_INFO_LEGACY>(), 136);
+        // The legacy probe backs its 136-byte view with this full allocation.
+        assert_eq!(std::mem::offset_of!(NV_GPU_BAR_INFO, bars), 8);
+        assert_eq!(std::mem::offset_of!(NV_GPU_BAR_INFO_LEGACY, bars), 8);
         let mut bar = unsafe { std::mem::zeroed::<NV_GPU_BAR_INFO>() };
         bar.version = NV_GPU_BAR_INFO::MAGIC_V2;
         bar.bar_count = 4;

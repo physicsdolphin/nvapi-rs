@@ -4410,7 +4410,7 @@ pub mod undocumented {
             },
             EquTier {
                 info_stamp: 209092,
-                control_stamps: &[209092],
+                control_stamps: &[209092, 221508],
             },
             EquTier {
                 info_stamp: 83996,

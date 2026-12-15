@@ -1194,8 +1194,11 @@ impl NV_GPU_BAR_INFO {
 nvstruct! {
     /// Pre-versioning R465 caller buffer for [`NvAPI_GPU_GetBarInfo`]
     /// (136 bytes, unstamped): count at +4 and 8 × 16-byte records at +8.
-    /// Kept only as the legacy fallback when both stamped layouts are
-    /// rejected with INCOMPATIBLE_STRUCT_VERSION.
+    /// Probed first for R465 compatibility (that handler ignores the version
+    /// dword); newer drivers reject the zero version and fall through to the
+    /// stamped layouts. Callers should back the probe with a full 328-byte
+    /// [`NV_GPU_BAR_INFO`] allocation so a versioned handler cannot overflow
+    /// the legacy-sized view.
     pub struct NV_GPU_BAR_INFO_LEGACY {
         /// unused by the R465 handler (leave zeroed)
         pub reserved: u32,
