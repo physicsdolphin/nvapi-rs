@@ -1143,14 +1143,11 @@ fn decode_therm_status_records(
     if buf.len() < header_len + cap * rec_stride {
         return Err(sys::ArgumentRangeError::new(buf.len() as i64));
     }
-    let mut mask = if requested_mask == 0 {
+    let mask = if requested_mask == 0 {
         returned_mask
     } else {
         returned_mask & requested_mask
     };
-    if mask == 0 && requested_mask != 0 {
-        mask = requested_mask & returned_mask;
-    }
     let mut temps = Vec::new();
     for i in 0..cap.min(32) {
         if mask & (1u32 << i) == 0 {

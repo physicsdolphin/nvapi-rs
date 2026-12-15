@@ -1102,17 +1102,31 @@ impl Default for NV_GPU_UUID_V1 {
 }
 
 // ------------------------------------------------------------------
-// PCI-e link control + BAR topology (R465 IDA, nvapi64_46296.dll).
-// All three handlers live behind RM escapes in the 0x070000xx family;
-// none carries a version stamp.
+// PCI-e link control + BAR topology (R465 + 621.01 IDA).
+// All three handlers live behind RM escapes in the 0x070000xx family.
 // ------------------------------------------------------------------
 //
-// GetBarInfo (ID 0xE4B701E3, handler @0x1801C9910): `fn(hGpu, pInfo)` —
-// escape 0x0700004E, 192-byte scratch (gpu handle at +0x30, BAR table at
-// +0x40). Caller struct has NO version dword; the handler writes count at
-// +4 (guarded ≤ 8) and 16-byte records at +8: {u32 tag, u32 size-or-flags,
-// u64 base}. Read-only, no capability gate (only the NVAPI-initialized
-// check).
+// GetBarInfo (ID 0xE4B701E3):
+// - R465 handler @0x1801C9910 has NO version check: escape 0x0700004E,
+//   192-byte scratch (gpu handle at +0x30, BAR table at +0x40). Caller
+//   struct has no version dword; handler writes count at +4 (≤ 8) and
+//   16-byte records at +8: {u32 tag, u32 size-or-flags, u64 base}.
+// - 621.01 handler @0x18018E7E0 (`nvapi64_impl.dll`) checks the first
+//   dword: it accepts only 0x10088 (V1) or 0x20148 (V2) and rejects
+//   everything else with -9. Layout is a 328-byte V2 buffer:
+//     +0  u32 magic (0x20148)
+//     +4  u8  bar_count (≤ 8)
+//     +5  pad[3]
+//     +8  8 × 40-byte records:
+//         +0  u32 tag
+//         +4  u32 size_mib (raw size >> 20)
+//         +8  u64 base
+//         +16 u64 size_bytes (V2 only; V1 leaves this zero)
+//         +24 u64 reserved
+//   V1 (0x10088) uses the same 40-byte record stride but omits the
+//   size_bytes write. IMPORTANT: the handler always writes 40-byte-strided
+//   records, so callers must pass a 328-byte buffer even for V1 to avoid
+//   overflowing a 136-byte buffer when count > 3.
 //
 // SetCurrentPCIEWidth (ID 0x3F28E1B9, @0x1801EE360) and
 // SetCurrentPCIESpeed (ID 0x3BD32008, @0x1801EE1F0): `fn(hGpu, value)` —
@@ -1123,25 +1137,87 @@ impl Default for NV_GPU_UUID_V1 {
 // fan/PCIe surfaces are owned elsewhere (e.g. 1650 SUPER). On gated
 // boards the refuse path runs before any escape.
 nvstruct! {
-    /// Caller buffer for [`NvAPI_GPU_GetBarInfo`] (136 B, unstamped): the
-    /// handler writes the BAR count at +4 and up to 8 sixteen-byte records
-    /// at +8. Fields are raw pending live decode; on any PCIe part the
-    /// 64-bit lane reads as the BAR base address.
+    /// Caller buffer for [`NvAPI_GPU_GetBarInfo`] on versioned drivers
+    /// (621.01+): 328-byte V2 layout = 8-byte header + 8 × 40-byte records.
+    /// Stamp with [`Self::MAGIC_V2`] (0x20148) first, falling back to
+    /// [`Self::MAGIC_V1`] (0x10088) on older stamped drivers.
     pub struct NV_GPU_BAR_INFO {
+        /// handler-accepted version magic (u32, no NvVersion packing):
+        /// 0x10088 (V1) or 0x20148 (V2)
+        pub version: u32,
+        /// number of valid records in `bars` (driver-written, ≤ 8)
+        pub bar_count: u8,
+        pub padding: Padding<[u8; 3]>,
+        /// 8 × 40-byte records (see module comment for field offsets)
+        pub bars: Array<[[u8; 40]; 8]>,
+    }
+}
+
+impl NV_GPU_BAR_INFO {
+    /// Accepted V1 magic (version 1, legacy size 0x88 = 136).
+    pub const MAGIC_V1: u32 = 0x10088;
+    /// Accepted V2 magic (version 2, size 0x148 = 328).
+    pub const MAGIC_V2: u32 = 0x20148;
+    /// Size of one BAR record in the versioned layout.
+    pub const RECORD_STRIDE: usize = 40;
+    /// Maximum number of BAR records.
+    pub const MAX_BARS: usize = 8;
+
+    /// Clamped record count (driver may write anything; cap at 8).
+    pub fn bar_count(&self) -> usize {
+        (self.bar_count as usize).min(Self::MAX_BARS)
+    }
+
+    fn rec(&self, index: usize) -> Option<&[u8; 40]> {
+        if index >= self.bar_count() {
+            return None;
+        }
+        self.bars.data.get(index)
+    }
+
+    /// The (tag, size_mib, base) triple of record `index`.
+    pub fn record(&self, index: usize) -> Option<(u32, u32, u64)> {
+        let r = self.rec(index)?;
+        let tag = u32::from_le_bytes(r[0..4].try_into().ok()?);
+        let size_mib = u32::from_le_bytes(r[4..8].try_into().ok()?);
+        let base = u64::from_le_bytes(r[8..16].try_into().ok()?);
+        Some((tag, size_mib, base))
+    }
+
+    /// V2 raw size in bytes (`rec+16`; zero on V1 or an I/O BAR).
+    pub fn record_size_bytes(&self, index: usize) -> Option<u64> {
+        let r = self.rec(index)?;
+        Some(u64::from_le_bytes(r[16..24].try_into().ok()?))
+    }
+}
+
+nvstruct! {
+    /// Pre-versioning R465 caller buffer for [`NvAPI_GPU_GetBarInfo`]
+    /// (136 bytes, unstamped): count at +4 and 8 × 16-byte records at +8.
+    /// Kept only as the legacy fallback when both stamped layouts are
+    /// rejected with INCOMPATIBLE_STRUCT_VERSION.
+    pub struct NV_GPU_BAR_INFO_LEGACY {
         /// unused by the R465 handler (leave zeroed)
         pub reserved: u32,
         /// number of valid records in `bars` (driver-written, ≤ 8)
         pub bar_count: u8,
         pub padding: Padding<[u8; 3]>,
-        /// per-BAR records: {tag u32, size/flags u32, base u64} — 16 B each,
-        /// stored as four u32 lanes (lanes 2..3 form the little-endian u64 base).
+        /// per-BAR records: {tag u32, size/flags u32, base u64} — 16 B each.
         pub bars: Array<[[u32; 4]; 8]>,
     }
 }
 
-impl NV_GPU_BAR_INFO {
-    /// The (tag, size, base) triple of record `index`.
+impl NV_GPU_BAR_INFO_LEGACY {
+    /// Clamped legacy record count.
+    pub fn bar_count(&self) -> usize {
+        (self.bar_count as usize).min(NV_GPU_BAR_INFO::MAX_BARS)
+    }
+
+    /// The (tag, size, base) triple of legacy record `index`.
     pub fn record(&self, index: usize) -> Option<(u32, u32, u64)> {
+        if index >= self.bar_count() {
+            return None;
+        }
         let r = self.bars.data.get(index)?;
         let base = (r[2] as u64) | ((r[3] as u64) << 32);
         Some((r[0], r[1], base))

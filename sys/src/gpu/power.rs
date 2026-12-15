@@ -569,30 +569,27 @@ pub mod undocumented {
     }
 
     // ------------------------------------------------------------------
-    // VoltVoltDevicesGetInfo (0xA38ACF9D, R465 handler @0x180202600) — the
-    // melonVolt VOLTAGE-DOMAIN ("device") enumerator, sibling of the rail
-    // builder above but a different RM surface (escape id 117440913 =
-    // 0x07000091 family, 2264B internal buffer). Stamp: 0x10F48 (v1|3912)
-    // on ALL branches 391→610 (610 adds a v15|41240 stamp 0x7A118); plain
-    // equality gate (IDA 538: `*a2 != 69448`).
-    // Caller layout: version dword + present-mask dword (@+4) + 32 entries
-    // of 30 dwords (120 B) + a 64-byte trailing block (unwritten by the
-    // 538 handler; part of the stamped size) = 3912 B total. The driver
-    // walks its internal 56 B/device records (14 dwords) against the mask
-    // bits:
-    //   entry dword[18] ← device TYPE byte (@internal+64): only type 1
-    //     (voltage rail) and type 3 (monitor) are valid — anything else →
-    //     -5 with entry[18] = -1;
-    //   type 3 additionally fills dword[23]/[24]/[26] + bytes 100/108;
-    //   type 1 fills three 12-byte (u8 triplets) groups @92..127 — the
-    //     min/max/current voltage triplet lanes;
-    //   every valid entry: dwords[20..22] ← internal[18..20], bytes
-    //     76..78 ← internal[66..68]; present bit `1 << k` ORed into +4.
+    // VoltVoltDevicesGetInfo (0xA38ACF9D, R465 handler @0x180202600,
+    // 621.01 handler sub_1801D1040) — the melonVolt VOLTAGE-DOMAIN
+    // ("device") enumerator, sibling of the rail builder above but a
+    // different RM surface (escape 0x07000091 family). Accepted caller
+    // stamp: 0x10F48 (v1|3912) ONLY on Linux 620 and Windows 621.01; the
+    // Windows 621.01 handler is a plain equality gate on 0x10F48 and rejects
+    // 0x7A118 with -9 (0x7A118 is the 499,992 B internal buffer capacity,
+    // not a caller stamp). Caller layout: version dword + present-mask dword
+    // (@+4) + 32 entries of 30 dwords (120 B) + 64-byte trailing block =
+    // 3912 B. Field map (621.01 + R465 live): [16] handler-mapped type code,
+    // [17] packed id (low byte 1=rail / 3=monitor, byte 2 = domain),
+    // [18] min µV, [19] max µV, [20] step µV, [21] min µV, [22] default µV,
+    // [23] opaque driver domain/rail reference (live RTX 2070 4/18; GB10
+    // 4/18/5/19 — NOT a VoltRails rail bit); present bit `1 << k` ORed
+    // into +4.
     // ------------------------------------------------------------------
     nvapi! {
         /// melonVolt voltage-domain enumerator (NDA, ID 0xA38ACF9D): fills
         /// the device present mask + per-device descriptor table (see the
-        /// layout comment above). Stamp 0x10F48 universal 391→610.
+        /// layout comment above). Stamp 0x10F48 only on Linux 620 and
+        /// Windows 621.01; 0x7A118 is rejected -9.
         pub unsafe fn NvAPI_GPU_VoltVoltDevicesGetInfo(hPhysicalGPU: NvPhysicalGpuHandle, pInfo: *mut NV_GPU_VOLT_DEVICES_INFO) -> NvAPI_Status;
     }
 
@@ -615,14 +612,16 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_VOLT_DEVICES_INFO NV_GPU_VOLT_DEVICES_INFO_V1(1) = 3912 }
 
-    /// Windows-610 alternate stamp 0x7A118 (v15|41240) — REJECTED with -9
-    /// by the Linux 620 shim; kept only as a documented constant so callers
-    /// do not add it to the fallback ladder. Live V1 (0x10F48) entry map:
-    /// dword 17 = packed id (low byte 1=rail / 3=monitor, byte 2 = group),
-    /// dword 18 = min µV (live 300000/400000 — NOT the type dword the old
-    /// handler comment claimed), 19 max, 20 step, 21 min (duplicate), 22
-    /// default, 23 rail_index (live 4/18/5/19, outside rail_mask 0x3),
-    /// 24 = 220/200, 25 = 0xFF.
+    /// Alternate stamp 0x7A118 (v15|41240) — REJECTED with -9 on both the
+    /// Linux 620 shim and Windows 621.01 (handler `sub_1801D1040` is a plain
+    /// equality gate on 0x10F48; 0x7A118 is the internal buffer capacity,
+    /// 499,992 B, not an accepted caller stamp). Kept only as a documented
+    /// constant so callers do not add it to the fallback ladder. Live V1
+    /// (0x10F48) entry map: [16] handler-mapped type code, [17] packed id
+    /// (low byte 1=rail / 3=monitor, byte 2 = group), [18] min µV,
+    /// [19] max, [20] step, [21] min, [22] default, [23] opaque driver
+    /// domain/rail reference (live RTX 2070 4/18; GB10 4/18/5/19 — NOT a
+    /// VoltRails rail bit), [24]/[25] = 160/0xFF.
     pub const NV_GPU_VOLT_DEVICES_INFO_V15_MAGIC: u32 = 0x7A118;
     pub const NV_GPU_VOLT_DEVICES_INFO_V1_MAGIC: u32 = 0x10F48;
 

@@ -445,11 +445,12 @@ impl Gpu {
         // Sensor ordering matters: positional consumers (nvoc-python/TUI/GUI)
         // take `sensors.first()` as the core temperature, so Core MUST be
         // emitted first.
-        let therm_info = allowable_result(self.thermal_channel_info())?.ok();
+        // Truly best-effort: a fault in the optional private ThermChannel
+        // pair (e.g. an unsupported stamp on another driver branch) must not
+        // fail the whole status query; fall back to thermal_settings below.
+        let therm_info = self.thermal_channel_info().ok();
         let therm_status = match therm_info.as_ref() {
-            Some(i) if i.channel_mask != 0 => {
-                allowable_result(self.thermal_channel_status(i.channel_mask))?.ok()
-            }
+            Some(i) if i.channel_mask != 0 => self.thermal_channel_status(i.channel_mask).ok(),
             _ => None,
         };
 

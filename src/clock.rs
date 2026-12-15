@@ -561,17 +561,29 @@ pub struct ClockDomainControl {
     pub entries: Vec<ClkDomainControlEntry>,
 }
 
-/// One PerfVfeEqu GetInfo directory entry (ID 0x8D49471C). Type names the
-/// RM equation kind (live 4060L: 3); `name` is the RM 16-bit identifier
-/// (live: 0xFF0B, 0x2413, 0x2514 …); `dwords` carries the raw payload head.
+/// One PerfVfeEqu GetInfo directory entry (ID 0x8D49471C).
+///
+/// The 621.01 handler normalizes the type (`+0`: 1/2/3/6/7, unknown
+/// `0xFFFFFFFF`). Record geometry is per stamp: 76-byte records carry
+/// `+4 u8`, `+6 u16`, `+8 u8`, `+42/+44 u16`; the 83996 projection is
+/// 72-byte and lossy (b4 at +4, saturated u8 at +5 for `w6`, b8 at +6,
+/// saturated u8 at +39/+40 for `w42/w44`).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeEquInfoEntry {
     pub index: u32,
     pub entry_type: u32,
-    pub name: u16,
-    pub aux: u16,
-    /// raw payload dwords after type/name (first 8)
+    /// record+4 u8
+    pub b4: u8,
+    /// record+6 u16 (83996: saturated u8 at +5)
+    pub w6: u16,
+    /// record+8 u8 (83996: projected u8 at +6)
+    pub b8: u8,
+    /// record+42 u16 (83996: saturated u8 at +39)
+    pub w42: u16,
+    /// record+44 u16 (83996: saturated u8 at +40)
+    pub w44: u16,
+    /// raw record head dwords from entry+0 (first 8; dwords[0] = type)
     pub dwords: Vec<u32>,
 }
 
@@ -589,14 +601,16 @@ pub struct VfeEquInfo {
     pub entries: Vec<VfeEquInfoEntry>,
 }
 
-/// One PerfVfeEqu GetControl entry (ID 0x4C75C9FE) — raw-decoded; the
-/// per-type field marshalling is not yet live-calibrated.
+/// One PerfVfeEqu GetControl entry (ID 0x4C75C9FE). `type_raw` is the
+/// handler-normalized type u32 at record+0 (1/2/3/6/7, unknown
+/// `0xFFFFFFFF`); `dwords` is the raw record head from record+0 (first 8;
+/// `dwords[0]` = type, per-type payload starts at record+44).
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeEquControlEntry {
     pub index: u32,
     pub type_raw: u32,
-    /// raw payload dwords from entry start (first 8)
+    /// raw record head dwords from record+0 (first 8)
     pub dwords: Vec<u32>,
 }
 
@@ -2111,7 +2125,7 @@ impl fmt::Display for ClockLockValue {
     }
 }
 
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct ClockLockEntry {
     pub limit: PerfLimitId,
@@ -2127,6 +2141,45 @@ pub struct ClockLockEntry {
     /// (the entry's raw `value` field, a pstate number).
     pub select_pstate: Option<u8>,
     pub clock: ClockDomain,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ClockLockEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            limit: PerfLimitId,
+            #[serde(default)]
+            mode: Option<clock::undocumented::ClockLockMode>,
+            #[serde(default)]
+            lock_value: Option<ClockLockValue>,
+            #[serde(default)]
+            select_pstate: Option<u8>,
+            clock: ClockDomain,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        // Legacy schema-v1 stock/backup snapshots predate the `mode` /
+        // `select_pstate` fields. Default to a truthful mode inferred from
+        // the persisted value instead of failing the whole profile listing.
+        let mode = raw.mode.unwrap_or_else(|| match raw.lock_value {
+            Some(ClockLockValue::Voltage(_)) => clock::undocumented::ClockLockMode::ManualVoltage,
+            Some(ClockLockValue::Frequency(_)) => {
+                clock::undocumented::ClockLockMode::ManualFrequency
+            }
+            None if raw.select_pstate.is_some() => clock::undocumented::ClockLockMode::PstateSelect,
+            None => clock::undocumented::ClockLockMode::None,
+        });
+        Ok(ClockLockEntry {
+            limit: raw.limit,
+            mode,
+            lock_value: raw.lock_value,
+            select_pstate: raw.select_pstate,
+            clock: raw.clock,
+        })
+    }
 }
 
 impl RawConversion for clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS_ENTRY {
@@ -2677,6 +2730,32 @@ mod tests {
         assert_eq!(entry.mode, ClockLockMode::PstateSelect);
         assert_eq!(entry.select_pstate, Some(3));
         assert_eq!(entry.lock_value, None);
+    }
+
+    #[test]
+    fn clock_lock_entry_deserializes_legacy_snapshot_without_mode_or_pin() {
+        // Legacy schema-v1 stock.json shape: limit/lock_value/clock only.
+        let legacy = r#"{"limit":"Gpu","lock_value":null,"clock":"Graphics"}"#;
+        let entry: ClockLockEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.limit, PerfLimitId::Gpu);
+        assert_eq!(
+            entry.mode,
+            sys::gpu::clock::undocumented::ClockLockMode::None
+        );
+        assert_eq!(entry.lock_value, None);
+        assert_eq!(entry.select_pstate, None);
+        assert_eq!(entry.clock, crate::ClockDomain::Graphics);
+
+        // Missing mode with a persisted frequency lock infers ManualFrequency
+        // instead of silently becoming an unlocked entry.
+        let legacy_freq =
+            r#"{"limit":"Memory","lock_value":{"Frequency":7001000},"clock":"Memory"}"#;
+        let entry: ClockLockEntry = serde_json::from_str(legacy_freq).unwrap();
+        assert_eq!(
+            entry.mode,
+            sys::gpu::clock::undocumented::ClockLockMode::ManualFrequency
+        );
+        assert!(entry.lock_value.is_some());
     }
 
     /// Universal prior: def 1470 → C 0.3375 must hold (identical on all

@@ -2624,13 +2624,15 @@ pub mod undocumented {
         }
 
         /// Resolve the ratio dword offset: absolute 0x68 (record 0
-        /// rec+0x68) when it holds a sane U16.16 value (≤2.0); otherwise the
-        /// UNIQUE occurrence of the default raw 0xE660 anywhere in the block
-        /// (NvpwrControl fallback). None = ambiguous / not found — do not
+        /// rec+0x68) when it holds a sane, non-zero U16.16 value (≤2.0);
+        /// otherwise the UNIQUE occurrence of the default raw 0xE660 anywhere
+        /// in the block (NvpwrControl fallback). Raw 0 is NOT a valid ratio
+        /// (writing 0 hangs the GPU and an all-zero/empty control table must
+        /// not fabricate ratio 0.0). None = ambiguous / not found — do not
         /// guess another offset.
         pub fn resolve_ratio_offset(&self) -> Option<usize> {
             if let Some(raw) = self.u32_abs(clk_top_rels_control::REC_RATIO) {
-                if raw <= clk_top_rels_control::MAX_SANE_RAW {
+                if raw != 0 && raw <= clk_top_rels_control::MAX_SANE_RAW {
                     return Some(clk_top_rels_control::REC_RATIO);
                 }
             }
@@ -2660,7 +2662,7 @@ pub mod undocumented {
         /// mismatch (see the [`NvAPI_GPU_ClockClkPropTopRelsSetControl`]
         /// doc recipe).
         pub fn set_ratio_raw(&mut self, abs_off: usize, raw: u32) -> Option<()> {
-            if raw > clk_top_rels_control::MAX_SANE_RAW {
+            if raw == 0 || raw > clk_top_rels_control::MAX_SANE_RAW {
                 return None;
             }
             let off = abs_off.checked_sub(4)?;
@@ -2674,7 +2676,10 @@ pub mod undocumented {
         /// the hardware default literal 0xE660, anything else rounds
         /// normally. None outside 0.0..=2.0.
         pub fn encode_ratio(ratio: f64) -> Option<u32> {
-            if !(0.0..=2.0).contains(&ratio) {
+            // Zero is not a ratio (and raw 0 hangs/zeroes the clock-tree
+            // control record on live parts): reject it alongside out-of-range
+            // and non-finite floats.
+            if !(ratio > 0.0 && ratio <= 2.0 && ratio.is_finite()) {
                 return None;
             }
             if (ratio - 0.9).abs() < 1e-8 {
@@ -2778,16 +2783,16 @@ pub mod undocumented {
             assert_eq!(info.relation_raw_bytes(255), None);
         }
 
-        /// Resolve prefers a sane 0x68 slot, falls back to the unique
-        /// default-raw scan, and fails closed on ambiguity; the setter
+        /// Resolve prefers a sane non-zero 0x68 slot, falls back to the
+        /// unique default-raw scan, and fails closed on ambiguity; the setter
         /// rejects out-of-range raws.
         #[test]
         fn control_ratio_resolve_and_set() {
             let mut ctrl = seed_ctrl();
-            // A fresh (zeroed) block: 0 ≤ 2.0 passes the tool's sanity gate,
-            // so the 0x68 slot resolves with ratio raw 0 — callers MUST
-            // GET_CONTROL first; the accessor mirrors the audited tool logic.
-            assert_eq!(ctrl.ratio_raw(), Some((clk_top_rels_control::REC_RATIO, 0)));
+            // A fresh (zeroed) block is NOT a valid ratio table: raw 0 must
+            // never resolve (Windows 621.01 TopRels empty-table regression).
+            assert_eq!(ctrl.ratio_raw(), None);
+            assert_eq!(ctrl.resolve_ratio_offset(), None);
             // Sane value at the 0x68 slot wins without scanning (0x18000 = 1.5).
             ctrl.set_ratio_raw(clk_top_rels_control::REC_RATIO, 0x18000)
                 .unwrap();
@@ -2827,6 +2832,10 @@ pub mod undocumented {
             assert_eq!(
                 NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::encode_ratio(1.0),
                 Some(0x10000)
+            );
+            assert_eq!(
+                NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::encode_ratio(0.0),
+                None
             );
             assert_eq!(
                 NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::encode_ratio(2.1),
@@ -4279,6 +4288,117 @@ pub mod undocumented {
             pub control_stamps: &'static [u32],
         }
 
+        /// Per-stamp EquInfo/EquControl layout. Every tier shares the
+        /// invariant `entries_base = 4 + mask_len + 64`; entries are
+        /// bit-indexed by the output mask. Verified against the 621.01
+        /// handlers (`sub_1802B5E90` / `sub_1802B5440`, conversions
+        /// `sub_18026D140` / `sub_180273020`):
+        ///
+        /// EquInfo:
+        ///   83996   32B mask, base 100,  stride 72,  255 slots
+        ///   209092 128B mask, base 196,  stride 76, 1024 slots
+        ///   221508 256B mask, base 324,  stride 76, 2048 slots
+        ///   885828 1024B mask, base 1092, stride 76, 8192 slots
+        ///
+        /// EquControl:
+        ///   85016  32B mask, base 100,  stride 76,  255 slots
+        ///   209092 128B mask, base 196,  stride 76, 1024 slots
+        ///   221508 256B mask, base 324,  stride 76, 2048 slots
+        ///   352580 256B mask, base 324,  stride 172, 2048 slots
+        ///   1410116 1024B mask, base 1092, stride 172, 8192 slots
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct EquGeometry {
+            pub stamp: u32,
+            pub mask_len: usize,
+            pub entries_base: usize,
+            pub stride: usize,
+            pub max_entries: usize,
+        }
+
+        pub const EQU_INFO_GEOMETRY: [EquGeometry; 4] = [
+            EquGeometry {
+                stamp: 83996,
+                mask_len: 32,
+                entries_base: 100,
+                stride: 72,
+                max_entries: 255,
+            },
+            EquGeometry {
+                stamp: 209092,
+                mask_len: 128,
+                entries_base: 196,
+                stride: 76,
+                max_entries: 1024,
+            },
+            EquGeometry {
+                stamp: 221508,
+                mask_len: 256,
+                entries_base: 324,
+                stride: 76,
+                max_entries: 2048,
+            },
+            EquGeometry {
+                stamp: 885828,
+                mask_len: 1024,
+                entries_base: 1092,
+                stride: 76,
+                max_entries: 8192,
+            },
+        ];
+
+        pub const EQU_CONTROL_GEOMETRY: [EquGeometry; 5] = [
+            EquGeometry {
+                stamp: 85016,
+                mask_len: 32,
+                entries_base: 100,
+                stride: 76,
+                max_entries: 255,
+            },
+            EquGeometry {
+                stamp: 209092,
+                mask_len: 128,
+                entries_base: 196,
+                stride: 76,
+                max_entries: 1024,
+            },
+            EquGeometry {
+                stamp: 221508,
+                mask_len: 256,
+                entries_base: 324,
+                stride: 76,
+                max_entries: 2048,
+            },
+            EquGeometry {
+                stamp: 352580,
+                mask_len: 256,
+                entries_base: 324,
+                stride: 172,
+                max_entries: 2048,
+            },
+            EquGeometry {
+                stamp: 1410116,
+                mask_len: 1024,
+                entries_base: 1092,
+                stride: 172,
+                max_entries: 8192,
+            },
+        ];
+
+        pub fn equ_info_geometry(stamp: u32) -> Option<EquGeometry> {
+            EQU_INFO_GEOMETRY.iter().copied().find(|g| g.stamp == stamp)
+        }
+
+        pub fn equ_control_geometry(stamp: u32) -> Option<EquGeometry> {
+            EQU_CONTROL_GEOMETRY
+                .iter()
+                .copied()
+                .find(|g| g.stamp == stamp)
+        }
+
+        pub fn equ_control_mask_bits(geo: EquGeometry) -> usize {
+            geo.mask_len * 8
+        }
+
         pub const EQU_TIERS: &[EquTier] = &[
             EquTier {
                 info_stamp: 885828,
@@ -4290,7 +4410,7 @@ pub mod undocumented {
             },
             EquTier {
                 info_stamp: 209092,
-                control_stamps: &[209092, 221508],
+                control_stamps: &[209092],
             },
             EquTier {
                 info_stamp: 83996,
@@ -4299,6 +4419,10 @@ pub mod undocumented {
         ];
 
         pub const EQU_INFO_STAMPS: [u32; 4] = [83996, 209092, 221508, 885828];
+        /// Runtime directory probe order: richest accepted tier first so the
+        /// reported EquInfo stamp/mask matches the paired EquControl solver
+        /// (621.01 accepts all four and fills 120 mask bits on each).
+        pub const EQU_INFO_RICHEST_FIRST: [u32; 4] = [885828, 221508, 209092, 83996];
         pub const EQU_CONTROL_STAMPS: [u32; 5] = [85016, 209092, 221508, 352580, 1410116];
         pub const VAR_INFO_STAMPS: [u32; 5] = [70344, 70600, 489736, 3118440, 0x15F424];
         pub const VAR_CONTROL_STAMPS: [u32; 3] = [68300, 171976, 0x3ABBC];
@@ -4306,50 +4430,63 @@ pub mod undocumented {
 
     /// Byte offsets for PerfVfeEquGetInfo (ID 0x8D49471C, RM 0x2080A0B5).
     ///
-    /// IDA sub_1802AB410: accepted magics {83996, 209092, 221508, 885828};
-    /// the handler ALWAYS works in the 885828 (0xD8444) layout internally
-    /// (0x98444 = 623684 bytes), so callers should pass 885828 directly.
-    /// The 256-dword (8192-bit) mask is pure OUTPUT (driver fills it); info
-    /// entries at +1100, stride 76: type u32 @+0, name u16 @+4 (live 4060L:
-    /// type 3, names like 0xFF0B/0x2413/0x2514), extras @+34/+36 by type.
-    /// Live-verified 2026-08-26: 367 mask bits, 29 typed entries.
+    /// 621.01 handler `sub_1802B5E90` accepts exactly
+    /// `{83996, 209092, 221508, 885828}` (anything else -> -9). The RM call
+    /// always fills the internal 885828 layout (0x98444 = 623,684 B) and
+    /// converts to the caller's stamp layout via `sub_180273320`. Geometry is
+    /// per-stamp (see [`super::vfe_tiers::EQU_INFO_GEOMETRY`]); the mask at
+    /// +4 is pure OUTPUT. The constants below are the 83996 small-tier
+    /// values; use `vfe_tiers::equ_info_geometry(stamp)` for any tier.
+    ///
+    /// 76-byte record: +0 u32 normalized type (1/2/3/6/7, unknown
+    /// 0xFFFFFFFF), +4 u8, +6 u16, +8 u8, +42/+44 u16 for types 1/2/4.
+    /// 83996 is a lossy 72-byte projection: +0 type, +4 u8, +5 u8 (saturated
+    /// copy of internal +6 u16), +6 u8, +39/+40 u8 (saturated copies of
+    /// internal +42/+44).
     pub mod vfe_equ_info {
-        /// live-verified magic (0x1481C) — the layout constants below are
-        /// calibrated against THIS tier; larger tiers (209092/221508/885828)
-        /// use different internal offsets, do not blindly re-stamp
+        /// small accepted magic (0x1481C)
         pub const MAGIC: u32 = 83996;
         /// total struct size for MAGIC
         pub const SIZE: usize = 83996;
-        /// accepted stamps (sizes equal stamps); only 83996 has live-calibrated
-        /// entry offsets — larger tiers decode the common 1024-B mask@+4 only.
+        /// accepted stamps (sizes equal stamps)
         pub const ACCEPTED_STAMPS: [u32; 4] = [83996, 209092, 221508, 885828];
-        /// 256-dword output mask (bits 0..8191)
+        /// runtime richest-first probe order
+        pub const RICHEST_FIRST_STAMPS: [u32; 4] = [885828, 221508, 209092, 83996];
+        /// output mask @+4
         pub const MASK: usize = 4;
-        pub const MASK_LEN: usize = 1024;
-        /// first entry base (absolute; live-calibrated 4060L R610.74: record
-        /// 0 sits at 0x4DC — the earlier 76-stride reading was a
-        /// sampling-drift artifact, consecutive records are 72B apart)
-        pub const ENTRIES: usize = 1244;
-        /// per-entry stride
+        /// small-tier mask width (32 B / 256 bits); larger tiers use geometry
+        pub const MASK_LEN: usize = 32;
+        /// small-tier first entry base (4 + 32 + 64)
+        pub const ENTRIES: usize = 100;
+        /// small-tier per-entry stride
         pub const STRIDE: usize = 72;
-        /// entry+8: u32 type (nonzero = present; live 1/2/3)
-        pub const TYPE: usize = 8;
-        /// entry+12: u16 RM name id (live 0xFF0B / 0x2413 / 0x2514 …)
-        pub const NAME: usize = 12;
-        /// entry+14: u16 aux (live 1/2)
-        pub const AUX: usize = 14;
-        /// raw payload dwords start
-        pub const PAYLOAD: usize = 16;
-        pub const MAX_ENTRIES: usize = 8192;
+        /// entry+0: u32 normalized type
+        pub const TYPE: usize = 0;
+        /// 76-byte record fields: +4 u8, +6 u16, +8 u8, +42/+44 u16
+        pub const B4: usize = 4;
+        pub const W6: usize = 6;
+        pub const B8: usize = 8;
+        pub const W42: usize = 42;
+        pub const W44: usize = 44;
+        /// 83996 lossy projection offsets for those fields
+        pub const SMALL_B4: usize = 4;
+        pub const SMALL_W6: usize = 5;
+        pub const SMALL_B8: usize = 6;
+        pub const SMALL_W42: usize = 39;
+        pub const SMALL_W44: usize = 40;
+        pub const MAX_ENTRIES: usize = 255;
     }
 
     nvstruct! {
-        /// PerfVfeEquGetInfo block (ID 0x8D49471C). Live-verified magic
-        /// 83996 (0x1481C); the rest array MUST stay SIZE-4 so the accessor
-        /// bounds check matches the actual allocation. GET-only.
+        /// PerfVfeEquGetInfo block (ID 0x8D49471C). The struct is sized for
+        /// the 83996 small tier (0x1481C); the rest array MUST stay SIZE-4 so
+        /// the accessor bounds check matches the allocation. Per-stamp
+        /// geometry (83996: mask 32 B@+4, entries@+100 stride 72; 209092:
+        /// 128/196/76; 221508: 256/324/76; 885828: 1024/1092/76) lives in
+        /// [`super::vfe_tiers::EQU_INFO_GEOMETRY`]. GET-only.
         pub struct NV_PERF_VFE_EQU_INFO {
             pub version: NvVersion,
-            /// +4..83996: mask@+4, entries@+1244 stride 72
+            /// +4..83996: mask@+4 (32 B for the 83996 tier), per-tier entries
             pub rest: [u8; 83992],
         }
     }
@@ -4357,41 +4494,48 @@ pub mod undocumented {
     /// Byte offsets for PerfVfeEquGetControl / SetControl (IDs 0x4C75C9FE /
     /// 0x68B798C4, RM 0x2080A0B6 / 0x2080E0B7).
     ///
-    /// IDA sub_1802AA9C0: accepted magics {85016, 209092, 221508, 352580,
-    /// 1410116} are CAPACITY classes of the same layout. The 256-dword mask
-    /// at +4 is INPUT (copied into the escape; entries are returned for set
-    /// bits) and echoed back EXPANDED to the readable set (live: seeded 64
-    /// bits -> 480-bit echo). Entries at +1136 stride 172, type u32 @+0.
-    /// Live-verified 2026-08-26 with magic 85016.
+    /// 621.01 handler `sub_1802B5440` accepts exactly
+    /// `{85016, 209092, 221508, 352580, 1410116}` (anything else -> -9);
+    /// each is its own layout (see [`super::vfe_tiers::EQU_CONTROL_GEOMETRY`],
+    /// invariant `entries_base = 4 + mask_len + 64`). The mask at +4 is INPUT
+    /// (copied from EquInfo, echoed back expanded) and its width is per-tier
+    /// (32 B for 85016, 128 B for 209092, 256 B for 221508/352580, 1024 B
+    /// for 1410116). Record: +0 u32 normalized type (1/2/3/6/7, unknown
+    /// 0xFFFFFFFF), +4/+8 opaque dwords, per-type payload starts at +44.
+    /// The constants below are the 85016 small-tier values.
     pub mod vfe_equ_control {
-        /// largest-capacity magic (1410116 = 0x158444; the older 0x1584C4
-        /// literal was a typo)
+        /// largest-capacity magic (0x158444)
         pub const MAGIC_MAX: u32 = 1410116;
-        /// capacity-class stamps accepted by the Linux 620 handler (all use
-        /// mask@+4 (1024 B) + entries@+1136 stride 172). Pair each EquInfo
-        /// tier with its matching control tier (see `vfe_tiers`).
+        /// capacity-class stamps accepted by the 621.01 handler
         pub const ACCEPTED_STAMPS: [u32; 5] = [85016, 209092, 221508, 352580, 1410116];
-        /// smallest magic (0x14C18, 85016 bytes) — live-verified fallback
+        /// smallest magic (0x14C18, 85016 bytes)
         pub const MAGIC_MIN: u32 = 85016;
         /// total struct size for MAGIC_MAX
         pub const SIZE_MAX: usize = 1410116;
-        /// in/out entry-selection mask (256 dwords)
+        /// in/out entry-selection mask @+4
         pub const MASK: usize = 4;
-        pub const MASK_LEN: usize = 1024;
-        /// entries base, stride 172
-        pub const ENTRIES: usize = 1136;
-        pub const STRIDE: usize = 172;
-        /// entry+0: u32 type tag (1/2/3/6/7 per IDA)
+        /// small-tier mask width (32 B / 256 bits)
+        pub const MASK_LEN: usize = 32;
+        /// small-tier entries base (4 + 32 + 64), stride 76
+        pub const ENTRIES: usize = 100;
+        pub const STRIDE: usize = 76;
+        /// entry+0: u32 normalized type
         pub const TYPE: usize = 0;
+        /// per-type payload starts here within a record
+        pub const PAYLOAD: usize = 44;
     }
 
     nvstruct! {
         /// PerfVfeEqu GetControl/SetControl block. Sized for the largest
-        /// capacity magic 1410116 (0x1584C4); re-stamp `version` with 85016
-        /// to fall back to the smaller live-verified capacity (487 entries).
+        /// capacity magic 1410116 (0x158444); re-stamp `version` with 85016
+        /// or other accepted tiers to select their per-stamp geometry in
+        /// [`super::vfe_tiers::EQU_CONTROL_GEOMETRY`] (85016: 32B mask/base
+        /// 100/stride 76/255 slots; 209092: 128/196/76/1024; 221508:
+        /// 256/324/76/2048; 352580: 256/324/172/2048; 1410116:
+        /// 1024/1092/172/8192).
         pub struct NV_PERF_VFE_EQU_CONTROL {
             pub version: NvVersion,
-            /// +4..1410116: mask@+4, entries@+1136 stride 172
+            /// +4..1410116: per-tier mask and record region
             pub rest: [u8; 1410112],
         }
     }
@@ -4518,33 +4662,94 @@ pub mod undocumented {
             Some(u16::from_le_bytes(self.rest[o..o + 2].try_into().ok()?))
         }
 
-        /// Output mask bit `i` (0..8191).
+        fn geometry(&self) -> Option<vfe_tiers::EquGeometry> {
+            vfe_tiers::equ_info_geometry(self.version.data)
+        }
+
+        fn entry_base(&self, i: usize) -> Option<usize> {
+            let geo = self.geometry()?;
+            if i >= geo.max_entries {
+                return None;
+            }
+            Some(geo.entries_base + geo.stride * i)
+        }
+
+        /// Output mask bit `i`.
         pub fn mask_bit(&self, i: usize) -> Option<bool> {
-            if i >= vfe_equ_info::MAX_ENTRIES {
+            let geo = self.geometry()?;
+            if i >= geo.max_entries {
                 return None;
             }
             let dword = self.u32_at(vfe_equ_info::MASK + 4 * (i >> 5))?;
             Some(dword & (1u32 << (i & 31)) != 0)
         }
 
-        /// Entry type u32 (nonzero = present) for entry `i`.
+        /// Entry type u32 (normalized 1/2/3/6/7, 0 = absent) for entry `i`.
         pub fn entry_type(&self, i: usize) -> Option<u32> {
-            self.u32_at(vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i + vfe_equ_info::TYPE)
+            let base = self.entry_base(i)?;
+            self.u32_at(base + vfe_equ_info::TYPE)
         }
 
-        /// Entry name u16 for entry `i`.
-        pub fn entry_name(&self, i: usize) -> Option<u16> {
-            self.u16_at(vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i + vfe_equ_info::NAME)
+        fn u8_at(&self, abs: usize) -> Option<u8> {
+            let o = self.off(abs, 1)?;
+            Some(self.rest[o])
         }
 
-        /// Entry aux u16 for entry `i`.
-        pub fn entry_aux(&self, i: usize) -> Option<u16> {
-            self.u16_at(vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i + vfe_equ_info::AUX)
+        /// Entry +4 byte for entry `i`.
+        pub fn entry_b4(&self, i: usize) -> Option<u8> {
+            let base = self.entry_base(i)?;
+            let off = if self.version.data == vfe_equ_info::MAGIC {
+                vfe_equ_info::SMALL_B4
+            } else {
+                vfe_equ_info::B4
+            };
+            self.u8_at(base + off)
         }
 
-        /// First `n` dwords of entry `i` (raw payload beyond type/name/aux).
+        /// Entry u16 at +6 (83996: saturated projection byte at +5).
+        pub fn entry_w6(&self, i: usize) -> Option<u16> {
+            let base = self.entry_base(i)?;
+            if self.version.data == vfe_equ_info::MAGIC {
+                self.u8_at(base + vfe_equ_info::SMALL_W6).map(u16::from)
+            } else {
+                self.u16_at(base + vfe_equ_info::W6)
+            }
+        }
+
+        /// Entry +8 byte (83996: projected byte at +6).
+        pub fn entry_b8(&self, i: usize) -> Option<u8> {
+            let base = self.entry_base(i)?;
+            let off = if self.version.data == vfe_equ_info::MAGIC {
+                vfe_equ_info::SMALL_B8
+            } else {
+                vfe_equ_info::B8
+            };
+            self.u8_at(base + off)
+        }
+
+        /// Entry u16 at +42 (83996: saturated projection byte at +39).
+        pub fn entry_w42(&self, i: usize) -> Option<u16> {
+            let base = self.entry_base(i)?;
+            if self.version.data == vfe_equ_info::MAGIC {
+                self.u8_at(base + vfe_equ_info::SMALL_W42).map(u16::from)
+            } else {
+                self.u16_at(base + vfe_equ_info::W42)
+            }
+        }
+
+        /// Entry u16 at +44 (83996: saturated projection byte at +40).
+        pub fn entry_w44(&self, i: usize) -> Option<u16> {
+            let base = self.entry_base(i)?;
+            if self.version.data == vfe_equ_info::MAGIC {
+                self.u8_at(base + vfe_equ_info::SMALL_W44).map(u16::from)
+            } else {
+                self.u16_at(base + vfe_equ_info::W44)
+            }
+        }
+
+        /// First `n` raw dwords from record start (`entry+0` = type).
         pub fn entry_dwords(&self, i: usize, n: usize) -> Option<Vec<u32>> {
-            let base = vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i + vfe_equ_info::PAYLOAD;
+            let base = self.entry_base(i)?;
             (0..n).map(|k| self.u32_at(base + 4 * k)).collect()
         }
     }
@@ -4567,18 +4772,35 @@ pub mod undocumented {
             Some(u32::from_le_bytes(self.rest[off..off + 4].try_into().ok()?))
         }
 
-        /// Seed the input mask from a GetInfo mask (call before GET_CONTROL).
+        fn geometry(&self) -> Option<vfe_tiers::EquGeometry> {
+            vfe_tiers::equ_control_geometry(self.version.data)
+        }
+
+        fn entry_base(&self, i: usize) -> Option<usize> {
+            let geo = self.geometry()?;
+            if i >= geo.max_entries {
+                return None;
+            }
+            Some(geo.entries_base + geo.stride * i)
+        }
+
+        /// Seed the input mask from a GetInfo mask (limited to this tier's
+        /// mask width; call before GET_CONTROL).
         pub fn seed_mask_dwords(&mut self, dwords: &[u32]) {
-            for (i, &d) in dwords.iter().take(256).enumerate() {
+            let Some(geo) = self.geometry() else { return };
+            for (i, &d) in dwords.iter().take(geo.mask_len / 4).enumerate() {
                 if let Some(o) = self.off_mut(vfe_equ_control::MASK + 4 * i, 4) {
                     self.rest[o..o + 4].copy_from_slice(&d.to_le_bytes());
                 }
             }
         }
 
-        /// Seed the first `bits` mask bits (bits 0..bits-1).
+        /// Seed the first `bits` mask bits (bits 0..bits-1, capped to the
+        /// tier mask width).
         pub fn seed_mask_bits(&mut self, bits: usize) {
-            for i in 0..bits.min(8192) {
+            let Some(geo) = self.geometry() else { return };
+            let cap = geo.mask_len * 8;
+            for i in 0..bits.min(cap) {
                 let dword = i >> 5;
                 if let Some(o) = self.off_mut(vfe_equ_control::MASK + 4 * dword, 4) {
                     let mut d =
@@ -4589,23 +4811,25 @@ pub mod undocumented {
             }
         }
 
-        /// Mask echo bit `i`.
+        /// Mask echo bit `i` (bounded by this tier's mask width).
         pub fn mask_bit(&self, i: usize) -> Option<bool> {
-            if i >= 8192 {
+            let geo = self.geometry()?;
+            if i >= geo.mask_len * 8 {
                 return None;
             }
             let dword = self.u32_at(vfe_equ_control::MASK + 4 * (i >> 5))?;
             Some(dword & (1u32 << (i & 31)) != 0)
         }
 
-        /// Entry type u32 for entry `i`.
+        /// Entry normalized type u32 for entry `i`.
         pub fn entry_type(&self, i: usize) -> Option<u32> {
-            self.u32_at(vfe_equ_control::ENTRIES + vfe_equ_control::STRIDE * i)
+            let base = self.entry_base(i)?;
+            self.u32_at(base + vfe_equ_control::TYPE)
         }
 
-        /// First `n` dwords of entry `i`.
+        /// First `n` raw dwords from record start (`entry+0` = type).
         pub fn entry_dwords(&self, i: usize, n: usize) -> Option<Vec<u32>> {
-            let base = vfe_equ_control::ENTRIES + vfe_equ_control::STRIDE * i;
+            let base = self.entry_base(i)?;
             (0..n).map(|k| self.u32_at(base + 4 * k)).collect()
         }
     }
@@ -4693,10 +4917,6 @@ pub mod undocumented {
     mod vfe_tests {
         use super::*;
 
-        fn put_u16(rest: &mut [u8], abs: usize, v: u16) {
-            rest[abs - 4..abs - 2].copy_from_slice(&v.to_le_bytes());
-        }
-
         fn put_u32(rest: &mut [u8], abs: usize, v: u32) {
             rest[abs - 4..abs].copy_from_slice(&v.to_le_bytes());
         }
@@ -4719,43 +4939,56 @@ pub mod undocumented {
             );
         }
 
-        /// equ-info: synthetic entry decode round-trip at the calibrated
-        /// offsets (entries @1244 stride 72, type@+8 name@+12 aux@+14
-        /// payload@+16), including a strided entry and out-of-range probes.
+        /// equ-info: per-tier geometry (621.01) and 83996 lossy projection.
         #[test]
         fn vfe_equ_info_entry_decode() {
             let mut s = Box::new(NV_PERF_VFE_EQU_INFO {
                 version: NvVersion::with_version(vfe_equ_info::MAGIC),
                 rest: [0; 83992],
             });
-            for (i, (ty, name, aux)) in [(1u32, 0xFF0Bu16, 1u16), (3, 0x1711, 2)].iter().enumerate()
-            {
-                let base = vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i;
-                put_u32(&mut s.rest, base + vfe_equ_info::TYPE, *ty);
-                put_u16(&mut s.rest, base + vfe_equ_info::NAME, *name);
-                put_u16(&mut s.rest, base + vfe_equ_info::AUX, *aux);
-                put_u32(&mut s.rest, base + vfe_equ_info::PAYLOAD, 0xDEAD_BEEF);
-            }
-            assert_eq!(s.entry_type(0), Some(1));
-            assert_eq!(s.entry_name(0), Some(0xFF0B));
-            assert_eq!(s.entry_aux(0), Some(1));
-            assert_eq!(s.entry_dwords(0, 1), Some(vec![0xDEAD_BEEF]));
-            assert_eq!(s.entry_type(1), Some(3));
-            assert_eq!(s.entry_name(1), Some(0x1711));
-            // stride is 72, not the earlier mis-read 76: entry 1's payload
-            // must not overlap entry 2's header
+            let geo = vfe_tiers::equ_info_geometry(vfe_equ_info::MAGIC).unwrap();
+            assert_eq!((geo.mask_len, geo.entries_base, geo.stride), (32, 100, 72));
+            // e0: type=3, projected fields b4=10, b5=255, b6=2.
+            let base0 = geo.entries_base;
+            put_u32(&mut s.rest, base0, 3);
+            s.rest[base0 + 4 - 4] = 10;
+            s.rest[base0 + 5 - 4] = 255;
+            s.rest[base0 + 6 - 4] = 2;
+            // e11 (bit 11): type=1, link bytes b39=13, b40=12.
+            let base11 = geo.entries_base + geo.stride * 11;
+            put_u32(&mut s.rest, base11, 1);
+            s.rest[base11 + 39 - 4] = 13;
+            s.rest[base11 + 40 - 4] = 12;
+            assert_eq!(s.entry_type(0), Some(3));
+            assert_eq!(s.entry_b4(0), Some(10));
+            assert_eq!(s.entry_w6(0), Some(255));
+            assert_eq!(s.entry_b8(0), Some(2));
+            assert_eq!(s.entry_type(11), Some(1));
+            assert_eq!(s.entry_w42(11), Some(13));
+            assert_eq!(s.entry_w44(11), Some(12));
             assert_eq!(s.entry_type(2), Some(0));
-            // beyond the allocation the accessor must refuse (None), never
-            // read past the buffer
-            let over = (vfe_equ_info::SIZE - vfe_equ_info::ENTRIES) / vfe_equ_info::STRIDE + 2;
-            assert!(over < vfe_equ_info::MAX_ENTRIES);
-            assert_eq!(s.entry_type(over), None);
-            // mask dword 0 @+4
+            // beyond the tier's slot count / allocation -> None
+            assert_eq!(s.entry_type(vfe_equ_info::MAX_ENTRIES), None);
             put_u32(&mut s.rest, vfe_equ_info::MASK, 1 << 5 | 1 << 31);
             assert_eq!(s.mask_bit(5), Some(true));
             assert_eq!(s.mask_bit(31), Some(true));
             assert_eq!(s.mask_bit(0), Some(false));
             assert_eq!(s.mask_bit(vfe_equ_info::MAX_ENTRIES), None);
+
+            // Larger 885828 tier: stride 76, raw u16 fields at +6/+42/+44.
+            let geo = vfe_tiers::equ_info_geometry(885828).unwrap();
+            assert_eq!(
+                (geo.mask_len, geo.entries_base, geo.stride),
+                (1024, 1092, 76)
+            );
+            assert_eq!(
+                geo.entries_base + geo.stride * 8192 - geo.stride + geo.stride,
+                623684
+            );
+            let geo = vfe_tiers::equ_info_geometry(209092).unwrap();
+            assert_eq!((geo.mask_len, geo.entries_base, geo.stride), (128, 196, 76));
+            let geo = vfe_tiers::equ_info_geometry(221508).unwrap();
+            assert_eq!((geo.mask_len, geo.entries_base, geo.stride), (256, 324, 76));
         }
 
         /// var-info: 22-bit mask + typed entries @72 stride 148.
@@ -4776,8 +5009,6 @@ pub mod undocumented {
             // entry_dwords starts AT the type dword (no +PAYLOAD gap here,
             // unlike equ-info) — dwords[0] is the type
             assert_eq!(s.entry_dwords(5, 2), Some(vec![13, 42]));
-            // the tier's byte capacity (70344B) exceeds 255×148 records —
-            // MAX_ENTRIES is the driver's record limit, not the buffer's
             let over = (vfe_var_info::SIZE - vfe_var_info::ENTRIES) / vfe_var_info::STRIDE + 2;
             assert!(over > vfe_var_info::MAX_ENTRIES);
             assert_eq!(s.entry_type(over), None);
@@ -4804,10 +5035,7 @@ pub mod undocumented {
             assert_eq!(s.entry_dwords(over, 1), None);
         }
 
-        /// equ-control: mask seeding round-trip (IN mask the driver echoes
-        /// expanded). Entry decode stays raw/tentative — only bounds pinned.
-        /// The 1.4 MB struct is heap-zeroed directly (a literal Box::new
-        /// would build it on the stack first and overflow).
+        /// equ-control: per-stamp geometry and mask-width-limited seeding.
         #[test]
         fn vfe_equ_control_mask_seed() {
             let mut s = {
@@ -4820,30 +5048,54 @@ pub mod undocumented {
                 s.version = NvVersion::with_version(vfe_equ_control::MAGIC_MIN);
                 s
             };
+            let geo = vfe_tiers::equ_control_geometry(85016).unwrap();
+            assert_eq!((geo.mask_len, geo.entries_base, geo.stride), (32, 100, 76));
             s.seed_mask_dwords(&[0x8000_0000, 1]);
             assert_eq!(s.mask_bit(31), Some(true));
             assert_eq!(s.mask_bit(32), Some(true));
             assert_eq!(s.mask_bit(0), Some(false));
-            assert_eq!(s.mask_bit(8192), None);
+            assert_eq!(s.mask_bit(256), None);
             s.seed_mask_bits(3);
             for i in 0..3 {
                 assert_eq!(s.mask_bit(i), Some(true));
             }
+            // Entry 0 at base 100: type 3 + float payload at +4.
+            let base = geo.entries_base;
+            put_u32(&mut s.rest, base, 3);
+            put_u32(&mut s.rest, base + 4, 0x4982_7670);
+            assert_eq!(s.entry_type(0), Some(3));
+            assert_eq!(s.entry_dwords(0, 2), Some(vec![3, 0x4982_7670]));
+            // 1410116 geometry: base 1092 stride 172, mask 1024 B.
+            let geo = vfe_tiers::equ_control_geometry(1410116).unwrap();
+            assert_eq!(
+                (geo.mask_len, geo.entries_base, geo.stride),
+                (1024, 1092, 172)
+            );
+            assert_eq!(geo.entries_base + geo.stride * 8192, 1410116);
+            s.version = NvVersion::with_version(1410116);
+            let base = geo.entries_base;
+            put_u32(&mut s.rest, base, 3);
+            put_u32(&mut s.rest, base + 4, 0x4982_7670);
+            assert_eq!(s.entry_type(0), Some(3));
+            assert_eq!(s.entry_dwords(0, 2), Some(vec![3, 0x4982_7670]));
+            assert_eq!(s.mask_bit(8192), None);
         }
     }
 
     nvapi! {
         /// Private PerfVfeEqu GET_INFO (ID 0x8D49471C, RM 0x2080A0B5).
-        /// Returns the equation-directory mask + per-entry type/name.
-        /// WORKS live on Ada 4060 Laptop (magic 83996): 367 mask bits,
-        /// 239 typed entries @+1244 stride 72.
+        /// Returns the equation-directory mask + normalized entry types.
+        /// 621.01 accepts {83996,209092,221508,885828} with per-stamp radius;
+        /// live RTX 2070 621.01 selects 885828 (same 120-bit set decoded by
+        /// the paired 1410116 control). See [`super::vfe_tiers`].
         pub unsafe fn NvAPI_GPU_PerfVfeEquGetInfo(hPhysicalGPU: NvPhysicalGpuHandle, pInfo: *mut NV_PERF_VFE_EQU_INFO) -> NvAPI_Status;
     }
 
     nvapi! {
         /// Private PerfVfeEqu GET_CONTROL (ID 0x4C75C9FE, RM 0x2080A0B6).
         /// Seed the mask from GetInfo first; the driver echoes the readable
-        /// set expanded. WORKS live on Ada 4060 Laptop (magic 85016).
+        /// set expanded. 621.01 accepts {85016,209092,221508,352580,1410116};
+        /// pair by capacity with the matching EquInfo tier.
         pub unsafe fn NvAPI_GPU_PerfVfeEquGetControl(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *mut NV_PERF_VFE_EQU_CONTROL) -> NvAPI_Status;
     }
 
@@ -6426,7 +6678,8 @@ pub mod undocumented {
             assert_eq!(c.ratio_raw(), Some((abs, 0xE660)));
             c.set_ratio_raw(abs, 45_875).unwrap();
             assert_eq!(c.u32_at(abs), Some(45_875));
-            // insane values are rejected by both encode and set
+            // zero and insane values are rejected by both encode and set
+            assert_eq!(c.set_ratio_raw(abs, 0), None);
             assert_eq!(c.set_ratio_raw(abs, 3 * 65536), None);
         }
     }

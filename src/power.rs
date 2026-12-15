@@ -82,17 +82,35 @@ impl PowerChannelPolicy {
             || matches!((self.policy_id, self.subtype), (25, 10) | (25, 12))
     }
 
-    /// A row whose write window is the unbounded sentinel (default and max
-    /// both 5001000/1001000) — never a real board/TGP limit. Such rows must
-    /// not be selected as the default write target or rendered as watts.
+    /// True for a zeroed/uninstantiated row: the driver left the whole
+    /// min/default/max window zero. Observed on RTX 2070 / driver 621.01 at
+    /// index 11 `(11,0)` (min/default/max/current all 0). This is an
+    /// absent/not-instantiated row — not an unbounded sentinel and not a
+    /// writable target.
+    pub fn is_zeroed(&self) -> bool {
+        self.min_raw == 0 && self.default_raw == 0 && self.max_raw == 0
+    }
+
+    /// A row whose write window is the unbounded sentinel: `default_raw` and
+    /// `max_raw` are both explicit sentinel markers (`1_001_000` or
+    /// `5_001_000`; live 2070 rows (6,11)/(3,8) and GB10 sentinel rows) —
+    /// never a real board/TGP limit. Such rows must not be selected as the
+    /// default write target or rendered as watts.
+    ///
+    /// A zeroed/uninstantiated row (`min = default = max = 0`) is NOT an
+    /// unbounded sentinel — see [`Self::is_zeroed`].
     pub fn is_unbounded_sentinel(&self) -> bool {
-        let is_sentinel = |v: u32| matches!(v, 0 | 1_001_000 | 5_001_000);
-        (is_sentinel(self.default_raw) && is_sentinel(self.max_raw))
-            || (self.min_raw == 0 && self.default_raw == 5_001_000 && self.max_raw == 5_001_000)
+        if self.is_zeroed() {
+            return false;
+        }
+        let is_sentinel_marker = |v: u32| matches!(v, 1_001_000 | 5_001_000);
+        is_sentinel_marker(self.default_raw) && is_sentinel_marker(self.max_raw)
     }
 
     /// Validate a raw write value for this row.
     ///
+    /// * Zeroed/uninstantiated rows ([`Self::is_zeroed`]) refuse every write:
+    ///   there is no driver-instantiated window to clamp into.
     /// * Current-like rows must stay inside the OCP hard clamp
     ///   1000..=5_001_000 mA (`0`, `1 mA` and `u32::MAX` are refused — not a
     ///   "no limit" escape on a current channel).
@@ -101,7 +119,7 @@ impl PowerChannelPolicy {
     ///   report `min_raw == 0`, so a naive window check made raw 0 writable;
     ///   reset paths pass their driver-reported default instead of a sentinel.
     pub fn accepts_write_raw(&self, value_raw: u32) -> bool {
-        if value_raw == 0 || value_raw == u32::MAX {
+        if self.is_zeroed() || value_raw == 0 || value_raw == u32::MAX {
             return false;
         }
         if self.is_current_like() {
@@ -1250,6 +1268,79 @@ mod remediation_group2_power_tests {
         assert!(!power_limit_raw_is_sentinel(140000));
         assert!(power_live_raw_is_sentinel(5000000));
         assert!(power_live_raw_is_sentinel(u32::MAX));
+    }
+
+    #[test]
+    fn zeroed_row_is_not_unbounded_sentinel_or_writable() {
+        // RTX 2070 / driver 621.01 index 11: policyId 11, subtype 0,
+        // min/default/max all zero (control value also 0).
+        let zeroed = policy(11, 0, 0, 0, 0);
+        assert!(zeroed.is_zeroed());
+        assert!(!zeroed.is_unbounded_sentinel());
+        assert!(!zeroed.is_current_like());
+        assert!(!zeroed.is_board_power());
+        for value in [0, 1, 999, 1000, 175_000, 5_001_000, u32::MAX] {
+            assert!(
+                !zeroed.accepts_write_raw(value),
+                "zeroed row must not accept write {value}"
+            );
+        }
+        // Even a zeroed row carrying the board-power policyId or a claimed
+        // current identity is uninstantiated (no range), never unbounded and
+        // never writable.
+        let zeroed_board = policy(0, 0, 0, 0, 0);
+        assert!(zeroed_board.is_zeroed());
+        assert!(!zeroed_board.is_unbounded_sentinel());
+        assert!(!zeroed_board.accepts_write_raw(1000));
+        let zeroed_ocp = policy(6, 19, 0, 0, 0);
+        assert!(zeroed_ocp.is_zeroed());
+        assert!(!zeroed_ocp.is_unbounded_sentinel());
+        assert!(!zeroed_ocp.accepts_write_raw(1000));
+    }
+
+    #[test]
+    fn instantiated_bounded_rows_remain_writable_and_not_sentinel() {
+        // RTX 2070 board-power row (0,9): 105..175..219 W.
+        let board = policy(0, 9, 105_000, 175_000, 219_000);
+        assert!(!board.is_zeroed());
+        assert!(!board.is_unbounded_sentinel());
+        assert!(!board.is_current_like());
+        assert!(board.is_board_power());
+        assert!(board.accepts_write_raw(175_000));
+        assert!(board.accepts_write_raw(1000));
+        assert!(!board.accepts_write_raw(0));
+        assert!(!board.accepts_write_raw(u32::MAX));
+
+        // Rail power row (3,3): 1..63..74 W.
+        let rail = policy(3, 3, 1000, 63_000, 74_000);
+        assert!(!rail.is_zeroed());
+        assert!(!rail.is_unbounded_sentinel());
+        assert!(rail.accepts_write_raw(63_000));
+
+        // GB10 candidate TGP row (19,8) with sentinel max but real default.
+        let tgp_candidate = policy(19, 8, 0, 140_000, 5_001_000);
+        assert!(!tgp_candidate.is_zeroed());
+        assert!(!tgp_candidate.is_unbounded_sentinel());
+        assert!(tgp_candidate.accepts_write_raw(140_000));
+    }
+
+    #[test]
+    fn production_sentinel_rows_are_still_unbounded() {
+        // RTX 2070 row 0: (6,11) min=20000, default=max=5001000.
+        let row0 = policy(6, 11, 20_000, 5_001_000, 5_001_000);
+        assert!(!row0.is_zeroed());
+        assert!(row0.is_unbounded_sentinel());
+        // RTX 2070 row 1: (3,8) min=1, default=max=1001000.
+        let row1 = policy(3, 8, 1, 1_001_000, 1_001_000);
+        assert!(!row1.is_zeroed());
+        assert!(row1.is_unbounded_sentinel());
+        assert!(row1.is_current_like());
+        // GB10 sentinel row (21,10): min=0, default=max=5001000.
+        let gb10_sentinel = policy(21, 10, 0, 5_001_000, 5_001_000);
+        assert!(!gb10_sentinel.is_zeroed());
+        assert!(gb10_sentinel.is_unbounded_sentinel());
+        // A zeroed row is distinct from all of the above.
+        assert!(!policy(11, 0, 0, 0, 0).is_unbounded_sentinel());
     }
 
     #[test]

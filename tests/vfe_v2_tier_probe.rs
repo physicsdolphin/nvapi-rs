@@ -4,7 +4,7 @@
 //! 扰动下 var/equ control 零跟动。mVolt+ sub_14028B700 的五个 blob 全部用大
 //! 戳:VarGetControl 171976(0x2A008,40904B,含 32B 身份@+4)、VarGetInfo
 //! 3118440(0x2F9568,2856296B)、EquGetInfo 885828(0xD8444,623684B)、
-//! EquGetControl 1410116(0x1584C4,+1024B 身份@+4)。本探针验证大戳在 2070
+//! EquGetControl 1410116(0x158444,+1024B 身份@+4)。本探针验证大戳在 2070
 //! 上的接受度与内容,并做 slot2 扰动 diff 定位消耗面变量。
 //!
 //! Run: cargo test --test vfe_v2_tier_probe -- --ignored --nocapture
