@@ -70,12 +70,23 @@ pub enum Error {
     /// A readback verification could not locate the expected entry/field in
     /// the driver's response at all.
     VerifyMissing(&'static str),
+    /// A write failed readback verification (or the SET returned an error
+    /// after possibly consuming part of the buffer) and the restoration SET
+    /// itself failed. Carries the restore error so callers can see that the
+    /// GPU may be left partially modified instead of a swallowed `let _ =`.
+    RollbackFailed(Box<Error>),
+    /// A VBIOS image returned by the driver failed structural validation
+    /// (legacy/PCIR/NPDS chain, PCI identity or additive checksums). The
+    /// string carries the concrete failure so callers can refuse to write or
+    /// patch a truncated image instead of receiving bare bytes.
+    InvalidVbiosImage(String),
 }
 
 impl Error {
     pub fn nvapi_status(&self) -> Option<Status> {
         match self {
             Error::Nvapi(e) => Some(e.status),
+            Error::RollbackFailed(e) => e.nvapi_status(),
             _ => None,
         }
     }
@@ -160,9 +171,12 @@ impl StdError for Error {
         match self {
             Error::Nvapi(e) => Some(e as _),
             Error::ArgumentRange(e) => Some(e as _),
+            Error::RollbackFailed(e) => Some(&**e as _),
             // self-descriptive: the requested/retained values are already in
             // the Display output, no underlying status to chain
-            Error::RetainMismatch { .. } | Error::VerifyMissing(_) => None,
+            Error::RetainMismatch { .. }
+            | Error::VerifyMissing(_)
+            | Error::InvalidVbiosImage(_) => None,
         }
     }
 }
@@ -181,6 +195,8 @@ impl fmt::Display for Error {
                 "driver did not retain requested value ({what}): wrote {wrote}, read back {retained}"
             ),
             Error::VerifyMissing(what) => write!(f, "verification readback missing {what}"),
+            Error::RollbackFailed(e) => write!(f, "rollback failed after write verification: {e}"),
+            Error::InvalidVbiosImage(msg) => write!(f, "invalid VBIOS image: {msg}"),
         }
     }
 }

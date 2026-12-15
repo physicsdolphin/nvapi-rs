@@ -439,8 +439,12 @@ nvversion! { NV_GPU_PERF_PSTATES_INFO_V2(2) }
 nvversion! { @=NV_GPU_PERF_PSTATES_INFO NV_GPU_PERF_PSTATES_INFO_V2(3) }
 
 nvapi! {
-    pub type GPU_GetPstatesInfoExFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, inputFlags: u32, pPerfPstatesInfo: *mut NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status;
+    pub type GPU_GetPstatesInfoExFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPerfPstatesInfo: *mut NV_GPU_PERF_PSTATES_INFO, inputFlags: u32) -> NvAPI_Status;
 
+    /// Linux shim handler 0x1c200 expects `(h, pInfo, flags)`: it loads the
+    /// version stamp from x1 (the struct pointer) and reads `inputFlags`
+    /// from w2. Raw live probes: `(g, BUF, 0)` returns rc0 for stamps
+    /// 0x11890/0x22494/0x32494, while `(g, 0, BUF)` returns -5.
     pub unsafe fn NvAPI_GPU_GetPstatesInfoEx;
 }
 
@@ -514,14 +518,24 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_PSTATE_CLIENT_LIMITS NV_GPU_PSTATE_CLIENT_LIMITS_V1(1) }
 
+    /// Linux shim handler 0x1a2e0 expects `(h, selector, pOut)` with
+    /// selector in `{1, 2}` and `pOut` a `*mut u32`. The historical 2-arg
+    /// struct form returns -5 (INVALID_ARGUMENT); live 3-arg probes return
+    /// rc0 for both selectors.
+    pub const NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_FIRST: u32 = 1;
+    pub const NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_SECOND: u32 = 2;
+    /// SetPstateClientLimits handler 0x1a3f0 accepts selectors `{1, 2, 3}`;
+    /// selector 3 issues two RM opcode-0x57 writes.
+    pub const NVAPI_GPU_SET_PSTATE_CLIENT_LIMIT_SELECTOR_COUNT: u32 = 3;
+
     nvapi! {
-        pub type GPU_GetPstateClientLimitsFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pLimits: *mut NV_GPU_PSTATE_CLIENT_LIMITS) -> NvAPI_Status;
+        pub type GPU_GetPstateClientLimitsFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, selector: u32, pOut: *mut u32) -> NvAPI_Status;
 
         pub unsafe fn NvAPI_GPU_GetPstateClientLimits;
     }
 
     nvapi! {
-        pub type GPU_SetPstateClientLimitsFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pLimits: *const NV_GPU_PSTATE_CLIENT_LIMITS) -> NvAPI_Status;
+        pub type GPU_SetPstateClientLimitsFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, selector: u32, pstate: u32) -> NvAPI_Status;
 
         pub unsafe fn NvAPI_GPU_SetPstateClientLimits;
     }
@@ -536,18 +550,24 @@ pub mod undocumented {
         /// set_type 0/1/2 ALL force-lock the pstate — NONE release. This
         /// API only forces; to unlock use SetPstateClientLimits (0xFDFC7D49)
         /// or EnableDynamicPstates (both wrapped). Thermspy also resolves
-        /// this ID. Sibling SetForcePstateEx 0xE7B1198D is unwrapped.
+        /// this ID. Sibling SetForcePstateEx 0xE7B1198D is wrapped with its
+        /// real 4-arg (flags) signature.
         pub unsafe fn NvAPI_GPU_SetForcePstate;
     }
 
     nvapi! {
-        pub type GPU_SetForcePstateExFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pstate: u32, setType: u32) -> NvAPI_Status;
+        pub type GPU_SetForcePstateExFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pstate: u32, setType: u32, flags: u32) -> NvAPI_Status;
 
+        /// Handler 0x1ac00 consumes w3 (`flags`) as a fourth argument: it
+        /// tests bit0 and ORs it into the request block at +72. The base
+        /// SetForcePstate thunk supplies w3 = 0, so the 3-arg base call is
+        /// already correct.
+        ///
         /// Undocumented (NDA, ID 0xE7B1198D). Extended sibling of
-        /// [`NvAPI_GPU_SetForcePstate`] — one extra flag bit vs the base
-        /// call, no min/max fields. Signature assumed identical to the base
-        /// 3-arg form; force-only (no release path), like the base call.
-        /// Sibling SetPstateClientLimits 0xFDFC7D49 is the release path.
+        /// [`NvAPI_GPU_SetForcePstate`] — one extra flag bit (`flags` bit0)
+        /// vs the base call, no min/max fields. Force-only (no release
+        /// path), like the base call. Sibling SetPstateClientLimits
+        /// 0xFDFC7D49 is the release path.
         pub unsafe fn NvAPI_GPU_SetForcePstateEx;
     }
 }

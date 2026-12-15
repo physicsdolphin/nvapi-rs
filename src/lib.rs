@@ -23,6 +23,7 @@ mod power;
 mod pstate;
 mod thermal;
 mod types;
+mod unwrapped;
 
 pub use clock::*;
 pub use drs::*;
@@ -40,6 +41,7 @@ pub use power::*;
 pub use pstate::*;
 pub use thermal::*;
 pub use types::*;
+pub use unwrapped::*;
 
 pub use sys::Status;
 /// The result of a fallible NVAPI call.

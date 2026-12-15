@@ -42,6 +42,73 @@ impl RawConversion for clock::NV_GPU_CLOCK_FREQUENCIES {
 /// GetAllClockFrequencies base/boost/current table).
 pub type EffectiveClocks = BTreeMap<ClockDomain, Kilohertz>;
 
+/// Decode the 260-byte legacy `NV_CLOCKS_INFO` (V1, magic `0x10104`) buffer.
+///
+/// Struct-version audit [1]: the Linux 620 shim treats versions 1/2/3 as V2
+/// and writes **V2 8-byte domain records** (`{frequency u32, flags u32}`,
+/// flags bit0 = present) into the V1 buffer at +4 — i.e. the first 256 bytes
+/// of `NV_GPU_CLOCK_INFO_V2.domain[32]` (domain i frequency at `clocks[2*i]`,
+/// flags at `clocks[2*i+1]`). The old decode read legacy `clocks[8]/[30]/[14]`
+/// which mis-decodes that response (clocks[30] is V2 domain15 frequency, not
+/// core×2). We decode the V2-domain overlay first (mapping public domains
+/// 0/4/7/8) and only fall back to the documented legacy slot map when no
+/// V2-style present domain is found (genuine pre-Kepler V1 responses).
+pub fn effective_clocks_from_v1_bytes(buf: &[u8]) -> EffectiveClocks {
+    const LEN: usize = 260;
+    let mut out = EffectiveClocks::new();
+    if buf.len() < LEN {
+        return out;
+    }
+    let word = |byte_off: usize| -> u32 {
+        u32::from_le_bytes([
+            buf[byte_off],
+            buf[byte_off + 1],
+            buf[byte_off + 2],
+            buf[byte_off + 3],
+        ])
+    };
+    // V2-style domain records written at +4: domain i = {freq @ +4+8i,
+    // flags @ +8+8i}.
+    let plausible_khz = |khz: u32| khz > 0 && khz <= 10_000_000;
+    let mut v2_style = false;
+    for domain in [
+        ClockDomain::Graphics,
+        ClockDomain::Memory,
+        ClockDomain::Processor,
+        ClockDomain::Video,
+    ] {
+        let i = domain.repr() as usize;
+        let freq = word(4 + 8 * i);
+        let flags = word(8 + 8 * i);
+        if flags & 1 != 0 && plausible_khz(freq) {
+            out.insert(domain, Kilohertz(freq));
+            v2_style = true;
+        }
+    }
+    if v2_style {
+        return out;
+    }
+    // Legacy V1 slot map (documented in the NV_CLOCKS_INFO FFI doc):
+    // clocks[8] = memory kHz; clocks[30] = core kHz×2 with shader at full
+    // rate; when [30] is 0, [0]/[14] carry core/shader directly.
+    let clocks = |i: usize| word(4 + 4 * i);
+    if clocks(8) != 0 {
+        out.insert(ClockDomain::Memory, Kilohertz(clocks(8)));
+    }
+    let (core, shader) = if clocks(30) != 0 {
+        (clocks(30) / 2, clocks(30))
+    } else {
+        (clocks(0), clocks(14))
+    };
+    if core != 0 {
+        out.insert(ClockDomain::Graphics, Kilohertz(core));
+    }
+    if shader != 0 {
+        out.insert(ClockDomain::Processor, Kilohertz(shader));
+    }
+    out
+}
+
 /// All 32 effective clock domains from GetAllClocks V2 (RTSS
 /// `NV_GPU_CLOCK_INFO_V2.extendedDomain[]`), keyed by [`ClockDomainId`].
 /// Superset of [`EffectiveClocks`] (which only carries the 4 *public* clocks
@@ -513,6 +580,10 @@ pub struct VfeEquInfoEntry {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeEquInfo {
+    /// stamp the driver accepted/echoed for this table
+    pub stamp: u32,
+    /// false when the tier's entry offsets are unmodeled (mask still decoded)
+    pub entries_decoded: bool,
     /// indices with mask bit set (0..8191)
     pub mask_bits: Vec<u32>,
     pub entries: Vec<VfeEquInfoEntry>,
@@ -533,6 +604,8 @@ pub struct VfeEquControlEntry {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeEquControl {
+    /// stamp the driver accepted/echoed for this table
+    pub stamp: u32,
     /// echoed (driver-expanded) readable-set mask indices
     pub mask_bits: Vec<u32>,
     pub entries: Vec<VfeEquControlEntry>,
@@ -553,6 +626,10 @@ pub struct VfeVarInfoEntry {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeVarInfo {
+    /// stamp the driver accepted/echoed for this table
+    pub stamp: u32,
+    /// false when the tier's entry offsets are unmodeled
+    pub entries_decoded: bool,
     /// indices with mask bit set (0..255)
     pub mask_bits: Vec<u32>,
     pub entries: Vec<VfeVarInfoEntry>,
@@ -572,10 +649,29 @@ pub struct VfeVarControlEntry {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VfeVarControl {
-    /// header count-ish u32 @+8 (live 0x46)
+    /// stamp the driver accepted/echoed for this table
+    pub stamp: u32,
+    /// header count-ish u32 @+8 (live 0x46) / @+0x24 (large tier live 20)
     pub count: u32,
     /// entries whose first dwords are nonzero
     pub entries: Vec<VfeVarControlEntry>,
+}
+
+/// Partial-result snapshot of the PerfVFE read family: each table is queried
+/// independently, so one failing sub-query (e.g. EquControl on GB10) no
+/// longer discards the tables that succeeded. Per-table errors are kept as
+/// strings for diagnostics.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Default)]
+pub struct VfeTablesSnapshot {
+    pub equ_info: Option<VfeEquInfo>,
+    pub equ_control: Option<VfeEquControl>,
+    pub var_info: Option<VfeVarInfo>,
+    pub var_control: Option<VfeVarControl>,
+    pub equ_info_error: Option<String>,
+    pub equ_control_error: Option<String>,
+    pub var_info_error: Option<String>,
+    pub var_control_error: Option<String>,
 }
 
 /// Physical clock measurement from MEASURE_FREQ (RM 0x20809006, ID
@@ -665,9 +761,17 @@ pub struct ClkVfPointPrivate {
     pub record_type: u8,
     /// stock/default voltage for this point (µV — the V/F grid axis)
     pub voltage_uV: u32,
-    /// default frequency at this voltage (MHz)
+    /// default frequency at this voltage (MHz). On Blackwell/GB sparse
+    /// records (type 13) +0x68 is unpopulated; this is derived from the
+    /// public VFP curve or the static +0x24 term (never fabricated).
     pub freq_default_mhz: u32,
-    /// current/effective frequency (MHz; = default + applied offset)
+    /// current/effective frequency (MHz; = default + applied offset) on
+    /// generations whose +0x64 slot is the current-frequency term. On
+    /// Blackwell/GB sparse records (type 13) +0x64 is a signed voltage
+    /// offset and only the static +0x24 term is populated, so this mirrors
+    /// `freq_default_mhz`; consumers must derive the live effective
+    /// frequency from the VFP control readback instead of treating this
+    /// field as a distinct current reading.
     pub freq_current_mhz: u32,
     /// current/effective voltage (µV; = stock voltage + applied offset).
     /// Modern (R610) records @rec+0x68 — Ada-verified live (−45 mV moved
@@ -732,6 +836,12 @@ pub struct ClkVfPointsPrivate {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub raw_records: Vec<ClkVfRawRecord>,
+    /// True when the record layout is Blackwell's sparse variant whose
+    /// extended/fabric slots are intentionally left undecoded (`+0x74+`).
+    /// Consumers must treat the fabric relation as UNKNOWN rather than
+    /// deriving a roster-minus-owners artifact from all-zero ext slots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fabric_ext_unavailable: bool,
 }
 
 /// One record from the private ClockClient V/F-POINTS GetControl override
@@ -882,6 +992,30 @@ impl ClkVfDomainHint {
             self,
             ClkVfDomainHint::Gpc | ClkVfDomainHint::GpcPreOc | ClkVfDomainHint::GpcOc
         )
+    }
+
+    /// Canonical selector parser for CLI/core consumers. Unlike the legacy
+    /// CLI helper (which silently mapped `"sys"`/`"host"`/`"2"` to Msd and
+    /// rejected `pwr_uproc`), this maps `sys` → [`Sys`](Self::Sys),
+    /// `pwr_uproc`/`pwr`/`uproc` → [`PwrUproc`](Self::PwrUproc), and keeps
+    /// the GPC/XBAR/MSD/Disp/Mem ordinals distinct. `"host"` is deliberately
+    /// NOT an alias for MSD (there is no Host curve in the segment roster);
+    /// callers needing a legacy compatibility alias must handle it
+    /// explicitly and warn/refuse when a real Msd/Sys segment is also present.
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpc" | "core" | "gpu" | "graphics" | "0" => Some(Self::Gpc),
+            "xbar" | "1" => Some(Self::Xbar),
+            "msd" | "vid" | "video_msd" | "2" => Some(Self::Msd),
+            "sys" | "system" | "3" => Some(Self::Sys),
+            "pwr_uproc" | "pwr" | "uproc" | "4" => Some(Self::PwrUproc),
+            "disp" | "display" | "5" => Some(Self::Disp),
+            "mem" | "memory" | "6" => Some(Self::Mem),
+            "gpc_pre_oc" | "gpc_pre" => Some(Self::GpcPreOc),
+            "gpc_oc" => Some(Self::GpcOc),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
     }
 }
 
@@ -1653,8 +1787,21 @@ impl VfpCurve {
                 .iter()
                 .map(|d| {
                     info.index(d.domain, &raw.entries[..])
-                        .map(|(i, p)| p.convert_raw().map(|p| (i, VfPoint::from_entry(p).into())))
-                        .collect::<Result<Vec<_>, _>>()
+                        .map(|(i, p)| {
+                            // V1 carries no separate default/overclocked
+                            // planes, but its clock_type field maps onto the
+                            // shared V3 VfPointType enum (0=Prog, 1=Fixed).
+                            // Preserve it instead of forcing Prog through
+                            // VfpEntry::from — that mislabeled Fixed points.
+                            let point_type = VfPointType::try_from(p.clock_type as i32)
+                                .map_err(crate::Error::from)?;
+                            let current = p.convert_raw().map_err(crate::Error::from)?;
+                            let mut entry: VfpEntry<u32> =
+                                VfpEntry::from(VfPoint::from_entry(current));
+                            entry.point_type = point_type;
+                            Ok((i, VfpEntry::from_entry(entry)))
+                        })
+                        .collect::<Result<Vec<_>, crate::Error>>()
                         .map(|p| (d.domain, p))
                 })
                 .collect::<Result<_, _>>()?,
@@ -2036,6 +2183,10 @@ impl RawConversion for clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS {
 pub struct PerfInfo {
     pub max_unknown: u32,
     pub limits: PerfFlags,
+    /// Raw `limitSupport` dword; unknown bits remain visible here while
+    /// `limits` keeps the named flags (`from_bits_truncate`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub limits_raw: u32,
 }
 
 impl RawConversion for power::undocumented::NV_GPU_PERF_POLICIES_INFO_PARAMS {
@@ -2047,8 +2198,8 @@ impl RawConversion for power::undocumented::NV_GPU_PERF_POLICIES_INFO_PARAMS {
         // TODO: check padding
         Ok(PerfInfo {
             max_unknown: self.maxUnknown,
-            limits: PerfFlags::from_bits(self.limitSupport.value)
-                .ok_or_else(|| sys::ArgumentRangeError::new(self.limitSupport.value as _))?,
+            limits: PerfFlags::from_bits_truncate(self.limitSupport.value),
+            limits_raw: self.limitSupport.value,
         })
     }
 }
@@ -2056,16 +2207,22 @@ impl RawConversion for power::undocumented::NV_GPU_PERF_POLICIES_INFO_PARAMS {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct PerfStatus {
+    /// Raw `unknown@+0x18` dword. Live GB10 idle reads 1 while other audits
+    /// describe 1/3/7 as load-level values and ccminer cross-refs read it as a
+    /// policy bitmask — the semantics are UNRESOLVED. Kept raw; do not treat
+    /// it as proof of a throttling source. See `active` below.
     pub unknown: u32,
+    /// Named subset of `limits_raw` (`from_bits_truncate`). Unknown bits are
+    /// preserved in `limits_raw` instead of failing the whole status read.
     pub limits: PerfFlags,
-    /// Limit-source mask decoded from the raw `unknown` dword, with the same
-    /// bit semantics as `limits`. RAW SEMANTICS — live 610.47 idle desktops
-    /// read 15 constantly while performance-decrease stays 0, so this reads
-    /// as "sources present/armed", not "currently throttling" (ccminer-era
-    /// cross-refs saw the value vary under load: 1/4/5 mining, 7 idle);
-    /// confirm with an idle-vs-load A/B before treating it as a throttle
-    /// signal. `None` when the raw value carries bits PerfFlags does not name
-    /// yet — the raw dword stays in `unknown`.
+    /// Raw `limits@+0x10` dword (including any unnamed bits).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub limits_raw: u32,
+    /// Historically decoded from `unknown` as a PerfFlags mask. The field is
+    /// ambiguous (load-level enum {1=load,3=low clocks,7=idle} vs active-policy
+    /// bitmask; live idle raw=1 conflicts with both), so it is intentionally
+    /// left `None` until an idle-vs-load A/B pins the meaning. Use the raw
+    /// `unknown` word for diagnostics.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -2085,27 +2242,18 @@ impl RawConversion for power::undocumented::NV_GPU_PERF_POLICIES_STATUS_PARAMS {
 
     fn convert_raw(&self) -> Result<Self::Target, Self::Error> {
         trace!("convert_raw({:#?})", self);
-        // TODO: check padding
-        match *self {
-            power::undocumented::NV_GPU_PERF_POLICIES_STATUS_PARAMS {
-                flags: 0,
-                timer,
-                limits,
-                zero0: 0,
-                unknown,
-                zero1: 0,
-                timers,
-                ..
-            } => Ok(PerfStatus {
-                unknown,
-                active: PerfFlags::from_bits(unknown),
-                limits: PerfFlags::from_bits(limits.value)
-                    .ok_or_else(|| sys::ArgumentRangeError::new(limits.value as _))?,
-                timer_ns: timer,
-                policy_timers_ns: timers,
-            }),
-            _ => Err(sys::ArgumentRangeError::new(self.flags as _)),
-        }
+        // Tolerant decode: reserved/unknown bits or unnamed limit bits must
+        // not abort the whole status read. `flags`/`zero0`/`zero1` are kept
+        // out of the typed view; callers needing them can inspect the raw
+        // struct. `unknown` stays raw and is NOT decoded as `active`.
+        Ok(PerfStatus {
+            unknown: self.unknown,
+            limits: PerfFlags::from_bits_truncate(self.limits.value),
+            limits_raw: self.limits.value,
+            active: None,
+            timer_ns: self.timer,
+            policy_timers_ns: self.timers,
+        })
     }
 }
 
@@ -2672,34 +2820,27 @@ mod convert_raw_tests {
         let status = raw.convert_raw().unwrap();
         assert_eq!(status.unknown, 5);
         assert_eq!(status.limits.bits(), 1);
-        assert_eq!(
-            status.active,
-            Some(
-                crate::sys::gpu::power::undocumented::PerfFlags::POWER_LIMIT
-                    | crate::sys::gpu::power::undocumented::PerfFlags::VOLTAGE_REL_LIMIT
-            )
-        );
+        assert_eq!(status.limits_raw, 1);
+        // `unknown` is NOT decoded as active PerfFlags (unresolved semantics).
+        assert_eq!(status.active, None);
         assert_eq!(status.timer_ns, 0x1234);
         assert_eq!(status.policy_timers_ns, [1, 2, 3]);
 
-        // Unknown active bits must decode to `None` (raw kept in `unknown`).
-        let unnamed = NV_GPU_PERF_POLICIES_STATUS_PARAMS {
-            flags: 0,
-            limits: crate::sys::gpu::power::undocumented::NV_GPU_PERF_FLAGS::with_repr(1),
+        // Live GB10 idle shape: unknown=1 must stay raw, not become
+        // POWER_LIMIT, and unnamed limit bits stay in limits_raw.
+        let idle = NV_GPU_PERF_POLICIES_STATUS_PARAMS {
+            flags: 1, // nonzero reserved word is tolerated
+            limits: crate::sys::gpu::power::undocumented::NV_GPU_PERF_FLAGS::with_repr(0x84),
             zero0: 0,
-            unknown: 0x80, // bit 7 has no PerfFlags name
+            unknown: 1,
             zero1: 0,
             ..unsafe { std::mem::zeroed() }
         };
-        let status = unnamed.convert_raw().unwrap();
-        assert_eq!(status.unknown, 0x80);
+        let status = idle.convert_raw().unwrap();
+        assert_eq!(status.unknown, 1);
         assert_eq!(status.active, None);
-
-        let bad = NV_GPU_PERF_POLICIES_STATUS_PARAMS {
-            flags: 1,
-            ..unsafe { std::mem::zeroed() }
-        };
-        assert!(bad.convert_raw().is_err());
+        assert_eq!(status.limits.bits(), 0x04);
+        assert_eq!(status.limits_raw, 0x84);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // One-shot: which PerfPstatesGetInfoPrivate layout fires on this driver —
-// V4 / legacy V3 (0x31A38) / legacy V1 (0x119C8) — plus, for the legacy
-// view that lands, the per-pstate record header and the decoded SUB-TABLE
-// (one 68B entry per ClkDomains bit, GPC first). READ-ONLY.
+// V4 / legacy V3 (native 0x379C8, normalized 0x319C8) / legacy V1 (0x119C8) —
+// plus, for the legacy view that lands, the per-pstate record header and the
+// decoded SUB-TABLE (one 68B entry per ClkDomains bit, GPC first). READ-ONLY.
 //
 // Run: cargo test -p nvapi --test pstate_legacy_probe -- --nocapture --ignored
 
@@ -12,7 +12,9 @@ use nvapi::sys::api::NvAPI_GPU_PerfPstatesGetInfoPrivate;
 use nvapi::sys::gpu::clock::undocumented::{
     PERF_PSTATES_INFO_PRIVATE_V1_LEGACY_LEN, PERF_PSTATES_INFO_PRIVATE_V1_LEGACY_MAGIC,
     PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_LEN, PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_MAGIC,
-    perf_pstates_legacy_domain_clock, perf_pstates_legacy_mask, perf_pstates_legacy_record,
+    PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN,
+    PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC, perf_pstates_legacy_domain_clock,
+    perf_pstates_legacy_mask, perf_pstates_legacy_record,
 };
 use nvapi::sys::handles::NvPhysicalGpuHandle;
 
@@ -59,6 +61,13 @@ fn probe(tag: &str, len: usize, magic: u32) -> bool {
 #[ignore]
 fn pstate_legacy_probe() {
     nvapi::initialize().expect("init");
+    if probe(
+        "V3native",
+        PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN,
+        PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC,
+    ) {
+        return;
+    }
     if probe(
         "V3",
         PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_LEN,

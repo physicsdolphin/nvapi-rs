@@ -221,6 +221,63 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_VOLT_RAILS_INFO NV_GPU_VOLT_RAILS_INFO_V2(2) = 6220 }
 
+    /// V3 GetInfo stamp (0x319CC = (3<<16)|6604): 32 rail entries x 204 B
+    /// stride (first 132 B fields identical to V2: type +76 / class +80 /
+    /// uvA +88 / uvB +124; +12 B per-entry tail). Accepted by the Linux 620
+    /// handler (`0x16e40`).
+    pub const NV_GPU_VOLT_RAILS_INFO_V3_MAGIC: u32 = 0x319CC;
+    pub const NV_GPU_VOLT_RAILS_INFO_V3_SIZE: usize = 6604;
+    pub const NV_GPU_VOLT_RAILS_INFO_V3_STRIDE: usize = 204;
+
+    /// V1 GetInfo stamp (0x10ACC = (1<<16)|2764): live GB10 returns a
+    /// dense 84-B-stride descriptor table (field +76 carries the rail
+    /// class/type, µV readings at +84/+112 — NOT the V2 192-B stride).
+    pub const NV_GPU_VOLT_RAILS_INFO_V1_SIZE: usize = 2764;
+    pub const NV_GPU_VOLT_RAILS_INFO_V1_STRIDE: usize = 84;
+    pub const NV_GPU_VOLT_RAILS_INFO_V1_CLASS: usize = 76;
+    pub const NV_GPU_VOLT_RAILS_INFO_V1_UV_A: usize = 84;
+    pub const NV_GPU_VOLT_RAILS_INFO_V1_UV_B: usize = 112;
+
+    nvstruct! {
+        pub struct NV_GPU_VOLT_RAILS_INFO_V3 {
+            pub version: NvVersion,
+            pub rail_mask: u32,
+            pub rest: [u8; NV_GPU_VOLT_RAILS_INFO_V3_SIZE - 8],
+        }
+    }
+
+    impl NV_GPU_VOLT_RAILS_INFO_V3 {
+        fn u32_at(&self, off: usize) -> Option<u32> {
+            let raw: [u8; 4] = if off < 8 {
+                if off == 0 {
+                    self.version.data.to_le_bytes()
+                } else {
+                    self.rail_mask.to_le_bytes()
+                }
+            } else {
+                self.rest.get(off - 8..off - 4)?.try_into().ok()?
+            };
+            Some(u32::from_le_bytes(raw))
+        }
+
+        /// Type tag of rail entry `bit` (stride 204).
+        pub fn rail_type(&self, bit: u32) -> Option<u32> {
+            let base = NV_GPU_VOLT_RAILS_INFO_V3_STRIDE.checked_mul(bit as usize)?;
+            self.u32_at(base + rail_entry::TYPE)
+        }
+
+        /// Raw 51-dword rail descriptor for `bit`.
+        pub fn rail_entry_raw(&self, bit: u32) -> Option<Vec<u32>> {
+            let base = NV_GPU_VOLT_RAILS_INFO_V3_STRIDE.checked_mul(bit as usize)?;
+            if base + NV_GPU_VOLT_RAILS_INFO_V3_STRIDE > NV_GPU_VOLT_RAILS_INFO_V3_SIZE {
+                return None;
+            }
+            (0..NV_GPU_VOLT_RAILS_INFO_V3_STRIDE / 4)
+                .map(|i| self.u32_at(base + 4 * i))
+                .collect()
+        }
+    }
+
     impl NV_GPU_VOLT_RAILS_INFO {
         /// V1 stamp ((1<<16)|0xACC, 2764B total): the variant Volta parts
         /// (V100/GV100, live 538.78, 2026-09-01 — probe
@@ -321,6 +378,9 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_VOLT_RAILS_STATUS NV_GPU_VOLT_RAILS_STATUS_V1(1) = 2760 }
 
+    /// V1 STATUS stamp (0x10AC8 = (1<<16)|2760).
+    pub const NV_GPU_VOLT_RAILS_STATUS_V1_MAGIC: u32 = 0x10AC8;
+
     nvstruct! {
         /// V2 STATUS (stamp 0x21620, 5664 B) — the full nine-slot form the V1
         /// struct is a lossy projection of. Layout per R610.74 nvapi64_impl RE
@@ -364,32 +424,53 @@ pub mod undocumented {
         /// (byte +44, dwords +48/+52/+56)). Returns `None` when the entry
         /// runs past the buffer.
         pub fn entry(&self, bit: u32) -> Option<VoltRailsStatusV2Entry> {
+            // `entry_offset` is an ABSOLUTE struct byte offset (entry base
+            // 0xa0 for rail 0), while `rest` starts at struct byte 8 — the
+            // old code indexed `rest` with the absolute offset, reading
+            // every field 8 bytes late (actual live output: type came back
+            // as the target wall 1025000). Subtract the header here.
             let base = Self::entry_offset(bit)?;
-            if base + 172 > self.rest.len() + 8 {
+            if base.checked_sub(8)? + 172 > self.rest.len() {
                 return None;
             }
+            let rel = base - 8;
             let dword = |off: usize| -> Option<u32> {
                 Some(u32::from_le_bytes(
-                    self.rest.get(off..off + 4)?.try_into().ok()?,
+                    self.rest.get(rel + off..rel + off + 4)?.try_into().ok()?,
                 ))
             };
-            let typ = dword(base)?;
+            let typ = dword(0)?;
             let mut values = [0u32; 9];
             for (k, v) in values.iter_mut().enumerate() {
-                *v = dword(base + 4 + k * 4)?;
+                *v = dword(4 + k * 4)?;
             }
-            let enum_byte = *self.rest.get(base + 40)?;
-            let tail_byte = *self.rest.get(base + 44).unwrap_or(&0);
+            let enum_byte = *self.rest.get(rel + 40)?;
+            let tail_byte = *self.rest.get(rel + 44).unwrap_or(&0);
             Some((
                 typ,
                 values,
                 enum_byte,
                 (
                     tail_byte,
-                    dword(base + 48).unwrap_or(0),
-                    dword(base + 52).unwrap_or(0),
-                    dword(base + 56).unwrap_or(0),
+                    dword(48).unwrap_or(0),
+                    dword(52).unwrap_or(0),
+                    dword(56).unwrap_or(0),
                 ),
+            ))
+        }
+
+        /// Extra nonzero telemetry word at entry+0x6c (struct +0x10c for
+        /// rail 0 — live GB10 mask=1: 1020000 µV, mirroring the current
+        /// rail voltage). Unmodeled; exposed raw for diagnostics.
+        pub fn entry_extra_0x6c(&self, bit: u32) -> Option<u32> {
+            let base = Self::entry_offset(bit)?;
+            let off = base + 0x6c;
+            if off + 4 > self.rest.len() + 8 {
+                return None;
+            }
+            let payload = off.checked_sub(8)?;
+            Some(u32::from_le_bytes(
+                self.rest.get(payload..payload + 4)?.try_into().ok()?,
             ))
         }
     }
@@ -533,6 +614,17 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_VOLT_DEVICES_INFO NV_GPU_VOLT_DEVICES_INFO_V1(1) = 3912 }
+
+    /// Windows-610 alternate stamp 0x7A118 (v15|41240) — REJECTED with -9
+    /// by the Linux 620 shim; kept only as a documented constant so callers
+    /// do not add it to the fallback ladder. Live V1 (0x10F48) entry map:
+    /// dword 17 = packed id (low byte 1=rail / 3=monitor, byte 2 = group),
+    /// dword 18 = min µV (live 300000/400000 — NOT the type dword the old
+    /// handler comment claimed), 19 max, 20 step, 21 min (duplicate), 22
+    /// default, 23 rail_index (live 4/18/5/19, outside rail_mask 0x3),
+    /// 24 = 220/200, 25 = 0xFF.
+    pub const NV_GPU_VOLT_DEVICES_INFO_V15_MAGIC: u32 = 0x7A118;
+    pub const NV_GPU_VOLT_DEVICES_INFO_V1_MAGIC: u32 = 0x10F48;
 
     nvapi! {
         /// Private VoltRails control-object GET (per-rail offset entries).
@@ -858,6 +950,9 @@ pub mod undocumented {
     }
 
     nvstruct! {
+        /// Public ClientPowerPolicies entry. `min_power`/`def_power`/
+        /// `max_power` are percentage-of-TDP scaled ×1000 (`Percentage1000`;
+        /// xOCD's 125 % limit maps to raw 125000) — NOT absolute milliwatts.
         pub struct NV_GPU_CLIENT_POWER_POLICIES_INFO_ENTRY_V1 {
             pub policy_id: NV_GPU_CLIENT_POWER_POLICIES_POLICY_ID,
             pub b: u32,
@@ -884,6 +979,7 @@ pub mod undocumented {
     }
 
     nvstruct! {
+        /// V2 layout of the same percentage×1000 fields as V1.
         pub struct NV_GPU_CLIENT_POWER_POLICIES_INFO_ENTRY_V2 {
             pub policy_id: NV_GPU_CLIENT_POWER_POLICIES_POLICY_ID,
             pub unknown0: Padding<[u32; 3]>,
@@ -1169,6 +1265,16 @@ pub mod undocumented {
         }
     }
 
+    nvstruct! {
+        /// v1 (36B): version + 8 payload dwords (magic 0x10024). The v2
+        /// fields [9..11] are absent; callers zero-fill them.
+        pub struct NV_PMGR_VOLTAGE_ARBITER_VALUES_V1 {
+            pub version: NvVersion,
+            pub values: [u32; 8],
+        }
+    }
+
+    nvversion! { NV_PMGR_VOLTAGE_ARBITER_VALUES_V1(1) = 36 }
     nvversion! { @=NV_PMGR_VOLTAGE_ARBITER_VALUES NV_PMGR_VOLTAGE_ARBITER_VALUES_V2(2) = 48 }
 
     nvapi! {
@@ -1617,7 +1723,7 @@ pub mod undocumented {
     // (86784 dwords), version magic 0x0F4BF4, per-policy entry stride 10604 B
     // (2651 dwords). Only the fields the ref tool reads are decoded here:
     //   - policy-table selector index: byte offset 0x14 (dword5 low byte; 0xFF
-    //     ⇒ default to index 2).
+    //     ⇒ no active index reported; callers must not fabricate index 2).
     //   - per-entry min/default/max mW: entry dword +275 / +276 / +277.
     // The rest is opaque research layout (mirrors the PowerMonitor-V4 approach).
     // ------------------------------------------------------------------
@@ -1633,7 +1739,8 @@ pub mod undocumented {
             pub hdr1: u32,
             pub hdr2: u32,
             /// Byte 0x14 (dword5 low byte) = active policy table index; 0xFF ⇒
-            /// caller should default to index 2. Pad to a dword boundary.
+            /// no active index reported (callers must not fabricate one). Pad
+            /// to a dword boundary.
             pub policy_index_byte: u8,
             pub rsvd0: Padding<[u8; 3]>,
             /// dword 6..11 (opaque).
@@ -1654,7 +1761,8 @@ pub mod undocumented {
         const DEFAULT_DWORD: usize = 276;
         const MAX_DWORD: usize = 277;
 
-        /// Active policy-table index; None ⇒ 0xFF (caller should default to 2).
+        /// Active policy-table index; None ⇒ 0xFF (no active index reported —
+        /// callers must resolve a plausible row/unknown marker themselves).
         pub fn policy_index(&self) -> Option<u8> {
             (self.policy_index_byte != 0xFF).then_some(self.policy_index_byte)
         }
@@ -1764,6 +1872,21 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_CLIENT_POWER_POLICIES_INFO_PRIVATE NV_GPU_CLIENT_POWER_POLICIES_INFO_PRIVATE_V1(15) = 347124 }
+
+    /// Live-validated accepted `ClientPowerPoliciesGetInfoPrivate` stamps on
+    /// the Linux 620 shim (0x67F31384). Only tiers with modeled layouts are
+    /// decoded: small 0x612E4 (scan), V4 0x40A70 (PowerChannels), and V15
+    /// 0xF4BF4 (347124 B TGP/D-Notifier). Higher/unmodeled stamps are listed
+    /// for probing/diagnostics only — never blind-decode them.
+    pub const NV_GPU_CLIENT_POWER_POLICIES_INFO_PRIVATE_ACCEPTED_STAMPS: [u32; 11] = [
+        0x2BA030, 0xF4BF4, 0x10628, 0x10828, 0x10A3C, 0x40A70, 0x50DE4, 0x612E4, 0x712E8, 0x82FEC,
+        0xD4BF4,
+    ];
+
+    /// Live-validated accepted TGP-watt (0x8B3E7343/0xAFFC2279) stamps.
+    pub const NV_GPU_CLIENT_TGP_WATT_ACCEPTED_STAMPS: [u32; 7] = [
+        0x2786E0, 0x5B0B0, 0x12720, 0x11F10, 0x10A4C, 0x106DC, 0x10298,
+    ];
 
     nvstruct! {
         /// Private ClientPowerPoliciesGetInfo SMALL-V1 (ID 0x67F31384, stamp
@@ -2475,6 +2598,31 @@ pub mod undocumented {
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V1_2728(1) = 2728 }
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V3_3240(3) = 3240 }
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V4(4) = 6312 }
+
+    // Additional accepted GetInfo stamps (Linux 620): V5 0x5C428 =
+    // (5<<16)|50216 and header-only V1 0x10194 = (1<<16)|404 (no relmask /
+    // totmask). V5 shares the 0x34-byte header + descriptor region format.
+    powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V5, 50216);
+    powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V1_404, 404);
+    nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V5(5) = 50216 }
+    nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V1_404(1) = 404 }
+
+    /// Accepted `NvAPI_GPU_PowerMonitorGetInfo` stamps (handler 0x45c10):
+    /// header-only V1 0x10194 (404 B), V1 0x10AA8 (2728 B), V3 0x30CA8
+    /// (3240 B), V4 0x418A8 (6312 B), V5 0x5C428 (50216 B). All share the
+    /// 0x34-byte header + descriptor-region format; 0x10194 has no rel/tot
+    /// masks.
+    pub const NV_GPU_POWER_MONITOR_INFO_ACCEPTED_STAMPS: [u32; 5] =
+        [0x10194, 0x10AA8, 0x30CA8, 0x418A8, 0x5C428];
+
+    /// Accepted `NvAPI_GPU_PowerMonitorGetStatus` stamps (handler 0x46dc0):
+    /// V1 0x10188 (392 B), 0x1059C (1436 B), 0x10F20 (3872 B), 0x124D8
+    /// (9432 B), and the internal 0x52370 (v5|9072 B). All require the
+    /// requested channel_mask to be a subset of GetInfo's channel_mask
+    /// (else RM 0x2080A613 status 0x3B). Newer stamps report the full-GPU
+    /// total (mW) at +8 with the full mask (live GB10: 18623..18754 mW).
+    pub const NV_GPU_POWER_MONITOR_STATUS_ACCEPTED_STAMPS: [u32; 5] =
+        [0x52370, 0x124D8, 0x10F20, 0x1059C, 0x10188];
 
     // ------------------------------------------------------------------
     // xOCD 2.0 ExtendedLimits geometries (audit: docs/reverse-engineering/

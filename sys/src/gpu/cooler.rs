@@ -165,6 +165,34 @@ pub mod undocumented {
         }
     }
 
+    // Dense V2 cooler table (stamps 0x103C8 / 0x203C8, 968 B): header +
+    // 20 x 48-byte V1-shaped cooler records (the V1 `NVAPI_MAX_COOLERS_PER_GPU`
+    // cap grows to VER2=20, so the setting record is unchanged and the tach
+    // extension of V3 is absent). Live GB10 fanless: version gate passes then
+    // -104, so this layout is size-derived from the accepted stamps.
+    nvstruct! {
+        pub struct NV_GPU_GETCOOLER_SETTINGS_V2 {
+            pub version: NvVersion,
+            pub count: u32,
+            pub cooler: Array<[NV_GPU_GETCOOLER_SETTING_V1; NVAPI_MAX_COOLERS_PER_GPU_VER2]>,
+        }
+    }
+
+    impl NV_GPU_GETCOOLER_SETTINGS_V2 {
+        pub fn coolers(&self) -> &[NV_GPU_GETCOOLER_SETTING_V1] {
+            counted(&*self.cooler, self.count as usize)
+        }
+    }
+
+    /// Accepted stamp constants for `NvAPI_GPU_GetCoolerSettings` (handler
+    /// `0x25e90`): V1 0x10098 (152 B), V2 0x103C8/0x203C8 (968 B), V3 0x30508
+    /// (1288 B), V4 0x40558 (1368 B).
+    pub const NV_GPU_GETCOOLER_SETTINGS_V1_MAGIC: u32 = 0x10098;
+    pub const NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V1: u32 = 0x103C8;
+    pub const NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V2: u32 = 0x203C8;
+    pub const NV_GPU_GETCOOLER_SETTINGS_V3_MAGIC: u32 = 0x30508;
+    pub const NV_GPU_GETCOOLER_SETTINGS_V4_MAGIC: u32 = 0x40558;
+
     nvstruct! {
         pub struct NV_COOLER_TACHOMETER {
             /// current tachometer reading in RPM
@@ -226,6 +254,7 @@ pub mod undocumented {
     }
 
     nvversion! { NV_GPU_GETCOOLER_SETTINGS_V1(1) = 152 }
+    nvversion! { NV_GPU_GETCOOLER_SETTINGS_V2(1) = 968 }
     nvversion! { NV_GPU_GETCOOLER_SETTINGS_V3(3) = 1288 }
     nvversion! { @=NV_GPU_GETCOOLER_SETTINGS NV_GPU_GETCOOLER_SETTINGS_V4(4) = 1368 }
 
@@ -258,6 +287,20 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_SETCOOLER_LEVEL NV_GPU_SETCOOLER_LEVEL_V1(1) }
+
+    /// Large `NvAPI_GPU_SetCoolerLevels` request (stamp 0x100A4 =
+    /// (1<<16)|164): version + 20 x 8-byte {level, policy} entries. The
+    /// Linux 620 handler accepts both 0x100A4 (large) and 0x1001C (V1, 3
+    /// entries); try large first and fall back to V1 on -9.
+    pub const NV_GPU_SETCOOLER_LEVEL_LARGE_MAGIC: u32 = 0x100A4;
+    pub const NV_GPU_SETCOOLER_LEVEL_LARGE_SIZE: usize = 164;
+
+    nvstruct! {
+        pub struct NV_GPU_SETCOOLER_LEVEL_LARGE_V1 {
+            pub version: NvVersion,
+            pub cooler: Array<[NV_GPU_SETCOOLER_LEVEL_COOLER; NVAPI_MAX_COOLERS_PER_GPU_VER2]>,
+        }
+    }
 
     nvapi! {
         pub type GPU_SetCoolerLevelsFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, coolerIndex: u32, pCoolerLevels: *const NV_GPU_SETCOOLER_LEVEL) -> NvAPI_Status;
@@ -1193,8 +1236,16 @@ pub mod undocumented {
     pub const NV_GPU_FAN_COOLER_INFO_SIZE: usize = 0x8A8;
     pub const NV_GPU_FAN_COOLER_STATUS_MAGIC: u32 = 0x210A8;
     pub const NV_GPU_FAN_COOLER_STATUS_SIZE: usize = 0x10A8;
+    /// V1 status stamp (0x108A8, 2216 B) — version-pass only on fanless
+    /// GB10 (-104); same per-cooler dword geometry within buffer bounds.
+    pub const NV_GPU_FAN_COOLER_STATUS_V1_MAGIC: u32 = 0x108A8;
+    pub const NV_GPU_FAN_COOLER_STATUS_V1_SIZE: usize = 0x8A8;
     pub const NV_GPU_FAN_COOLER_CONTROL_MAGIC: u32 = 0x210AC;
     pub const NV_GPU_FAN_COOLER_CONTROL_SIZE: usize = 0x10AC;
+    /// V1 control stamp (0x10A2C, 2604 B) — version-pass then -104 on
+    /// fanless GB10; capacity limited by the 2604-byte buffer.
+    pub const NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC: u32 = 0x10A2C;
+    pub const NV_GPU_FAN_COOLER_CONTROL_V1_SIZE: usize = 0xA2C;
     /// Per-cooler entry stride (33 dword = 0x84 bytes). Field addressing is
     /// `dword[33*cooler + field_idx]` straight from the struct base — the
     /// magic/count header occupies entry0's first two dword slots and the
@@ -1246,11 +1297,10 @@ pub mod undocumented {
         /// driver scale) + current PWM (dword 24, Q16). RE'd from ref tool 2
         /// pollFanSpeed.
         ///
-        /// Cross-tool stamp note (GPU-Z 2.71 audit, E-⑫): GPU-Z calls this
-        /// same ID with magic **0x20AB0** (ver 2 | size 0xAB0 = 2736B) —
-        /// same version, smaller size than our 0x210A8 (ver 2 | 0x10A8 =
-        /// 4264B). Which size the driver accepts (or whether both parse)
-        /// is live-unconfirmed — see gpuz-sensor-audit.md §12 E-⑫.
+        /// Stamp ladder (live Linux 620): V2 0x210A8 (4264 B) and V1
+        /// 0x108A8 (2216 B) both pass the version gate (fanless GB10 then
+        /// returns -104); the GPU-Z-reported alternate 0x20AB0 (2736 B) is
+        /// REJECTED with -9 on Linux 620, contradicting the older GPU-Z note.
         pub unsafe fn NvAPI_GPU_FanCoolerGetStatus;
     }
 

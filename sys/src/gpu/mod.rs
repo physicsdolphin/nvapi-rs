@@ -796,6 +796,9 @@ nvenum_display! {
 nvenum! {
     pub enum NV_GPU_ARCH_IMPLEMENTATION_ID_GB200 / ArchitectureImplementationGB200 {
         NV_GPU_ARCH_IMPLEMENTATION_GB202 / GB202 = 0x00000002,
+        /// GB10 / Grace-Blackwell SoC (live: NVIDIA GB10 reports
+        /// architecture GB200=0x1B0, implementation 0x0B, revision 0xA1).
+        NV_GPU_ARCH_IMPLEMENTATION_GB20B / GB20B = 0x0000000B,
     }
 }
 nvenum_display! {

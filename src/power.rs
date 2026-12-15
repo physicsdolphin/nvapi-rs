@@ -16,7 +16,7 @@
 
 use crate::sys::gpu::power::undocumented::{
     NV_GPU_POWER_MONITOR_GET_INFO_V1_2728, NV_GPU_POWER_MONITOR_GET_INFO_V3_3240,
-    NV_GPU_POWER_MONITOR_GET_INFO_V4,
+    NV_GPU_POWER_MONITOR_GET_INFO_V4, NV_GPU_POWER_MONITOR_GET_INFO_V5,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,49 @@ impl PowerChannelPolicy {
     pub fn is_current_channel(&self) -> bool {
         self.min_raw == 1
     }
+
+    /// True when this row is a *current* channel for guard purposes:
+    /// known OCP identities, the live `min == 1` marker, or the GB10
+    /// policyId-25 family ((25,10)/(25,12) current rails). All of these are
+    /// in mA and must obey the OCP hard clamp instead of the generic
+    /// min/max window (which allows 1 mA / 0 / u32::MAX on GB10).
+    pub fn is_current_like(&self) -> bool {
+        self.is_ocp_current()
+            || self.is_current_channel()
+            || self.policy_id == 25
+            || matches!((self.policy_id, self.subtype), (25, 10) | (25, 12))
+    }
+
+    /// A row whose write window is the unbounded sentinel (default and max
+    /// both 5001000/1001000) — never a real board/TGP limit. Such rows must
+    /// not be selected as the default write target or rendered as watts.
+    pub fn is_unbounded_sentinel(&self) -> bool {
+        let is_sentinel = |v: u32| matches!(v, 0 | 1_001_000 | 5_001_000);
+        (is_sentinel(self.default_raw) && is_sentinel(self.max_raw))
+            || (self.min_raw == 0 && self.default_raw == 5_001_000 && self.max_raw == 5_001_000)
+    }
+
+    /// Validate a raw write value for this row.
+    ///
+    /// * Current-like rows must stay inside the OCP hard clamp
+    ///   1000..=5_001_000 mA (`0`, `1 mA` and `u32::MAX` are refused — not a
+    ///   "no limit" escape on a current channel).
+    /// * Non-current (power) rows reject the degenerate `0` mW and
+    ///   `u32::MAX` sentinel values on ordinary value writes. GB10 rows 11/12
+    ///   report `min_raw == 0`, so a naive window check made raw 0 writable;
+    ///   reset paths pass their driver-reported default instead of a sentinel.
+    pub fn accepts_write_raw(&self, value_raw: u32) -> bool {
+        if value_raw == 0 || value_raw == u32::MAX {
+            return false;
+        }
+        if self.is_current_like() {
+            (crate::sys::gpu::power::undocumented::power_channels_info_v4::OCP_RAW_MIN
+                ..=crate::sys::gpu::power::undocumented::power_channels_info_v4::OCP_RAW_MAX)
+                .contains(&value_raw)
+        } else {
+            true
+        }
+    }
 }
 
 /// Safety envelope for a power-command lease write: the requested value may
@@ -88,6 +131,38 @@ pub const POWER_COMMAND_ENVELOPE_FLOOR_MW: u32 = 1000;
 #[must_use]
 pub fn power_command_envelope_max_mw(board_default_mw: u32) -> u32 {
     board_default_mw.saturating_mul(POWER_COMMAND_ENVELOPE_MULTIPLE)
+}
+
+/// Documented TGP/power unbounded sentinel values (mW): 0, the (x,11)/(3,7)
+/// 1_001_000 value, and the 5_001_000 "no limit" sentinel. Never render
+/// these as real watt limits.
+pub fn power_limit_raw_is_sentinel(raw: u32) -> bool {
+    matches!(raw, 0 | 1_001_000 | 5_001_000)
+}
+
+/// True when a live/requested power reading is a sentinel rather than a
+/// measured wattage (includes the 5_000_000 current sentinel observed on
+/// GB10 rows 11/12 and any value >= 5_000_000 mA/mW).
+pub fn power_live_raw_is_sentinel(raw: u32) -> bool {
+    power_limit_raw_is_sentinel(raw) || raw >= 5_000_000
+}
+
+/// Header decode shared by the PowerMonitor GetStatus stamp ladder. All five
+/// accepted stamps share `version@0`, `out_mask@4`, and (newer stamps) the
+/// full-GPU total mW at `+8`; the per-channel body layout is only modeled
+/// for V1 0x10188 (per-bit isolation) — newer bodies stay raw.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PowerMonitorStatusSnapshot {
+    /// Stamp the driver echoed at +0.
+    pub stamp: u32,
+    /// Echoed channel mask (+4).
+    pub channel_mask: u32,
+    /// Full-GPU total in mW (+8), when the stamp carries it. V1 0x10188
+    /// reports 0 here with the full mask; newer stamps report live total.
+    pub total_mw: Option<u32>,
+    /// Raw status buffer (length = requested stamp's size).
+    pub raw: Vec<u8>,
 }
 
 /// Outcome of [`crate::Gpu::set_power_command_checked`]: the applied value
@@ -130,6 +205,20 @@ macro_rules! impl_powermonitorinfo {
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V1_2728);
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V3_3240);
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V4);
+impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V5);
+
+impl From<&crate::sys::gpu::power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_404>
+    for PowerMonitorInfo
+{
+    fn from(
+        info: &crate::sys::gpu::power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_404,
+    ) -> Self {
+        PowerMonitorInfo {
+            channel_mask: info.channel_mask,
+            descriptors: info.descriptors_bytes().to_vec(),
+        }
+    }
+}
 
 /// A per-channel live reading from PowerMonitor GetStatus. **Raw values,
 /// units unconfirmed** — fields are the observed slots (avg/min/max power,
@@ -313,12 +402,26 @@ pub struct PowerRailReading {
     /// so the struct remains `Deserialize`-able (a `&'static str` would not
     /// survive deserialization from JSON).
     pub gpuz_name: Option<String>,
+    /// Byte offset in the per-bit GetStatus buffer that supplied `pwr_mw`
+    /// (`None` when Ambiguous/Unavailable — structured provenance for
+    /// callers that need raw offsets).
+    pub primary_offset: Option<usize>,
+    /// Every nonzero `(offset, value)` slot in this channel's per-bit
+    /// GetStatus buffer (raw evidence; included for ambiguous channels too).
+    pub raw_offsets: Vec<(usize, u32)>,
 }
 
 impl PowerRailReading {
     /// Power in watts, or `None` if the rail reported 0.
     pub fn watts(&self) -> Option<f32> {
         (self.pwr_mw != 0).then(|| self.pwr_mw as f32 / 1000.0)
+    }
+
+    /// Whether this reading is trustworthy enough to include in a board
+    /// sum. Ambiguous (shared full-board offset) and Unavailable rails are
+    /// excluded so duplicates cannot double-count the board total (F12).
+    pub fn contributes_to_total(&self) -> bool {
+        matches!(self.confidence, Confidence::Measured | Confidence::Inferred) && self.pwr_mw != 0
     }
 }
 
@@ -425,6 +528,8 @@ struct DisChan {
     private: Vec<(usize, u32)>,
     confidence: Confidence,
     pwr_mw: u32,
+    /// Offset selected for Inferred/Measured readings (raw provenance).
+    primary_offset: Option<usize>,
     /// Secondary private readings beyond the primary (lowest-offset) one.
     aux_readings: Vec<(usize, u32)>,
 }
@@ -498,6 +603,7 @@ pub fn disambiguate_power_rails(
                 private: private.clone(),
                 confidence,
                 pwr_mw: 0,
+                primary_offset: None,
                 aux_readings: Vec::new(),
             }
         })
@@ -597,6 +703,7 @@ pub fn disambiguate_power_rails(
                 let (o, v) = candidates[0];
                 resolved_owner.insert(o, i);
                 chans[i].pwr_mw = v;
+                chans[i].primary_offset = Some(o);
                 chans[i].confidence = Confidence::Inferred;
                 changed = true;
             }
@@ -611,6 +718,7 @@ pub fn disambiguate_power_rails(
                 // (don't `max()` them away — e.g. type=8 instant + avg slots).
                 let mut private_sorted = c.private.clone();
                 private_sorted.sort_by_key(|(o, _)| *o);
+                c.primary_offset = private_sorted.first().map(|(o, _)| *o);
                 c.pwr_mw = private_sorted.first().map(|(_, v)| *v).unwrap_or(0);
                 c.aux_readings = private_sorted[1..].to_vec();
             }
@@ -618,7 +726,14 @@ pub fn disambiguate_power_rails(
                 // pwr_mw already set during disambiguation.
             }
             Confidence::Ambiguous => {
-                c.pwr_mw = extract_channel_mw(&c.nz, &baseline);
+                // F12: a channel with no private offset only sees shared
+                // full-board slots. Attributing that shared reading to every
+                // such rail duplicated the same ~7.49 W value four times and
+                // made the sum ~2x the real board power. Keep the raw
+                // offsets as evidence, but do NOT synthesize a value —
+                // ambiguous rails are omitted from sums until ownership is
+                // resolved.
+                c.pwr_mw = 0;
             }
             Confidence::Unavailable => {
                 c.pwr_mw = 0;
@@ -639,6 +754,8 @@ pub fn disambiguate_power_rails(
             confidence: c.confidence,
             aux_readings: c.aux_readings,
             gpuz_name: gpu_z_rail_name(c.pwr_rail).map(|s| s.to_string()),
+            primary_offset: c.primary_offset,
+            raw_offsets: c.nz,
         })
         .collect()
 }
@@ -797,8 +914,10 @@ pub fn rail_display_name(rail: u32) -> Option<&'static str> {
 ///   semantic + value-consistency check attributed a shared offset to it.
 ///   Display with a `~` marker — best-effort, usually right.
 /// - [`Confidence::Ambiguous`]: disambiguation found no clean candidate; the
-///   value is the largest non-baseline reading (a full-board view that may be
-///   a duplicate of another rail). Display with a `?` marker.
+///   channel only exposes shared full-board offsets. F12: `pwr_mw` is kept
+///   at 0 (omitted from sums) and the raw offsets stay in `raw_offsets` so
+///   duplicate rails cannot double-count the board total. Display with a
+///   `?` marker if the raw evidence is surfaced.
 /// - [`Confidence::Unavailable`]: the channel exists in GetInfo but GetStatus
 ///   did not populate it (empty buffer). Omit from display.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1066,5 +1185,117 @@ mod rail_name_tests {
                 "rail {rail} lost a source name: ampereoc={a:?} gpuz={g:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod remediation_group2_power_tests {
+    use super::*;
+
+    fn policy(policy_id: u32, subtype: u32, min: u32, def: u32, max: u32) -> PowerChannelPolicy {
+        PowerChannelPolicy {
+            index: 0,
+            policy_id,
+            subtype,
+            min_raw: min,
+            default_raw: def,
+            max_raw: max,
+        }
+    }
+
+    #[test]
+    fn current_like_rows_enforce_ocp_clamp() {
+        // GB10 current rails: min==1 and policy_id 25, previously unguarded.
+        let gb10_a = policy(25, 10, 1, 156000, 156000);
+        let gb10_b = policy(25, 12, 1, 265000, 265000);
+        for p in [gb10_a, gb10_b] {
+            assert!(p.is_current_like());
+            assert!(!p.accepts_write_raw(0));
+            assert!(!p.accepts_write_raw(1));
+            assert!(!p.accepts_write_raw(u32::MAX));
+            assert!(p.accepts_write_raw(1000));
+            assert!(p.accepts_write_raw(156000));
+        }
+        // Known OCP identities keep the same 1000..=5001000 clamp.
+        let ocp = policy(19, 13, 0, 200000, 5001000);
+        assert!(ocp.is_current_like());
+        assert!(!ocp.accepts_write_raw(999));
+        assert!(ocp.accepts_write_raw(1000));
+        assert!(!ocp.accepts_write_raw(5_001_001));
+        // Non-current board-power row: 0 and the u32::MAX "no limit"
+        // sentinel are refused on ordinary value writes, while real window
+        // values pass. A GB10-style min_raw==0 row must not accept 0 mW.
+        let board = policy(0, 0, 100000, 175000, 219000);
+        assert!(!board.is_current_like());
+        assert!(!board.accepts_write_raw(u32::MAX));
+        assert!(!board.accepts_write_raw(0));
+        assert!(board.accepts_write_raw(1000));
+        assert!(board.accepts_write_raw(175000));
+        let gb10_tgp = policy(19, 8, 0, 140000, 5001000);
+        assert!(!gb10_tgp.is_current_like());
+        assert!(!gb10_tgp.accepts_write_raw(0));
+        assert!(!gb10_tgp.accepts_write_raw(u32::MAX));
+        assert!(gb10_tgp.accepts_write_raw(140000));
+    }
+
+    #[test]
+    fn tgp_sentinel_classification() {
+        let sentinel_row = policy(21, 10, 0, 5001000, 5001000);
+        assert!(sentinel_row.is_unbounded_sentinel());
+        let gb10_candidate = policy(19, 8, 0, 140000, 5001000);
+        assert!(!gb10_candidate.is_unbounded_sentinel());
+        assert!(power_limit_raw_is_sentinel(0));
+        assert!(power_limit_raw_is_sentinel(1001000));
+        assert!(power_limit_raw_is_sentinel(5001000));
+        assert!(!power_limit_raw_is_sentinel(140000));
+        assert!(power_live_raw_is_sentinel(5000000));
+        assert!(power_live_raw_is_sentinel(u32::MAX));
+    }
+
+    #[test]
+    fn ambiguous_shared_offsets_are_zeroed_not_duplicated() {
+        // Simulate GB10's symptom: three channels all see the same shared
+        // full-board offset 0x44 (plus baseline header), no private offsets.
+        let rails = vec![(3u32, 8u32, 1u32), (4, 5, 1), (5, 2, 1)];
+        let per_bit = vec![
+            (3u32, vec![(0x08, 3), (0x44, 7490), (0x4c, 22)]),
+            (4, vec![(0x08, 3), (0x44, 7490), (0x4c, 22)]),
+            (5, vec![(0x08, 3), (0x44, 7490), (0x4c, 22)]),
+        ];
+        let out = disambiguate_power_rails(&rails, &per_bit);
+        assert_eq!(out.len(), 3);
+        for r in &out {
+            assert_eq!(r.confidence, Confidence::Ambiguous);
+            assert_eq!(r.pwr_mw, 0, "ambiguous shared value must not be duplicated");
+            assert!(!r.contributes_to_total());
+            assert_eq!(r.primary_offset, None);
+            assert!(r.raw_offsets.iter().any(|(off, _)| *off == 0x44));
+        }
+        let sum: u32 = out
+            .iter()
+            .filter(|r| r.contributes_to_total())
+            .map(|r| r.pwr_mw)
+            .sum();
+        assert_eq!(sum, 0);
+
+        // A genuinely private offset stays Measured and contributes; a
+        // shared-only channel is Ambiguous (value omitted); an unreadable
+        // channel is Unavailable.
+        let rails2 = vec![(3u32, 1u32, 8u32), (4, 2, 8), (5, 3, 8)];
+        let per_bit2 = vec![
+            (3u32, vec![(0x08, 3), (0x44, 3), (0xE0, 8123)]),
+            (4, vec![(0x08, 3), (0x44, 3)]),
+            (5, Vec::new()),
+        ];
+        let out2 = disambiguate_power_rails(&rails2, &per_bit2);
+        assert_eq!(out2[0].confidence, Confidence::Measured);
+        assert_eq!(out2[0].pwr_mw, 8123);
+        assert_eq!(out2[0].primary_offset, Some(0xE0));
+        assert!(out2[0].contributes_to_total());
+        assert_eq!(out2[1].confidence, Confidence::Ambiguous);
+        assert_eq!(out2[1].pwr_mw, 0);
+        assert!(!out2[1].contributes_to_total());
+        assert_eq!(out2[2].confidence, Confidence::Unavailable);
+        assert!(!out2[2].contributes_to_total());
     }
 }

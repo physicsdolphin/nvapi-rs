@@ -17,17 +17,19 @@ fn collect_domain<T: Copy, U: From<T>>(
 
 pub use crate::{
     AllClockEntry, AllClocks, AllClocksDetailed, ArchInfo, Bus, BusInfo, BusType, Celsius,
-    ClockDomain, ClockFrequencies, ClockLockEntry, ClockLockMode, ClockLockValue,
-    ComputeCapabilities, ConnectedIdsFlags, CoolerControl, CoolerController, CoolerInfo,
-    CoolerPolicy, CoolerSettings, CoolerStatus, CoolerTarget, CoolerType, DisplayId, DriverModel,
-    EccErrors, EffectiveClocks, FanArbiterControl, FanArbiterStatus, FanCoolerId, FanCurve,
-    FanCurvePoint, Foundry, GpuType, Kibibytes, Kilohertz, KilohertzDelta, MemoryInfo, Microvolts,
-    MicrovoltsDelta, PState, PStateNativeLock, PciIdentifiers, Percentage, PerfFreqCap,
-    PerfFreqCapEntry, PerfInfo, PerfLimitId, PerfStatus, PerformanceDecreaseReason, PffCurve,
-    PffPoint, PhysicalGpu, PowerMonitor, PowerRails, PowerTopologyChannelId, PrivateCoolerInfo,
+    ClkDomainFieldSlots, ClockDomain, ClockFrequencies, ClockLockEntry, ClockLockMode,
+    ClockLockValue, ComputeCapabilities, ConnectedIdsFlags, CoolerControl, CoolerController,
+    CoolerInfo, CoolerPolicy, CoolerSettings, CoolerStatus, CoolerTarget, CoolerType, DisplayId,
+    DriverModel, EccErrors, EffectiveClocks, FanArbiterControl, FanArbiterStatus, FanCoolerId,
+    FanCurve, FanCurvePoint, Foundry, GpuType, Kibibytes, Kilohertz, KilohertzDelta, MemoryInfo,
+    Microvolts, MicrovoltsDelta, PState, PStateNativeLock, PciIdentifiers, Percentage,
+    PerfClockControlStatus, PerfFreqCap, PerfFreqCapEntry, PerfInfo, PerfLimitId, PerfStatus,
+    PerfVfTablesInfo, PerformanceDecreaseReason, PffCurve, PffPoint, PhysicalGpu,
+    PowerConnectorStatus, PowerMonitor, PowerRails, PowerTopologyChannelId, PrivateCoolerInfo,
     RamMaker, RamType, Range, Rpm, SetFanRpmResult, SystemType, ThermalChannelInfo,
     ThermalChannelStatus, ThermalController, ThermalTarget, UtilizationDomain, Utilizations,
-    Vendor, VfPointType, VoltageDomain, VoltageStatus, VoltageTable,
+    VbiosImage, VbiosImageValidation, Vendor, VfPointType, VoltageDomain, VoltageStatus,
+    VoltageTable,
 };
 use crate::{
     BaseVoltage, ClockEntry, ClockFrequencyType, ClockRange, ClockTable, PStates, PffStatus,
@@ -123,13 +125,25 @@ pub struct EccStatus {
 #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Hash)]
 pub struct VfpRange {
     pub range: Range<KilohertzDelta>,
+    /// True when ClkDomainsGetInfo returned zero-width ranges (GB10/620 SoC)
+    /// and this span was derived from the public VFP curve instead of the
+    /// driver's own range fields.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub derived_from_vfp: bool,
+}
+
+impl VfpRange {
+    pub(crate) fn from_clock_range(c: ClockRange, derived_from_vfp: bool) -> Self {
+        VfpRange {
+            range: Range::range_from(c.range),
+            derived_from_vfp,
+        }
+    }
 }
 
 impl From<ClockRange> for VfpRange {
     fn from(c: ClockRange) -> Self {
-        VfpRange {
-            range: Range::range_from(c.range),
-        }
+        Self::from_clock_range(c, false)
     }
 }
 
@@ -179,8 +193,9 @@ pub struct GpuStatus {
     pub perf: PerfStatus,
     /// Reason(s) the GPU is currently below peak performance
     /// (`NvAPI_GPU_GetPerfDecreaseInfo`): a bitset of thermal/power/battery/
-    /// API/insufficient-power flags. Empty (`NONE`) when running at full speed.
-    pub performance_decrease: PerformanceDecreaseReason,
+    /// API/insufficient-power flags, or `None` when the API is unavailable
+    /// (e.g. QI NULL on Linux 620). A missing interface is NOT zero reasons.
+    pub performance_decrease: Option<PerformanceDecreaseReason>,
     /// Fan arbiter status/control from `NvAPI_GPU_ClientFanArbiters*`. The
     /// status reports whether each fan is currently stopped (zero-RPM); the
     /// control reports whether the driver is permitted to stop it.
@@ -233,6 +248,32 @@ impl Gpu {
 
     pub fn inner(&self) -> &PhysicalGpu {
         &self.gpu
+    }
+
+    /// Read-only `NvAPI_GPU_GetPerfClockControl` (0x77D8F573) helper.
+    ///
+    /// Returns the handler's three raw output dwords; semantics are
+    /// uninterpreted (live GB10: `(1, 1, 0)`). The mutating companion
+    /// `NvAPI_GPU_SetPerfClockControl` remains raw-only in `sys::unwrapped`.
+    pub fn perf_clock_control(&self) -> crate::Result<PerfClockControlStatus> {
+        self.gpu.perf_clock_control().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetPowerConnectorStatus` (0xBF739FFF) helper.
+    ///
+    /// Returns three raw dwords; semantics are undecoded (live GB10: all
+    /// zeros).
+    pub fn power_connector_status(&self) -> crate::Result<PowerConnectorStatus> {
+        self.gpu.power_connector_status().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_PerfVfTablesGetInfo` (0x3F475F9B) helper.
+    ///
+    /// Tries V2 `0x2100C` then V1 `0x10A0C`; only the two handler-written
+    /// counts are decoded and the raw output buffer is returned (entry record
+    /// layouts are unmodeled).
+    pub fn perf_vf_tables_info(&self) -> crate::Result<PerfVfTablesInfo> {
+        self.gpu.perf_vf_tables_info().map_err(Into::into)
     }
 
     /// ADC device directory + live channel readings — hi composite of
@@ -355,11 +396,11 @@ impl Gpu {
                 })
                 .collect(),
             overvolt_limits: ov.into_iter().map(From::from).collect(),
-            vfp_limits: match allowable_result(self.gpu.vfp_ranges())? {
-                Ok(l) => l
+            vfp_limits: match allowable_result(self.gpu.vfp_ranges_with_source())? {
+                Ok((l, derived)) => l
                     .domains
                     .into_iter()
-                    .map(|v| (v.domain, v.into()))
+                    .map(|v| (v.domain, VfpRange::from_clock_range(v, derived)))
                     .collect(),
                 Err(..) => Default::default(),
             },
@@ -548,10 +589,13 @@ impl Gpu {
             // Best-effort: these undocumented/legacy calls fail on many drivers
             // or on Optimus/secondary GPUs; degrade to empty/default rather
             // than aborting the whole status read.
-            performance_decrease: allowable_result_fallback(
-                self.gpu.performance_decrease(),
-                PerformanceDecreaseReason::empty(),
-            )?,
+            performance_decrease: match allowable_result(self.gpu.performance_decrease())? {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log::warn!("performance_decrease unavailable: {e}");
+                    None
+                }
+            },
             fan_arbiter_status: allowable_result_fallback(
                 self.gpu.fan_arbiter_status(),
                 Default::default(),
@@ -641,8 +685,41 @@ impl Gpu {
         })
     }
 
+    /// Newer PowerMonitor GetStatus header snapshot (full-GPU total mW from
+    /// the newest accepted stamp; see [`PhysicalGpu::power_monitor_status`]).
+    pub fn power_monitor_status(&self) -> crate::Result<crate::power::PowerMonitorStatusSnapshot> {
+        self.gpu.power_monitor_status().map_err(Into::into)
+    }
+
+    /// Full-GPU power total (mW) from the newest PowerMonitor GetStatus stamp.
+    pub fn power_monitor_total_mw(&self) -> crate::Result<Option<u32>> {
+        self.gpu.power_monitor_total_mw().map_err(Into::into)
+    }
+
+    /// Per-rail readings plus the full-GPU total (mW) for cross-checking.
+    pub fn power_rails_with_total(&self) -> crate::Result<(crate::PowerRails, Option<u32>)> {
+        self.gpu
+            .power_rails_with_total()
+            .map_err(crate::Error::from)
+    }
+
+    /// Decode the `PerfLimitsGetInfo` (0x1300C) ASCII capability table.
+    pub fn perf_limits_info(&self) -> crate::Result<crate::PerfLimitsInfo> {
+        self.gpu.perf_limits_info().map_err(crate::Error::from)
+    }
+
+    /// Extra unmodeled V2 VoltRails status word at entry+0x6c.
+    pub fn volt_rails_status_v2_extra_0x6c(&self, rail_bit: u32) -> crate::Result<Option<u32>> {
+        self.gpu.volt_rails_status_v2_extra_0x6c(rail_bit)
+    }
+
+    /// Raw target-temp GET with echoed stamp + full buffer (includes V3|1020 tail).
+    pub fn target_temperature_raw_stamped(&self, mask: u32) -> crate::Result<(u32, Vec<u8>)> {
+        self.gpu.target_temperature_raw_stamped(mask)
+    }
+
     pub fn set_voltage_boost(&self, boost: Percentage) -> crate::Result<()> {
-        self.gpu.set_core_voltage_boost(boost).map_err(Into::into)
+        self.gpu.set_core_voltage_boost_checked(boost)
     }
 
     /// Raw 32-bit global register read (`NvAPI_GPU_RegisterOp` 0x2EB3C140,
@@ -834,7 +911,7 @@ impl Gpu {
         }
     }
 
-    /// Generalized payload-slot write (0..6) — see the low-level
+    /// Generalized payload-slot write (writable slots 0..3; 4/5 refused) — see the low-level
     /// [`crate::Gpu::set_volt_rail_slot`] for the empirically pinned slot
     /// semantics (slot 2 = VRM max wall offset, slot 3 = VMIN/min-hold
     /// offset on P100/582.41).
@@ -867,6 +944,28 @@ impl Gpu {
                     crate::Status::NotSupported
                         | crate::Status::NoImplementation
                         | crate::Status::ArgumentExceedMaxSize
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Resolve the runtime ClkDomains record type + xOCD semantic slots
+    /// (normal route; the privateId==0 variant is reported as an ambiguity
+    /// and never auto-detected). `None` where the V2 control family is not
+    /// exposed.
+    pub fn clk_domain_field_slots_info(
+        &self,
+        domain_bit: u32,
+    ) -> crate::Result<Option<crate::ClkDomainFieldSlots>> {
+        match self.gpu.clk_domain_field_slots_info(domain_bit) {
+            Ok(v) => Ok(Some(v)),
+            Err(crate::Error::Nvapi(e))
+                if matches!(
+                    e.status,
+                    crate::Status::NotSupported | crate::Status::NoImplementation
                 ) =>
             {
                 Ok(None)
@@ -1364,12 +1463,19 @@ impl Gpu {
     pub fn vfe_equ_info(&self) -> crate::Result<Option<crate::VfeEquInfo>> {
         match self.gpu.vfe_equ_info() {
             Ok(v) => Ok(Some(v)),
+            // Read-only diagnostic: degrade capability refusals AND generic
+            // NVAPI_ERROR (-1, the shim's RM 0x1f mapping) to None so one
+            // failing PerfVFE sub-table never discards the others. Callers
+            // needing per-table errors use `vfe_tables()`.
             Err(crate::Error::Nvapi(e))
                 if matches!(
                     e.status,
-                    crate::Status::NotSupported | crate::Status::NoImplementation
+                    crate::Status::NotSupported
+                        | crate::Status::NoImplementation
+                        | crate::Status::Error
                 ) =>
             {
+                log::warn!("vfe_equ_info: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1382,12 +1488,19 @@ impl Gpu {
     pub fn vfe_equ_control(&self) -> crate::Result<Option<crate::VfeEquControl>> {
         match self.gpu.vfe_equ_control() {
             Ok(v) => Ok(Some(v)),
+            // Read-only diagnostic: degrade capability refusals AND generic
+            // NVAPI_ERROR (-1, the shim's RM 0x1f mapping) to None so one
+            // failing PerfVFE sub-table never discards the others. Callers
+            // needing per-table errors use `vfe_tables()`.
             Err(crate::Error::Nvapi(e))
                 if matches!(
                     e.status,
-                    crate::Status::NotSupported | crate::Status::NoImplementation
+                    crate::Status::NotSupported
+                        | crate::Status::NoImplementation
+                        | crate::Status::Error
                 ) =>
             {
+                log::warn!("vfe_equ_control: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1399,12 +1512,19 @@ impl Gpu {
     pub fn vfe_var_info(&self) -> crate::Result<Option<crate::VfeVarInfo>> {
         match self.gpu.vfe_var_info() {
             Ok(v) => Ok(Some(v)),
+            // Read-only diagnostic: degrade capability refusals AND generic
+            // NVAPI_ERROR (-1, the shim's RM 0x1f mapping) to None so one
+            // failing PerfVFE sub-table never discards the others. Callers
+            // needing per-table errors use `vfe_tables()`.
             Err(crate::Error::Nvapi(e))
                 if matches!(
                     e.status,
-                    crate::Status::NotSupported | crate::Status::NoImplementation
+                    crate::Status::NotSupported
+                        | crate::Status::NoImplementation
+                        | crate::Status::Error
                 ) =>
             {
+                log::warn!("vfe_var_info: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1416,16 +1536,29 @@ impl Gpu {
     pub fn vfe_var_control(&self) -> crate::Result<Option<crate::VfeVarControl>> {
         match self.gpu.vfe_var_control() {
             Ok(v) => Ok(Some(v)),
+            // Read-only diagnostic: degrade capability refusals AND generic
+            // NVAPI_ERROR (-1, the shim's RM 0x1f mapping) to None so one
+            // failing PerfVFE sub-table never discards the others. Callers
+            // needing per-table errors use `vfe_tables()`.
             Err(crate::Error::Nvapi(e))
                 if matches!(
                     e.status,
-                    crate::Status::NotSupported | crate::Status::NoImplementation
+                    crate::Status::NotSupported
+                        | crate::Status::NoImplementation
+                        | crate::Status::Error
                 ) =>
             {
+                log::warn!("vfe_var_control: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Partial-result PerfVFE reader: queries all four tables independently
+    /// and keeps the successful ones even when another sub-query fails.
+    pub fn vfe_tables(&self) -> crate::VfeTablesSnapshot {
+        self.gpu.vfe_tables()
     }
 
     /// Typed PerfVfeVar write — the mVolt+ "BIOS override" push lane
@@ -1545,6 +1678,13 @@ impl Gpu {
     /// image, then parse the BIT VoltageTable offline.
     pub fn vbios_image(&self) -> crate::NvapiResult<Vec<u8>> {
         self.gpu.vbios_image()
+    }
+
+    /// Validated VBIOS image read with rung `cap` / `image_len` metadata and
+    /// chain/identity/checksum report (see
+    /// [`crate::PhysicalGpu::vbios_image_detailed`]).
+    pub fn vbios_image_detailed(&self) -> crate::Result<crate::VbiosImage> {
+        self.gpu.vbios_image_detailed()
     }
 
     /// VBIOS version string (e.g. "70.08.0F.00.05") via
@@ -2276,6 +2416,28 @@ impl Gpu {
     pub fn set_force_pstate(&self, pstate: u32, set_type: u32) -> crate::Result<()> {
         self.gpu
             .set_force_pstate(pstate, set_type)
+            .map_err(Into::into)
+    }
+
+    /// Extended forced-P-State write with the handler's 4th `flags` argument
+    /// (NDA 0xE7B1198D; bit0 ORed into the request block at +72).
+    pub fn set_force_pstate_ex(&self, pstate: u32, set_type: u32, flags: u32) -> crate::Result<()> {
+        self.gpu
+            .set_force_pstate_ex(pstate, set_type, flags)
+            .map_err(Into::into)
+    }
+
+    /// GetPstateClientLimits selector GET (0x88C82104): selector 1|2 → raw
+    /// driver u32. The old struct-pointer API was an ABI mismatch.
+    pub fn pstate_client_limit(&self, selector: u32) -> crate::Result<u32> {
+        self.gpu.pstate_client_limit(selector).map_err(Into::into)
+    }
+
+    /// SetPstateClientLimits selector SET (0xFDFC7D49): selector {1,2,3},
+    /// pstate <= 15.
+    pub fn set_pstate_client_limit(&self, selector: u32, pstate: u32) -> crate::Result<()> {
+        self.gpu
+            .set_pstate_client_limit(selector, pstate)
             .map_err(Into::into)
     }
 

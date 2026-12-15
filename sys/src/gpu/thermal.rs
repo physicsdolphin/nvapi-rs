@@ -207,6 +207,32 @@ pub mod undocumented {
     nvversion! { NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V2(2) }
     nvversion! { @=NV_GPU_CLIENT_THERMAL_POLICIES_INFO NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V3(3) = 1400 }
 
+    /// Documented `ClientThermalPoliciesGetInfo` V1 stamp (0x10058 =
+    /// (1<<16)|88). Accepted by the Linux 620 handler (`0x22d90`). The
+    /// entry field layout of this very-old-driver tier is not live-decoded
+    /// (the only live probe returned count=0), so the payload is kept raw:
+    /// header = version + count/flags (same 8-byte prefix as V2), body = 80
+    /// bytes. Do not guess entry offsets; callers get an empty entry list.
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1_MAGIC: u32 = 0x10058;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1_SIZE: usize = 88;
+
+    nvstruct! {
+        pub struct NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1 {
+            pub version: NvVersion,
+            pub count: u8,
+            pub flags: u8,
+            pub padding: Padding<[u8; 2]>,
+            /// Opaque V1 entry table (unmodeled; see stamp comment).
+            pub payload: Array<[u8; 80]>,
+        }
+    }
+
+    impl NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1 {
+        pub fn is_zero(&self) -> bool {
+            self.count == 0 && self.payload.data.iter().all(|&b| b == 0)
+        }
+    }
+
     nvapi! {
         pub unsafe fn NvAPI_GPU_ClientThermalPoliciesGetInfo(hPhysicalGPU: NvPhysicalGpuHandle, pThermalInfo: *mut NV_GPU_CLIENT_THERMAL_POLICIES_INFO) -> NvAPI_Status;
     }
@@ -286,6 +312,23 @@ pub mod undocumented {
 
     nvversion! { NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V2(2) }
     nvversion! { @=NV_GPU_CLIENT_THERMAL_POLICIES_STATUS NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V3(3) = 1352 }
+
+    /// Documented `ClientThermalPoliciesGetStatus` V1 stamp (0x10028 =
+    /// (1<<16)|40). Accepted by the Linux 620 handlers (`0x255d0`/`0x250d0`).
+    /// Entry field layout is not live-decoded (live probe returned count=0),
+    /// so only the version + count header is modeled and the 32-byte body is
+    /// raw. Never guess entry offsets.
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1_MAGIC: u32 = 0x10028;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1_SIZE: usize = 40;
+
+    nvstruct! {
+        pub struct NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1 {
+            pub version: NvVersion,
+            pub count: u32,
+            /// Opaque V1 entry body (unmodeled; see stamp comment).
+            pub payload: Array<[u8; 32]>,
+        }
+    }
 
     nvapi! {
         pub unsafe fn NvAPI_GPU_ClientThermalPoliciesGetStatus(hPhysicalGPU: NvPhysicalGpuHandle, pThermalLimit: *mut NV_GPU_CLIENT_THERMAL_POLICIES_STATUS) -> NvAPI_Status;
@@ -473,6 +516,42 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_THERMAL_THERM_CHANNEL_INFO NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2(2) = 2736 }
 
+    // ------------------------------------------------------------------
+    // ThermChannel GetInfo V3/V4 (accepted by the Linux 620 handler):
+    //   V3 0x33650 = 13904 B = 80 B header + 96 x 144 B records
+    //   V4 0x48FC0 = 36800 B = 80 B header + 255 x 144 B records
+    // Header: +0 version, +4 type=2, +8 channel_mask (u32); priChIdx is at
+    // +0x48 (V3) / +0x49 (V4). V3/V4 record offsets (live cross-checked
+    // against V2): ch_class +0, ch_type +4, scaling +0x14, offset_sw +0x18,
+    // min_temp +0x20, max_temp +0x24, sim/flags bytes +0x28/+0x29. Other
+    // record bytes are unmodeled and exposed raw here.
+    // ------------------------------------------------------------------
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_MAGIC: u32 = 0x33650;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE: usize = 13904;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_CHANNELS: usize = 96;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC: u32 = 0x48FC0;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE: usize = 36800;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_CHANNELS: usize = 255;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_V4_RECORD_SIZE: usize = 144;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_PRI_CH_IDX_OFF: usize = 0x48;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_PRI_CH_IDX_OFF: usize = 0x49;
+
+    nvstruct! {
+        pub struct NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V3 {
+            pub version: NvVersion,
+            pub header: [u8; 76],
+            pub channel: Array<[[u8; NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_V4_RECORD_SIZE]; NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_CHANNELS]>,
+        }
+    }
+
+    nvstruct! {
+        pub struct NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V4 {
+            pub version: NvVersion,
+            pub header: [u8; 76],
+            pub channel: Array<[[u8; NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_V4_RECORD_SIZE]; NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_CHANNELS]>,
+        }
+    }
+
     nvapi! {
         /// Undocumented (NDA-private, ID 0x0bc8163d). Thermal-channel capability
         /// descriptor. Pair with `NvAPI_GPU_ThermChannelGetStatus` for live temps.
@@ -528,6 +607,57 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_THERMAL_THERM_CHANNEL_STATUS NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2(2) = 168 }
+
+    // ------------------------------------------------------------------
+    // ThermChannel GetStatus V1/V3/V5 tiers (all accepted by Linux 620):
+    //   V1 0x1003C = 60 B: header 40 B (version, mask@+4, rsvd) + 5 x i32 Q8
+    //      temps at +0x28 (mask echoed clipped to 0x1F).
+    //   V3 0x334C8 = 13512 B: header 72 B (version, type@+4, mask@+8) +
+    //      96 x 140 B records; temp rec+0 Q8 (0xFF00 invalid), status rec+4.
+    //      Seed channel_mask at +8 with 0xFFFF (smaller masks -> -121).
+    //   V5 0x5F258 = 62040 B: header 40 B (version, type@+4, mask@+8) +
+    //      124 x 500 B records; temp rec+0x24 Q8, status rec+0x28.
+    //      Seed channel_mask at +8 with 0xFFFF (smaller masks -> -121).
+    // ------------------------------------------------------------------
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_MAGIC: u32 = 0x1003C;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_SIZE: usize = 60;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_CHANNELS: usize = 5;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_MAGIC: u32 = 0x334C8;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_SIZE: usize = 13512;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_CHANNELS: usize = 96;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_RECORD_SIZE: usize = 140;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC: u32 = 0x5F258;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE: usize = 62040;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_CHANNELS: usize = 124;
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_RECORD_SIZE: usize = 500;
+    /// Full-mask seed required by the V3/V5 handlers (smaller masks return
+    /// NVAPI_DATA_NOT_FOUND -121).
+    pub const NV_GPU_THERMAL_THERM_CHANNEL_STATUS_FULL_MASK: u32 = 0xFFFF;
+
+    nvstruct! {
+        pub struct NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V1 {
+            pub version: NvVersion,
+            pub channel_mask: u32,
+            pub rsvd: Padding<[u8; 32]>,
+            pub channel: [i32; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_CHANNELS],
+        }
+    }
+
+    nvstruct! {
+        pub struct NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V3 {
+            pub version: NvVersion,
+            pub header: [u8; 68],
+            pub records: Array<[[u8; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_RECORD_SIZE]; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_CHANNELS]>,
+        }
+    }
+
+    nvstruct! {
+        pub struct NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V5 {
+            pub version: NvVersion,
+            pub header: [u8; 36],
+            pub records: Array<[[u8; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_RECORD_SIZE]; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_CHANNELS]>,
+        }
+    }
 
     nvapi! {
         /// Undocumented (NDA-private, ID 0x65fe3aad). Thermal-channel live
@@ -771,6 +901,24 @@ pub mod undocumented {
 
     nvversion! { @=NV_GPU_CLIENT_THERMAL_TARGET_STATUS NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V2(2) = 984 }
 
+    /// ClientThermalTarget GetStatus/SetStatus accepted stamps (Linux 620
+    /// handler `0x22470`): V1 0x103D8, V2 0x203D8 (984 B), V3|984 0x303D8,
+    /// V3|1020 0x303FC. All four return identical target/quad fields; the
+    /// 1020-B form carries a five-dword 0xFF00 tail at +0x3d8..+0x3e8.
+    pub const NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V1_MAGIC: u32 = 0x103D8;
+    pub const NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_984_MAGIC: u32 = 0x303D8;
+    pub const NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_MAGIC: u32 = 0x303FC;
+    pub const NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_SIZE: usize = 1020;
+
+    nvstruct! {
+        /// V3|1020 form — 984 B V2 prefix + 36 B tail (five 0xFF00 dwords).
+        pub struct NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020 {
+            pub version: NvVersion,
+            pub mask: u32,
+            pub payload: Array<[u8; 1020 - 8]>,
+        }
+    }
+
     nvapi! {
         /// Undocumented (NDA, ID 0xC4554575). Fills the target-temp control
         /// buffer (the GET-prime half of setTargetTemperature). Pair with
@@ -830,13 +978,15 @@ pub mod undocumented {
         /// expose one (0xFF) — caller should then try acoustics.
         pub fn gps_policy_index(&self) -> Option<u8> {
             let b = self.packed_indices() as u8;
-            (b != 0xFF).then_some(b)
+            // 0xFF is the documented invalid marker; any value outside the
+            // 16-entry table is equally unusable (packed 0x00FFFFFF on GB10).
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
         }
 
         /// The acoustics policy index (the desktop fallback), or None (0xFF).
         pub fn acoustics_policy_index(&self) -> Option<u8> {
             let b = (self.packed_indices() >> 8) as u8;
-            (b != 0xFF).then_some(b)
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
         }
 
         /// The policy index the ref tool itself chooses for target-temp control:
@@ -872,6 +1022,127 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3(3) = 15704 }
+
+    /// Private ClientThermalPolicies GetInfo V4 stamp (0x43D74 =
+    /// (4<<16)|15732). V4 is V3 with 28 bytes inserted at +0x0c: every later
+    /// field shifts +0x1c, so range idx0 moves from 0x3a0/0x3a4/0x3a8 to
+    /// 0x3bc/0x3c0/0x3c4. Packed GPS/acoustic indices stay at +8.
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_MAGIC: u32 = 0x33D58;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_SIZE: usize = 15704;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC: u32 = 0x43D74;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SIZE: usize = 15732;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SHIFT: usize = 0x1c;
+
+    nvstruct! {
+        pub struct NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4 {
+            pub version: NvVersion,
+            pub payload: Array<[u8; NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SIZE - 4]>,
+        }
+    }
+
+    impl NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4 {
+        fn packed_indices(&self) -> u32 {
+            u32::from_le_bytes(self.payload.data[4..8].try_into().unwrap())
+        }
+
+        /// GPS (target-temp) index; bytes >= 16 are invalid (0xFF = not
+        /// exposed). VBIOSes also pack 0x00FFFFFF (both indices 0xFF).
+        pub fn gps_policy_index(&self) -> Option<u8> {
+            let b = self.packed_indices() as u8;
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
+        }
+
+        /// Acoustics policy index (the desktop fallback); bytes >= 16 are
+        /// invalid (0xFF = not exposed).
+        pub fn acoustics_policy_index(&self) -> Option<u8> {
+            let b = (self.packed_indices() >> 8) as u8;
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
+        }
+
+        pub fn target_temp_policy_index(&self) -> Option<u8> {
+            self.gps_policy_index()
+                .or_else(|| self.acoustics_policy_index())
+        }
+
+        /// min/default/max target temp for entry `idx`, Q8-decoded (/256).
+        /// V4 offsets = V3 offsets + 0x1c; stride stays 231 dwords (924 B).
+        pub fn target_temp_range(&self, idx: u8) -> Option<(f32, f32, f32)> {
+            const STRIDE_DWORDS: usize = 231;
+            const MIN_DWORD: usize = 232;
+            let base_dword = STRIDE_DWORDS
+                .checked_mul(idx as usize)?
+                .checked_add(MIN_DWORD)?;
+            let read = |d: usize| -> Option<f32> {
+                // V3 buffer byte = d*4; V4 shifts every post-header field +0x1c.
+                let abs = d.checked_mul(4)?.checked_add(0x1c)?;
+                let byte_off = abs.checked_sub(4)?; // payload starts at byte 4
+                let bytes = self.payload.data.get(byte_off..byte_off.checked_add(4)?)?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?) as i32 as f32 / 256.0)
+            };
+            Some((
+                read(base_dword)?,
+                read(base_dword + 1)?,
+                read(base_dword + 2)?,
+            ))
+        }
+
+        pub fn payload_bytes(&self) -> &[u8] {
+            &self.payload.data[..]
+        }
+    }
+
+    /// Private ClientThermalPolicies GetInfo V2 stamp (0x2038C =
+    /// (2<<16)|908). Accepted by the Linux 620 handler; packed GPS/acoustic
+    /// indices live at the same +8 offset as V3/V4. Only entry 0's range was
+    /// present in the live blob (at +0x54/+0x58/+0x5c = min/default/max Q8,
+    /// matching V3/V4's 0/99/99 C); entries beyond 0 are unmodeled and
+    /// return None rather than being guessed.
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC: u32 = 0x2038C;
+    pub const NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_SIZE: usize = 908;
+
+    nvstruct! {
+        pub struct NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2 {
+            pub version: NvVersion,
+            pub payload: Array<[u8; NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_SIZE - 4]>,
+        }
+    }
+
+    impl NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2 {
+        fn packed_indices(&self) -> u32 {
+            u32::from_le_bytes(self.payload.data[4..8].try_into().unwrap())
+        }
+
+        pub fn gps_policy_index(&self) -> Option<u8> {
+            let b = self.packed_indices() as u8;
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
+        }
+
+        pub fn acoustics_policy_index(&self) -> Option<u8> {
+            let b = (self.packed_indices() >> 8) as u8;
+            (b < NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8).then_some(b)
+        }
+
+        pub fn target_temp_policy_index(&self) -> Option<u8> {
+            self.gps_policy_index()
+                .or_else(|| self.acoustics_policy_index())
+        }
+
+        pub fn target_temp_range(&self, idx: u8) -> Option<(f32, f32, f32)> {
+            if idx != 0 {
+                return None;
+            }
+            let read = |off: usize| -> Option<f32> {
+                let bytes = self.payload.data.get(off - 4..off)?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?) as i32 as f32 / 256.0)
+            };
+            // payload index = buffer byte offset - 4 (version dword precedes).
+            Some((read(0x54)?, read(0x58)?, read(0x5c)?))
+        }
+
+        pub fn payload_bytes(&self) -> &[u8] {
+            &self.payload.data[..]
+        }
+    }
 
     nvapi! {
         /// Undocumented (NDA, ID 0x2F69F8E5). PRIVATE ClientThermalPolicies

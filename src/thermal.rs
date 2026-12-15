@@ -439,13 +439,23 @@ impl CoolerSettings {
             level: self.level.unwrap_or_default().0,
             ..Default::default()
         };
+        // `flags` bit0 is the only override/manual control in the NDA
+        // control block (the block carries no policy enum): an explicit
+        // level pins only when bit0 is set. F82: Manual + Some(level) MUST
+        // set bit0 (previously it was wrongly the one policy returning
+        // false, so the CLI default `--policy manual` sent level=50, bit0=0
+        // and could be silently ignored). A live reset probe pins via
+        // Continuous + Some(level) -> bit0=1, so both Manual and the
+        // explicit-level legacy policies keep bit0=1; `level: None` always
+        // clears it (the verified reset path).
         raw.set_manual(match (self.policy, self.level) {
             (_, None) => false,
             (
-                CoolerPolicy::Performance
+                CoolerPolicy::Manual
+                | CoolerPolicy::Performance
                 | CoolerPolicy::TemperatureDiscrete
                 | CoolerPolicy::TemperatureContinuous,
-                _,
+                Some(_),
             ) => true,
             _ => false,
         });
@@ -537,6 +547,14 @@ impl RawConversion for cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V3 {
 }
 
 impl RawConversion for cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V1 {
+    type Target = Vec<Cooler>;
+    type Error = sys::ArgumentRangeError;
+    fn convert_raw(&self) -> Result<Self::Target, Self::Error> {
+        convert_entries(self.coolers(), self)
+    }
+}
+
+impl RawConversion for cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V2 {
     type Target = Vec<Cooler>;
     type Error = sys::ArgumentRangeError;
     fn convert_raw(&self) -> Result<Self::Target, Self::Error> {
@@ -975,5 +993,404 @@ impl RawConversion for thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATU
             channel_mask: self.channel_mask,
             temps,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ThermChannel tier decoders (struct-version audit TL;DR: Info V1/V3/V4,
+// Status V1/V3/V5). All offsets below are live-verified against raw GB10
+// blobs and cross-checked with the modeled V2 layout; unmodeled record bytes
+// are left zero rather than guessed.
+// ---------------------------------------------------------------------------
+
+fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
+    buf.get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn le_i32(buf: &[u8], off: usize) -> Option<i32> {
+    le_u32(buf, off).map(|v| v as i32)
+}
+
+fn therm_temp_q8(raw: i32) -> Option<f32> {
+    let v = raw as f32 / 256.0;
+    (v > 0.0 && v < 255.0).then_some(v)
+}
+
+/// Decode ThermChannel GetInfo V3 (0x33650, 96x144 B) or V4 (0x48FC0,
+/// 255x144 B). V4's priChIdx LUT is shifted one byte later (+0x49 vs +0x48).
+pub(crate) fn decode_therm_channel_info_v3_v4(
+    buf: &[u8],
+    v4: bool,
+) -> core::result::Result<ThermalChannelInfo, sys::ArgumentRangeError> {
+    let (cap, pri_off, rec_base, rec_stride) = if v4 {
+        (
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_CHANNELS,
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_PRI_CH_IDX_OFF,
+            80usize,
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_V4_RECORD_SIZE,
+        )
+    } else {
+        (
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_CHANNELS,
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_PRI_CH_IDX_OFF,
+            80usize,
+            thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_V4_RECORD_SIZE,
+        )
+    };
+    if buf.len() < rec_base + cap * rec_stride {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let channel_mask = le_u32(buf, 8).ok_or(sys::ArgumentRangeError::new(8))?;
+    let mut primary = [None; thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_TYPE_MAX];
+    for (ty, slot) in primary.iter_mut().enumerate() {
+        let Some(&b) = buf.get(pri_off + ty) else {
+            continue;
+        };
+        let idx = b as usize;
+        if idx < cap && idx < 32 && channel_mask & (1u32 << idx) != 0 {
+            *slot = Some(b);
+        }
+    }
+    let mut channels = Vec::with_capacity(cap);
+    for i in 0..cap {
+        if i < 32 && channel_mask & (1u32 << i) != 0 {
+            let rec = rec_base + i * rec_stride;
+            channels.push(Some(ChannelInfo {
+                ch_class: le_u32(buf, rec).unwrap_or(0),
+                ch_type: le_u32(buf, rec + 4).unwrap_or(0),
+                rel_loc: 0,
+                tgt_gpu: 0,
+                scaling: le_i32(buf, rec + 0x14).unwrap_or(0),
+                offset_sw: le_i32(buf, rec + 0x18).unwrap_or(0),
+                offset_hw: 0,
+                min_temp: le_i32(buf, rec + 0x20).unwrap_or(0),
+                max_temp: le_i32(buf, rec + 0x24).unwrap_or(0),
+                is_temp_sim_supported: *buf.get(rec + 0x28).unwrap_or(&0),
+                flags: *buf.get(rec + 0x29).unwrap_or(&0),
+                therm_dev_idx: 0,
+                therm_dev_prov_idx: 0,
+            }));
+        } else {
+            channels.push(None);
+        }
+    }
+    Ok(ThermalChannelInfo {
+        channel_mask,
+        primary,
+        channels,
+    })
+}
+
+/// Decode ThermChannel GetInfo V1 (0x101CC, 460 B): 40-byte header with the
+/// same channel_mask@+4 as V2 + 5 x 84-byte records (no priChIdx LUT in the
+/// 460-byte budget). Record field offsets match the V2 layout.
+pub(crate) fn decode_therm_channel_info_v1(
+    buf: &[u8],
+) -> core::result::Result<ThermalChannelInfo, sys::ArgumentRangeError> {
+    const CAP: usize = 5;
+    const REC_BASE: usize = 40;
+    const STRIDE: usize = 84;
+    if buf.len() < REC_BASE + CAP * STRIDE {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let channel_mask = le_u32(buf, 4).ok_or(sys::ArgumentRangeError::new(4))?;
+    let mut channels = Vec::with_capacity(CAP);
+    for i in 0..CAP {
+        if channel_mask & (1u32 << i) != 0 {
+            let rec = REC_BASE + i * STRIDE;
+            let sim = *buf.get(rec + 32).unwrap_or(&0);
+            let flags = *buf.get(rec + 33).unwrap_or(&0);
+            let mut data = [0u8; 16];
+            if let Some(s) = buf.get(rec + 68..rec + 84) {
+                data.copy_from_slice(s);
+            }
+            channels.push(Some(ChannelInfo {
+                ch_class: le_u32(buf, rec).unwrap_or(0),
+                ch_type: le_u32(buf, rec + 4).unwrap_or(0),
+                rel_loc: le_u32(buf, rec + 8).unwrap_or(0),
+                tgt_gpu: le_u32(buf, rec + 12).unwrap_or(0),
+                scaling: le_i32(buf, rec + 16).unwrap_or(0),
+                offset_sw: le_i32(buf, rec + 20).unwrap_or(0),
+                offset_hw: le_i32(buf, rec + 36).unwrap_or(0),
+                min_temp: le_i32(buf, rec + 24).unwrap_or(0),
+                max_temp: le_i32(buf, rec + 28).unwrap_or(0),
+                is_temp_sim_supported: sim,
+                flags,
+                therm_dev_idx: data[0],
+                therm_dev_prov_idx: data[1],
+            }));
+        } else {
+            channels.push(None);
+        }
+    }
+    Ok(ThermalChannelInfo {
+        channel_mask,
+        primary: [None; thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_TYPE_MAX],
+        channels,
+    })
+}
+
+fn decode_therm_status_records(
+    buf: &[u8],
+    header_len: usize,
+    cap: usize,
+    rec_stride: usize,
+    temp_off: usize,
+    returned_mask: u32,
+    requested_mask: u32,
+) -> core::result::Result<ThermalChannelStatus, sys::ArgumentRangeError> {
+    if buf.len() < header_len + cap * rec_stride {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let mut mask = if requested_mask == 0 {
+        returned_mask
+    } else {
+        returned_mask & requested_mask
+    };
+    if mask == 0 && requested_mask != 0 {
+        mask = requested_mask & returned_mask;
+    }
+    let mut temps = Vec::new();
+    for i in 0..cap.min(32) {
+        if mask & (1u32 << i) == 0 {
+            continue;
+        }
+        let rec = header_len + i * rec_stride;
+        let raw = le_i32(buf, rec + temp_off).unwrap_or(0);
+        if let Some(t) = therm_temp_q8(raw) {
+            temps.push((i, t));
+        }
+    }
+    Ok(ThermalChannelStatus {
+        channel_mask: mask,
+        temps,
+    })
+}
+
+/// Decode ThermChannel GetStatus V1 (0x1003C, 60 B): header 40 B, mask@+4
+/// (echo clipped to low 5 channels), 5 x Q8 temps at +0x28.
+pub(crate) fn decode_therm_channel_status_v1(
+    buf: &[u8],
+    requested_mask: u32,
+) -> core::result::Result<ThermalChannelStatus, sys::ArgumentRangeError> {
+    let cap = thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_CHANNELS;
+    if buf.len() < thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_SIZE {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let returned = le_u32(buf, 4).ok_or(sys::ArgumentRangeError::new(4))?;
+    decode_therm_status_records(buf, 40, cap, 4, 0, returned, requested_mask)
+}
+
+/// Decode ThermChannel GetStatus V3 (0x334C8, 72 B hdr + 96 x 140 B; temp
+/// rec+0 Q8, status rec+4).
+pub(crate) fn decode_therm_channel_status_v3(
+    buf: &[u8],
+    requested_mask: u32,
+) -> core::result::Result<ThermalChannelStatus, sys::ArgumentRangeError> {
+    let cap = thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_CHANNELS;
+    if buf.len() < thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_SIZE {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let returned = le_u32(buf, 8).ok_or(sys::ArgumentRangeError::new(8))?;
+    decode_therm_status_records(
+        buf,
+        72,
+        cap,
+        thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_RECORD_SIZE,
+        0,
+        returned,
+        requested_mask,
+    )
+}
+
+/// Decode ThermChannel GetStatus V5 (0x5F258, 40 B hdr + 124 x 500 B; temp
+/// rec+0x24 Q8, status rec+0x28).
+pub(crate) fn decode_therm_channel_status_v5(
+    buf: &[u8],
+    requested_mask: u32,
+) -> core::result::Result<ThermalChannelStatus, sys::ArgumentRangeError> {
+    let cap = thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_CHANNELS;
+    if buf.len() < thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE {
+        return Err(sys::ArgumentRangeError::new(buf.len() as i64));
+    }
+    let returned = le_u32(buf, 8).ok_or(sys::ArgumentRangeError::new(8))?;
+    decode_therm_status_records(
+        buf,
+        40,
+        cap,
+        thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_RECORD_SIZE,
+        0x24,
+        returned,
+        requested_mask,
+    )
+}
+
+#[cfg(test)]
+mod thermal_tier_tests {
+    use super::*;
+
+    #[test]
+    fn cooler_settings_to_raw_manual_bit0_mapping() {
+        let policies = [
+            CoolerPolicy::None,
+            CoolerPolicy::Manual,
+            CoolerPolicy::Performance,
+            CoolerPolicy::TemperatureDiscrete,
+            CoolerPolicy::TemperatureContinuous,
+            CoolerPolicy::Hybrid,
+            CoolerPolicy::TemperatureContinuousSoftware,
+            CoolerPolicy::Default,
+        ];
+        let manual_policies = [
+            CoolerPolicy::Manual,
+            CoolerPolicy::Performance,
+            CoolerPolicy::TemperatureDiscrete,
+            CoolerPolicy::TemperatureContinuous,
+        ];
+        for policy in policies {
+            // level: None always clears the override bit (verified reset path).
+            let none = CoolerSettings {
+                policy,
+                level: None,
+            };
+            let raw = none.to_raw(FanCoolerId::Cooler1);
+            assert!(!raw.manual(), "{policy:?} with None must clear bit0");
+            assert_eq!(raw.level, 0);
+
+            // Manual + Some(level) must set bit0 (F82); the legacy explicit
+            // policies keep the live-probed Continuous+level pin behaviour.
+            let some = CoolerSettings {
+                policy,
+                level: Some(Percentage(50)),
+            };
+            let raw = some.to_raw(FanCoolerId::Cooler1);
+            let expect = manual_policies.contains(&policy);
+            assert_eq!(raw.manual(), expect, "policy {policy:?} + Some(50) bit0");
+            assert_eq!(raw.level, 50);
+        }
+        // Explicit regression for the CLI default (manual, level 50).
+        let raw = CoolerSettings {
+            policy: CoolerPolicy::Manual,
+            level: Some(Percentage(50)),
+        }
+        .to_raw(FanCoolerId::Cooler1);
+        assert!(raw.manual());
+        assert_eq!(raw.flags & 1, 1);
+    }
+
+    #[test]
+    fn therm_channel_info_v3_v4_decode() {
+        use thermal::undocumented::*;
+        for (v4, size, cap) in [
+            (
+                false,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_CHANNELS,
+            ),
+            (
+                true,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_CHANNELS,
+            ),
+        ] {
+            let mut buf = vec![0u8; size];
+            buf[0..4].copy_from_slice(&(if v4 { 0x48FC0u32 } else { 0x33650u32 }).to_le_bytes());
+            buf[4..8].copy_from_slice(&2u32.to_le_bytes());
+            buf[8..12].copy_from_slice(&0xFFFFu32.to_le_bytes());
+            let lut = if v4 { 0x49 } else { 0x48 };
+            buf[lut..lut + 5].copy_from_slice(&[2, 0, 0xff, 0xff, 0xff]);
+            let rec = 80 + 2 * 144;
+            buf[rec..rec + 4].copy_from_slice(&2u32.to_le_bytes());
+            buf[rec + 4..rec + 8].copy_from_slice(&0u32.to_le_bytes());
+            buf[rec + 0x14..rec + 0x18].copy_from_slice(&241i32.to_le_bytes());
+            buf[rec + 0x18..rec + 0x1c].copy_from_slice(&382i32.to_le_bytes());
+            buf[rec + 0x20..rec + 0x24].copy_from_slice(&(-40i32).to_le_bytes());
+            buf[rec + 0x24..rec + 0x28].copy_from_slice(&150i32.to_le_bytes());
+            buf[rec + 0x28] = 1;
+            buf[rec + 0x29] = 0xc0;
+            let info = decode_therm_channel_info_v3_v4(&buf, v4).unwrap();
+            assert_eq!(info.channel_mask, 0xFFFF);
+            assert_eq!(info.primary[0], Some(2));
+            assert_eq!(info.primary[1], Some(0));
+            assert_eq!(info.primary[3], None);
+            assert_eq!(info.channels.len(), cap);
+            let ch = info.channel_info(2).unwrap();
+            assert_eq!((ch.ch_class, ch.ch_type), (2, 0));
+            assert_eq!(ch.scaling, 241);
+            assert_eq!(ch.offset_sw, 382);
+            assert_eq!((ch.min_temp, ch.max_temp), (-40, 150));
+            assert_eq!(ch.is_temp_sim_supported, 1);
+            assert_eq!(ch.flags, 0xc0);
+        }
+    }
+
+    #[test]
+    fn therm_channel_info_v1_decode() {
+        let mut buf = vec![0u8; 460];
+        buf[0..4].copy_from_slice(&0x101CCu32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x1Fu32.to_le_bytes());
+        let rec = 40 + 2 * 84;
+        buf[rec..rec + 4].copy_from_slice(&2u32.to_le_bytes());
+        buf[rec + 4..rec + 8].copy_from_slice(&0u32.to_le_bytes());
+        buf[rec + 16..rec + 20].copy_from_slice(&241i32.to_le_bytes());
+        buf[rec + 20..rec + 24].copy_from_slice(&382i32.to_le_bytes());
+        buf[rec + 24..rec + 28].copy_from_slice(&(-40i32).to_le_bytes());
+        buf[rec + 28..rec + 32].copy_from_slice(&150i32.to_le_bytes());
+        buf[rec + 32] = 1;
+        let info = decode_therm_channel_info_v1(&buf).unwrap();
+        assert_eq!(info.channel_mask, 0x1F);
+        assert_eq!(info.channels.len(), 5);
+        let ch = info.channel_info(2).unwrap();
+        assert_eq!((ch.ch_type, ch.scaling, ch.offset_sw), (0, 241, 382));
+        assert_eq!((ch.min_temp, ch.max_temp), (-40, 150));
+    }
+
+    #[test]
+    fn therm_channel_status_v1_v3_v5_decode() {
+        use thermal::undocumented::*;
+        // V1: 5 channels, temp at +0x28.
+        let mut v1 = vec![0u8; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_SIZE];
+        v1[0..4].copy_from_slice(&0x1003Cu32.to_le_bytes());
+        v1[4..8].copy_from_slice(&0x1Fu32.to_le_bytes());
+        v1[0x28 + 4 * 2..0x28 + 4 * 3].copy_from_slice(&0x2d63i32.to_le_bytes());
+        let st = decode_therm_channel_status_v1(&v1, 0xFFFF).unwrap();
+        assert_eq!(st.channel_mask, 0x1F);
+        let t = st.get(2).unwrap();
+        assert!((t - 45.3867).abs() < 0.01, "v1 temp {t}");
+
+        // V3: 96 x 140 B records at +72, temp rec+0, sentinel 0xFF00.
+        let mut v3 = vec![0u8; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_SIZE];
+        v3[0..4].copy_from_slice(&0x334C8u32.to_le_bytes());
+        v3[8..12].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        for i in 0..96 {
+            let rec = 72 + i * 140;
+            let val: i32 = if i == 2 { 0x2d63 } else { 0xff00 };
+            v3[rec..rec + 4].copy_from_slice(&val.to_le_bytes());
+            v3[rec + 4..rec + 8].copy_from_slice(&2u32.to_le_bytes());
+        }
+        let st = decode_therm_channel_status_v3(&v3, 0xFFFF).unwrap();
+        assert_eq!(st.channel_mask, 0xFFFF);
+        assert_eq!(st.temps.len(), 1);
+        assert_eq!(st.temps[0].0, 2);
+        assert!((st.temps[0].1 - 45.3867).abs() < 0.01);
+
+        // V5: 124 x 500 B records at +40, temp rec+0x24.
+        let mut v5 = vec![0u8; NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE];
+        v5[0..4].copy_from_slice(&0x5F258u32.to_le_bytes());
+        v5[8..12].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        for i in 0..124 {
+            let rec = 40 + i * 500;
+            let val: i32 = if i == 2 { 0x2d97 } else { 0xff00 };
+            v5[rec + 0x24..rec + 0x28].copy_from_slice(&val.to_le_bytes());
+            v5[rec + 0x28..rec + 0x2c].copy_from_slice(&2u32.to_le_bytes());
+        }
+        let st = decode_therm_channel_status_v5(&v5, 0xFFFF).unwrap();
+        assert_eq!(st.temps.len(), 1);
+        assert_eq!(st.temps[0].0, 2);
+        assert!((st.temps[0].1 - 45.5898).abs() < 0.01);
+        // Filtering to a requested mask that excludes channel 2 drops it.
+        let st = decode_therm_channel_status_v5(&v5, 0x1).unwrap();
+        assert!(st.temps.is_empty());
     }
 }

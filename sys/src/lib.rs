@@ -35,6 +35,11 @@ pub mod gpu;
 /// Sync Display APIs
 pub mod gsync;
 
+/// Raw ABI wrappers for the 400 Linux-shim-resolved NVAPI IDs that had no
+/// sys wrapper at the time of the 620.73.04 QI coverage audit. See
+/// [`unwrapped`] for the raw-ABI contract, signature policy, and inventory.
+pub mod unwrapped;
+
 /// I2C API - Provides ability to read or write data using I2C protocol.
 /// These APIs allow I2C access only to DDC monitors
 pub mod i2c;
@@ -73,6 +78,7 @@ pub mod api {
     pub use crate::i2c::*;
     pub use crate::nvapi::*;
     pub use crate::sysgeneral::*;
+    pub use crate::unwrapped::*;
     pub use crate::vidio::*;
 
     pub mod undocumented {
@@ -85,6 +91,7 @@ pub mod api {
         pub use crate::gpu::thermal::undocumented::*;
         pub use crate::gpu::undocumented::*;
         pub use crate::i2c::undocumented::*;
+        pub use crate::unwrapped::*;
     }
 }
 

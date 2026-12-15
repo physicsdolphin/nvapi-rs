@@ -406,6 +406,57 @@ pub mod undocumented {
 
     nvversion! { NV_GPU_CLOCK_INFO_V3_COMPACT(3) = 0x108 }
 
+    const _: () = assert!(
+        std::mem::size_of::<NV_GPU_CLOCK_INFO_V3_COMPACT>()
+            == std::mem::size_of::<super::NV_GPU_CLOCK_FREQUENCIES>()
+    );
+    const _: () = assert!(
+        NV_GPU_CLOCK_INFO_V3_COMPACT::SLOT_BYTES * 8
+            == std::mem::size_of::<[NV_GPU_CLOCK_INFO_V3_SLOT; 8]>()
+    );
+
+    impl NV_GPU_CLOCK_INFO_V3_COMPACT {
+        /// Bytes per compact slot: one 32B slot overlays FOUR legacy
+        /// `NV_GPU_CLOCK_FREQUENCIES_DOMAIN` records (4 × 8B).
+        pub const SLOT_BYTES: usize = 32;
+
+        /// The Linux 620 shim treats versions 1/2/3 of this ID as the
+        /// 264-byte V1 `NV_GPU_CLOCK_FREQUENCIES` layout: a 32-entry
+        /// `{bIsPresent u32, frequency u32}` domain array at +8, with the
+        /// selected table (clock type: 1=base, 2=boost) in the low nibble of
+        /// the reserved/mode word at +4. That is byte-identical to the V3
+        /// compact 8×32B slots for slot 0 (domains 0..3) and slot 1 (domains
+        /// 4..7) — slot k overlays domains 4k..4k+3. Reading raw `slots[k]`
+        /// beyond k=1 without this overlay yields garbage domains; decode
+        /// through these helpers instead.
+        fn domain_pair(&self, domain_index: usize) -> Option<(u32, u32)> {
+            if domain_index >= 32 {
+                return None;
+            }
+            let slot = &self.slots[domain_index / 4];
+            Some(match domain_index % 4 {
+                0 => (slot.valid, slot.value_kHz),
+                1 => (slot.reserved[0], slot.reserved[1]),
+                2 => (slot.reserved[2], slot.reserved[3]),
+                _ => (slot.reserved[4], slot.reserved[5]),
+            })
+        }
+
+        /// Presence bit for a `PublicClockId::repr()` domain index, decoded
+        /// from the V1-domain/SLOT overlay.
+        pub fn domain_present(&self, domain_index: usize) -> bool {
+            self.domain_pair(domain_index)
+                .is_some_and(|(present, _)| present & 1 != 0)
+        }
+
+        /// Frequency (kHz) for a `PublicClockId::repr()` domain index; `None`
+        /// when the backend-domain presence bit is clear.
+        pub fn domain_frequency_khz(&self, domain_index: usize) -> Option<u32> {
+            let (present, frequency) = self.domain_pair(domain_index)?;
+            (present & 1 != 0).then_some(frequency)
+        }
+    }
+
     // Note: GetAllClocks (ID 0x1bd69f49) is FFI-bound once above with the V1
     // `NV_CLOCKS_INFO` pointer type. The V2 effective-clocks layout uses the
     // SAME function ID — callers pass a `*mut NV_GPU_CLOCK_INFO_V2` (cast to
@@ -622,6 +673,12 @@ pub mod undocumented {
     }
 
     nvversion! { @=NV_GPU_PERF_CLIENT_LIMITS NV_GPU_PERF_CLIENT_LIMITS_V2(2) = 0x30c }
+
+    /// V1 PerfClientLimits stamp (0x1030C = (1<<16)|0x30C, 780 B) accepted by
+    /// the Linux 620 handler with the identical 24-byte entry layout; V2 is
+    /// tried first and V1 is the -9 fallback. V3 0x3030C is rejected (-9).
+    pub const NV_GPU_PERF_CLIENT_LIMITS_V1_MAGIC: u32 = 0x1030C;
+    pub const NV_GPU_PERF_CLIENT_LIMITS_V2_MAGIC: u32 = 0x2030C;
 
     nvapi! {
         /// Pascal only. AB 19412 cross-reference: `VFCurve_SetCurve` calls
@@ -950,6 +1007,18 @@ pub mod undocumented {
         const FREQ_MAX_BASE: usize = 0x22F0;
         const SLOT_STRIDE: usize = 0x2090;
         const DOMAIN_STRIDE: usize = 0x9C;
+        /// GB10 / GB20B V4 layout (live 620.73.04): `table_version` is 0x50,
+        /// slots are addressed by the ACTUAL mask-bit index (slot0=P8,
+        /// slot6=P0 on a 0x41 mask), and each per-domain frequency record
+        /// lives at `slot_base + 0x250 + domain * 0xDC` with header at +0,
+        /// min@+0x24, max@+0x4C (a third equal pair at +0x74/+0x9C). Using
+        /// the reference compact slot and 0x9C-domain offsets on this layout
+        /// mis-decoded P8 as 15/208000 kHz and dropped P0.
+        const GB10_TABLE_VERSION: u8 = 0x50;
+        const GB10_SLOT_REC_BASE: usize = 0x250;
+        const GB10_DOMAIN_STRIDE: usize = 0xDC;
+        const GB10_DOMAIN_MIN: usize = 0x24;
+        const GB10_DOMAIN_MAX: usize = 0x4C;
         /// Slot table base (one real pstate number per set bitmask bit), stride
         /// 0x2090 bytes per slot. Slot k holds the REAL pstate number for the
         /// k-th set bit in `pstate_mask` — the bitmask bit position is NOT the
@@ -987,31 +1056,107 @@ pub mod undocumented {
             self.payload_dword(off)
         }
 
-        /// The decoded P-State entries: one per set bitmask bit, each carrying
-        /// its REAL pstate number (read from the slot table) plus min/max clock
-        /// in kHz for the given clock-domain. `domain` selects which dimension
-        /// (0=GPC/core by default; the ref tool resolves it via 0x57B5A5DF).
-        /// Mirrors the ref tool's queryPStateInfo loop.
-        pub fn pstate_entries_domain(&self, domain: usize) -> Vec<PStateEntryRaw> {
-            let mut out = Vec::new();
-            for bit in 0u32..32 {
-                if (self.pstate_mask >> bit) & 1 == 0 {
-                    continue;
+        fn set_bits(&self) -> Vec<u32> {
+            (0u32..32)
+                .filter(|b| (self.pstate_mask >> b) & 1 != 0)
+                .collect()
+        }
+
+        /// Reference (pre-GB10) compact-slot decode: slot = k-th set bit,
+        /// freq table indexed by compact slot at 0x22C8/0x22F0 + domain*0x9C.
+        fn reference_rows(&self, domain: usize) -> Option<Vec<PStateEntryRaw>> {
+            let bits = self.set_bits();
+            if bits.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(bits.len());
+            for (slot, _bit) in bits.iter().enumerate() {
+                let pstate_raw = self.payload_dword(Self::SLOT_BASE + slot * Self::SLOT_STRIDE)?;
+                let pstate = u8::try_from(pstate_raw).ok().filter(|&p| p <= 15)?;
+                let min = self.min_khz_slot(slot, domain)?;
+                let max = self.max_khz_slot(slot, domain)?;
+                if !perf_pstates_range_plausible(min, max) {
+                    return None;
                 }
-                // Slot index = number of set bits already emitted (the ref tool's v10
-                // counter, one slot per set bit, in ascending bit order).
-                let slot = out.len();
-                let pstate = self
-                    .payload_dword(Self::SLOT_BASE + slot * Self::SLOT_STRIDE)
-                    .map(|v| v as u8)
-                    .unwrap_or(bit as u8);
                 out.push(PStateEntryRaw {
                     pstate,
-                    min_khz: self.min_khz_slot(slot, domain),
-                    max_khz: self.max_khz_slot(slot, domain),
+                    min_khz: Some(min),
+                    max_khz: Some(max),
                 });
             }
-            out
+            Some(out)
+        }
+
+        /// GB10 / GB20B V4 indexed-record decode: slot = ACTUAL mask-bit
+        /// index; per-domain records at slot+0x250 stride 0xDC; min +0x24,
+        /// max +0x4C.
+        fn indexed_rows(&self, domain: usize) -> Option<Vec<PStateEntryRaw>> {
+            let bits = self.set_bits();
+            if bits.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(bits.len());
+            for bit in bits {
+                let slot_off =
+                    Self::SLOT_BASE.checked_add((bit as usize).checked_mul(Self::SLOT_STRIDE)?)?;
+                let pstate_raw = self.payload_dword(slot_off)?;
+                let pstate = u8::try_from(pstate_raw).ok().filter(|&p| p <= 15)?;
+                let rec_off = slot_off
+                    .checked_add(Self::GB10_SLOT_REC_BASE)?
+                    .checked_add(domain.checked_mul(Self::GB10_DOMAIN_STRIDE)?)?;
+                let header = self.payload_dword(rec_off)?;
+                if header == 0 || header > 0xFFFF {
+                    return None;
+                }
+                let min = self.payload_dword(rec_off.checked_add(Self::GB10_DOMAIN_MIN)?)?;
+                let max = self.payload_dword(rec_off.checked_add(Self::GB10_DOMAIN_MAX)?)?;
+                if !perf_pstates_range_plausible(min, max) {
+                    return None;
+                }
+                out.push(PStateEntryRaw {
+                    pstate,
+                    min_khz: Some(min),
+                    max_khz: Some(max),
+                });
+            }
+            Some(out)
+        }
+
+        /// Detect which V4 layout this buffer actually carries for `domain`
+        /// by validating slot/hdr/range plausibility. GB10's table_version
+        /// (0x50) breaks ties: if both shapes could decode plausibly, the
+        /// indexed-record layout wins. None = neither layout validates
+        /// (caller should fall back to public GetPstates20 or unsupported).
+        pub fn detect_layout(&self, domain: usize) -> Option<PstateLayout> {
+            let reference = self.reference_rows(domain);
+            let indexed = self.indexed_rows(domain);
+            match (reference, indexed) {
+                (Some(_), Some(_)) if self.table_version == Self::GB10_TABLE_VERSION => {
+                    Some(PstateLayout::IndexedRecordArray)
+                }
+                (Some(_), _) => Some(PstateLayout::ReferenceCompact),
+                (None, Some(_)) => Some(PstateLayout::IndexedRecordArray),
+                (None, None) => None,
+            }
+        }
+
+        /// Validated decode for one domain. Returns `None` when no known
+        /// layout validates (e.g. implausible min/max, unknown table shape).
+        pub fn pstate_entries_domain_checked(&self, domain: usize) -> Option<Vec<PStateEntryRaw>> {
+            match self.detect_layout(domain)? {
+                PstateLayout::ReferenceCompact => self.reference_rows(domain),
+                PstateLayout::IndexedRecordArray => self.indexed_rows(domain),
+            }
+        }
+
+        /// The decoded P-State entries: one per set bitmask bit, each carrying
+        /// its REAL pstate number plus min/max clock in kHz for the given
+        /// clock-domain. Uses whichever validated layout the buffer carries;
+        /// an unrecognized/implausible buffer yields an empty list instead of
+        /// garbage (use [`Self::pstate_entries_domain_checked`] to distinguish).
+        pub fn pstate_entries_domain(&self, domain: usize) -> Vec<PStateEntryRaw> {
+            self.pstate_entries_domain_checked(domain)
+                .unwrap_or_default()
         }
 
         /// Convenience: P-State entries for the default clock domain (0 = GPC /
@@ -1027,6 +1172,30 @@ pub mod undocumented {
         pub pstate: u8,
         pub min_khz: Option<u32>,
         pub max_khz: Option<u32>,
+    }
+
+    /// Validated V4 `PerfPstatesGetInfoPrivate` buffer layouts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PstateLayout {
+        /// Reference compact slots (slot = k-th set mask bit) with the
+        /// 0x22C8/0x22F0 frequency table.
+        ReferenceCompact,
+        /// GB10/GB20B record-array layout (slot = mask bit index, records at
+        /// slot+0x250 stride 0xDC, min +0x24 / max +0x4C).
+        IndexedRecordArray,
+    }
+
+    /// Plausibility floor/ceiling for P-State frequency bounds (kHz).
+    /// Rows below 10 MHz, with max == 0, max < min, or above 12 GHz are
+    /// treated as decode garbage rather than real clocks.
+    pub const PERF_PSTATES_MIN_PLAUSIBLE_KHZ: u32 = 10_000;
+    pub const PERF_PSTATES_MAX_PLAUSIBLE_KHZ: u32 = 12_000_000;
+
+    pub fn perf_pstates_range_plausible(min_khz: u32, max_khz: u32) -> bool {
+        min_khz >= PERF_PSTATES_MIN_PLAUSIBLE_KHZ
+            && max_khz > 0
+            && max_khz >= min_khz
+            && max_khz <= PERF_PSTATES_MAX_PLAUSIBLE_KHZ
     }
 
     nvversion! { @=NV_GPU_PERF_PSTATES_INFO_PRIVATE NV_GPU_PERF_PSTATES_INFO_PRIVATE_V4(4) = 275152 }
@@ -1082,6 +1251,12 @@ pub mod undocumented {
     //       stable across all three generations.
     // ------------------------------------------------------------------
 
+    /// Native V3 legacy stamp (0x379C8 = 227784 B) — the third accepted
+    /// legacy magic in the handler whitelist; the reader tries it first
+    /// before the 0x319C8 normalized V3 and 0x119C8 V1 layouts.
+    pub const PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC: u32 = 0x379C8;
+    /// Native V3 legacy buffer size (bytes).
+    pub const PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN: usize = 227784;
     /// V3 legacy version magic — driver-accepted value 0x319C8 (= the
     /// 203208-byte buffer's `size | 3<<16` truncated encoding; the historic
     /// 0x31A38 here was a hex typo for 203208 and every V3-legacy call -9'd
@@ -1347,10 +1522,15 @@ pub mod undocumented {
     // ------------------------------------------------------------------
 
     nvstruct! {
+        /// 12 B struct shared by SET/GET: +4 is the input selector/mode dword
+        /// (the ref tool's SET writes 1 here), +8 is the current mode dword
+        /// filled by PerfRatedTdpGetControl (0 = clear/disable, 3 = enable).
         pub struct NV_GPU_RATED_TDP_CONTROL_V1 {
             pub version: NvVersion,
+            /// +4 input dword (mode IN / selector; raw `flags`).
             pub flags: u32,
-            /// 0 = clear/disable, 3 = enable rated TDP.
+            /// +8 output current mode (0 = clear/disable, 3 = enable rated
+            /// TDP) on GET; SET-side mode field (raw `mode`).
             pub mode: u32,
         }
     }
@@ -1371,10 +1551,14 @@ pub mod undocumented {
     // ------------------------------------------------------------------
 
     nvstruct! {
-        /// GetStatus output (36B, magic 0x10024). Fill order from the
-        /// workbuf: +4 u32 (buf+0x38), +8 u8 (buf+0x3C), +12 u32 decoded
-        /// (buf+0x40), then five mode dwords from the buf+0x48 array into
-        /// +16, +32, +20, +24, +28 (each mapped 0-4).
+        /// GetStatus output (36B, magic 0x10024). Memory-sequential Rust
+        /// fields `mode_0..mode_4` sit at +16,+20,+24,+28,+32, but the
+        /// documented driver fill order takes five dwords from the buf+0x48
+        /// array and stores them at **+16, +32, +20, +24, +28** (array order
+        /// 0..4). Use `rated_tdp_status_documented_slots()` (or the field map
+        /// below) when exporting logical slots:
+        ///   logical slot 0 = mode_0 (+16), slot 1 = mode_4 (+32),
+        ///   slot 2 = mode_1 (+20), slot 3 = mode_2 (+24), slot 4 = mode_3 (+28).
         pub struct NV_GPU_RATED_TDP_STATUS_V1 {
             pub version: NvVersion,
             pub dword_04: u32,
@@ -1404,8 +1588,9 @@ pub mod undocumented {
 
     nvapi! {
         /// Rated-TDP control GET (0xED2BEA09 @0x1802A90F0): reuses the SET
-        /// struct (12B, magic 0x1000C) — reads the mode dword @+4, fills the
-        /// current mode @+8. Sub-cmd 0x207E004E.
+        /// struct (12B, magic 0x1000C) — reads the input dword @+4, fills the
+        /// current mode @+8 (so `control_mode` is the +8 field). Sub-cmd
+        /// 0x207E004E.
         pub unsafe fn NvAPI_GPU_PerfRatedTdpGetControl(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *mut NV_GPU_RATED_TDP_CONTROL) -> NvAPI_Status;
     }
 
@@ -2145,6 +2330,18 @@ pub mod undocumented {
         }
     }
 
+    /// Private ClkDomainsGetInfo (0x57B5A5DF) accepted stamp ladder, live
+    /// validated on the Linux 620 shim. Layouts above the 2520-byte V1 tier
+    /// are unmodeled — probe them opaquely, do not guess field offsets.
+    /// NOTE: the hidden 0x506AC/0x70700 tiers' low-16 size fields are much
+    /// smaller than the shim handler's writes (bit-indexed 0x830-byte records,
+    /// full-mask copy-out reaches 0x106AC); callers must allocate the
+    /// conservative 0x11000 capacity, never `stamp & 0xFFFF`.
+    /// Distinct from the PUBLIC 0x64B43A6A family whose stamp is exactly
+    /// 0x10928 (2344 bytes) with no fallback.
+    pub const CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS: [u32; 6] =
+        [0x109D8, 0x21624, 0x34128, 0x486AC, 0x506AC, 0x70700];
+
     nvversion! { @=NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO_PRIVATE NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO_PRIVATE_V1(1) = 0x9d8 }
 
     nvapi! {
@@ -2275,6 +2472,20 @@ pub mod undocumented {
         /// Number of relation records (u8 @+4).
         pub fn relation_count(&self) -> u8 {
             self.rest[clk_top_rels_info::COUNT - 4]
+        }
+
+        /// Low 32 bits of the 256-bit populated-relation mask (@+8). This is
+        /// the mask GET_CONTROL requires as its seed: it MUST be a subset of
+        /// the GetInfo mask (live GB10: 0x7F). Seeding 0xFF or all-ones
+        /// makes RM answer 0x20809083 / status 0x25 and NVAPI returns -1.
+        pub fn relation_mask_low32(&self) -> u32 {
+            let off = clk_top_rels_info::MASK - 4;
+            u32::from_le_bytes(
+                self.rest
+                    .get(off..off + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or([0; 4]),
+            )
         }
 
         /// Is record `i` claimed by the 256-bit populated mask (bit i)?
@@ -2727,6 +2938,18 @@ pub mod undocumented {
         /// MAGIC_R535_WIDE (512-bit windows) or MAGIC_LEGACY everywhere the
         /// modern stamp is rejected.
         pub const MAGIC_R535_MID: [u32; 2] = [157_692, 249_844];
+
+        /// Accepted GetInfo stamp ladder in descending richness order
+        /// (modern → R535 wide → R535 mids → gen-1 legacy). Every stamp here
+        /// is accepted by the Linux 620 shim; drivers older than R535 fall
+        /// through to MAGIC_LEGACY.
+        pub const ACCEPTED_STAMPS: [u32; 5] = [
+            Self::MAGIC,
+            Self::MAGIC_R535_WIDE,
+            Self::MAGIC_R535_MID[1],
+            Self::MAGIC_R535_MID[0],
+            Self::MAGIC_LEGACY,
+        ];
     }
 
     impl Default for NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE_V1 {
@@ -2849,10 +3072,14 @@ pub mod undocumented {
         // offset settles it (405000-ish values ⇒ current voltage).
         /// Blackwell: signed per-point voltage offset (i32 µV)
         pub const BW_VOLT_OFFSET_UV: usize = 0x64;
-        /// Blackwell: current frequency (u32 MHz)
+        /// Blackwell: populated frequency term (u32 MHz). On GB10/GB20B
+        /// sparse type-13 records this is the static/default frequency
+        /// (+0x68 is zero); no distinct live current-frequency field is
+        /// populated there.
         pub const BW_FREQ_CURRENT_MHZ: usize = 0x24;
-        /// Blackwell: default frequency (u32 MHz — UNVERIFIED slot; Ada
-        /// evidence says the modern +0x68 slot is the current voltage)
+        /// Blackwell: default-frequency slot hypothesis; UNVERIFIED and zero
+        /// on GB10 sparse records. Decode derives the real default from the
+        /// public VFP curve or the +0x24 static fallback.
         pub const BW_FREQ_DEFAULT_MHZ: usize = 0x68;
 
         // Record model (Turing + Ampere live-verified 2026-09-02): each
@@ -3097,6 +3324,18 @@ pub mod undocumented {
         /// records the values are lost in the driver's own compaction; use
         /// MAGIC_R535_CANONICAL there.
         pub const MAGIC_LEGACY: u32 = 85016; // 0x14C18
+
+        /// Accepted GetStatus stamp ladder (ascending stamp order): the
+        /// reader's chain tries modern → R582 mid → canonical → gen3 →
+        /// gen2 → gen-1. All six are live-accepted by the Linux 620 shim.
+        pub const ACCEPTED_STAMPS: [u32; 6] = [
+            Self::MAGIC,
+            Self::MAGIC_R582_MID,
+            Self::MAGIC_R535_CANONICAL,
+            Self::MAGIC_R535_MID[1],
+            Self::MAGIC_R535_MID[0],
+            Self::MAGIC_LEGACY,
+        ];
     }
 
     impl Default for NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE_V1 {
@@ -3699,21 +3938,22 @@ pub mod undocumented {
     pub mod clk_vfp_control {
         /// canonical magic (accepted input and internal fill stamp)
         pub const MAGIC: u32 = 4670980;
-        /// Legacy magic (R391.35): the GetControl/SetControl handlers on old
-        /// drivers accept this small stamp (90116B) and reject the R610
-        /// 4670980 with -9. Live-verified on GT730/391.35.
-        /// CONFLICT (IDA 2026-09-04): the 391.35 binary's GetControl
-        /// whitelist is `{82976}` ONLY (sub_180123E50: `*a2 != 82976 → -9`)
-        /// — 90116 should never pass there. The live note above may have
-        /// observed a different 391.xx build or the snapshot fallback;
-        /// re-verify on hardware before relying on this stamp. The
-        /// reader's legacy branch already prefers MAGIC_SNAPSHOT (accepted
-        /// by R391 AND R535 per IDA), so nothing depends on this stamp.
-        pub const MAGIC_LEGACY: u32 = 90116; // 0x16004
-        /// Volta/GV100: BOTH stamps above are rejected (-9) — but the R610
-        /// snapshot magics are accepted for GetControl and (per the RMW
-        /// path being present) SetControl. Smallest = smallest table.
-        /// Live-verified on V100-SXM2/538.78 (2026-09-01).
+        /// Legacy magic (0x16004 = 90116). NOT accepted by the Linux 620
+        /// shim and NOT accepted on GB10: the GetControl/SetControl helpers
+        /// (disasm helper 0x2d1f0) accept
+        /// {0x14420, 0x62040, 0xB407C, 0x149484} plus the canonical
+        /// 0x474604. Keep this constant only for documentation/back-compat —
+        /// DO NOT SEND IT; use [`HELPER_TIERS`] instead.
+        pub const MAGIC_LEGACY: u32 = 90116; // 0x16004 — unsupported on Linux620
+        /// Accepted helper tiers (in addition to canonical [`MAGIC`]).
+        /// The first entry (0x14420) is the 0x44-stride legacy/snapshot
+        /// layout; the higher tiers are driver-version helper stamps whose
+        /// output geometry is unmodeled (treat as graceful-unsupported if
+        /// only one of them is accepted).
+        pub const HELPER_TIERS: [u32; 4] = [0x14420, 0x62040, 0xB407C, 0x149484];
+        /// Volta/GV100: canonical 0x474604 is rejected (-9) — the snapshot
+        /// tier 0x14420 is accepted for GetControl and (per the RMW path
+        /// being present) SetControl. Live-verified on V100-SXM2/538.78.
         pub const MAGIC_SNAPSHOT: u32 = 82976; // 0x14420
 
         /// Volta legacy CONTROL layout (rest-relative, marker-echo mapped
@@ -3875,12 +4115,16 @@ pub mod undocumented {
         }
 
         /// Program a point as a delta: mode 1 + i16 delta (rec+36/+56).
+        /// Writes the FULL 4-byte VALUE slot sign-extended from i16 — the
+        /// old 2-byte write left stale upper half bits from a previous
+        /// mode-0 u32 override in place (PRO-6000 audit root cause of
+        /// mode-1 failures).
         pub fn set_delta(&mut self, bank: usize, idx: usize, delta: i16) -> Option<()> {
             let base = Self::rec_base(bank, idx)?;
             let m = self.off_mut(base + clk_vfp_control::MODE, 4)?;
             self.rest[m..m + 4].copy_from_slice(&1u32.to_le_bytes());
-            let v = self.off_mut(base + clk_vfp_control::VALUE, 2)?;
-            self.rest[v..v + 2].copy_from_slice(&delta.to_le_bytes());
+            let v = self.off_mut(base + clk_vfp_control::VALUE, 4)?;
+            self.rest[v..v + 4].copy_from_slice(&(delta as i32 as u32).to_le_bytes());
             Some(())
         }
 
@@ -4023,6 +4267,43 @@ pub mod undocumented {
     // hGpu @ dword[12]; RM cmd @ dword[13]. SETs are elevation-gated
     // (sub_18038FE40 -> -104 without admin).
 
+    /// PerfVFE tier pairing table (audit 09-gap-fill-2 F-04 / struct note
+    /// [32]). EquInfo and EquControl capacity classes must be paired — a
+    /// mismatched mask makes RM 0x2080A0B6 return status 0x1F (NVAPI -1).
+    /// Order is richest-first; each info tier lists its primary matching
+    /// control stamp plus the next-capacity fallback.
+    pub mod vfe_tiers {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct EquTier {
+            pub info_stamp: u32,
+            pub control_stamps: &'static [u32],
+        }
+
+        pub const EQU_TIERS: &[EquTier] = &[
+            EquTier {
+                info_stamp: 885828,
+                control_stamps: &[1410116, 352580],
+            },
+            EquTier {
+                info_stamp: 221508,
+                control_stamps: &[221508, 352580],
+            },
+            EquTier {
+                info_stamp: 209092,
+                control_stamps: &[209092, 221508],
+            },
+            EquTier {
+                info_stamp: 83996,
+                control_stamps: &[85016],
+            },
+        ];
+
+        pub const EQU_INFO_STAMPS: [u32; 4] = [83996, 209092, 221508, 885828];
+        pub const EQU_CONTROL_STAMPS: [u32; 5] = [85016, 209092, 221508, 352580, 1410116];
+        pub const VAR_INFO_STAMPS: [u32; 5] = [70344, 70600, 489736, 3118440, 0x15F424];
+        pub const VAR_CONTROL_STAMPS: [u32; 3] = [68300, 171976, 0x3ABBC];
+    }
+
     /// Byte offsets for PerfVfeEquGetInfo (ID 0x8D49471C, RM 0x2080A0B5).
     ///
     /// IDA sub_1802AB410: accepted magics {83996, 209092, 221508, 885828};
@@ -4039,6 +4320,9 @@ pub mod undocumented {
         pub const MAGIC: u32 = 83996;
         /// total struct size for MAGIC
         pub const SIZE: usize = 83996;
+        /// accepted stamps (sizes equal stamps); only 83996 has live-calibrated
+        /// entry offsets — larger tiers decode the common 1024-B mask@+4 only.
+        pub const ACCEPTED_STAMPS: [u32; 4] = [83996, 209092, 221508, 885828];
         /// 256-dword output mask (bits 0..8191)
         pub const MASK: usize = 4;
         pub const MASK_LEN: usize = 1024;
@@ -4080,8 +4364,13 @@ pub mod undocumented {
     /// bits -> 480-bit echo). Entries at +1136 stride 172, type u32 @+0.
     /// Live-verified 2026-08-26 with magic 85016.
     pub mod vfe_equ_control {
-        /// largest-capacity magic (0x1584C4, 1410116 bytes)
+        /// largest-capacity magic (1410116 = 0x158444; the older 0x1584C4
+        /// literal was a typo)
         pub const MAGIC_MAX: u32 = 1410116;
+        /// capacity-class stamps accepted by the Linux 620 handler (all use
+        /// mask@+4 (1024 B) + entries@+1136 stride 172). Pair each EquInfo
+        /// tier with its matching control tier (see `vfe_tiers`).
+        pub const ACCEPTED_STAMPS: [u32; 5] = [85016, 209092, 221508, 352580, 1410116];
         /// smallest magic (0x14C18, 85016 bytes) — live-verified fallback
         pub const MAGIC_MIN: u32 = 85016;
         /// total struct size for MAGIC_MAX
@@ -4133,6 +4422,19 @@ pub mod undocumented {
         /// raw payload dwords start
         pub const PAYLOAD: usize = 4;
         pub const MAX_ENTRIES: usize = 255;
+        /// large-tier stamp 3118440 (0x2F9568), 2856296 B: 32-byte mask @+4,
+        /// count/flags @+0x24, up to 255 records of 11200 B starting at
+        /// offset 0 (record k base = k*11200); type tag @record+296.
+        pub const LARGE_MAGIC: u32 = 3118440;
+        pub const LARGE_SIZE: usize = 2856296;
+        pub const LARGE_MASK: usize = 4;
+        pub const LARGE_MASK_LEN: usize = 32;
+        pub const LARGE_ENTRIES: usize = 0;
+        pub const LARGE_STRIDE: usize = 11200;
+        pub const LARGE_TYPE: usize = 296;
+        /// accepted stamps; 70344 and 3118440 have modeled layouts, the rest
+        /// (70600, 489736, 0x15F424) are accepted-but-unmodeled.
+        pub const ACCEPTED_STAMPS: [u32; 5] = [70344, 70600, 489736, 3118440, 0x15F424];
     }
 
     nvstruct! {
@@ -4172,6 +4474,18 @@ pub mod undocumented {
         /// raw payload dwords start
         pub const PAYLOAD: usize = 4;
         pub const MAX_ENTRIES: usize = 255;
+        /// V2 large tier 171976 (0x29FC8), 40904 B: 32-byte selection mask
+        /// @+4, population count @+0x24 (live 20), 160-byte records @+0x68
+        /// (live-verified; bit i selects record i).
+        pub const LARGE_MAGIC: u32 = 171976;
+        pub const LARGE_SIZE: usize = 40904;
+        pub const LARGE_MASK: usize = 4;
+        pub const LARGE_MASK_LEN: usize = 32;
+        pub const LARGE_COUNT: usize = 0x24;
+        pub const LARGE_ENTRIES: usize = 0x68;
+        pub const LARGE_STRIDE: usize = 160;
+        /// accepted stamps; 0x3ABBC is accepted-but-unmodeled.
+        pub const ACCEPTED_STAMPS: [u32; 3] = [68300, 171976, 0x3ABBC];
     }
 
     nvstruct! {
@@ -6114,6 +6428,176 @@ pub mod undocumented {
             assert_eq!(c.u32_at(abs), Some(45_875));
             // insane values are rejected by both encode and set
             assert_eq!(c.set_ratio_raw(abs, 3 * 65536), None);
+        }
+    }
+
+    #[cfg(test)]
+    mod remediation_tests {
+        use super::*;
+        use crate::nvapi::StructVersion;
+
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+
+        fn gb10_v4_buffer() -> Vec<u8> {
+            use super::NV_GPU_PERF_PSTATES_INFO_PRIVATE as V4;
+            let mut buf = vec![0u8; std::mem::size_of::<V4>()];
+            put_u32(&mut buf, 0, 0x432D0);
+            put_u32(&mut buf, 0x88, 0x41); // mask bits 0 and 6
+            buf[0x8C] = 0x50; // table_version
+            // slot0 = P8; real record at 0x2114+0x250.
+            put_u32(&mut buf, 0x2114, 8);
+            let rec0 = 0x2114 + 0x250;
+            put_u32(&mut buf, rec0, 15); // header type
+            put_u32(&mut buf, rec0 + 0x24, 208_000);
+            put_u32(&mut buf, rec0 + 0x4C, 884_000);
+            // slot6 = P0; record at 0xE474+0x250 (live GB10 offsets).
+            put_u32(&mut buf, 0x2114 + 6 * 0x2090, 0);
+            let rec6 = 0x2114 + 6 * 0x2090 + 0x250;
+            put_u32(&mut buf, rec6, 15);
+            put_u32(&mut buf, rec6 + 0x24, 208_000);
+            put_u32(&mut buf, rec6 + 0x4C, 3_003_000);
+            buf
+        }
+
+        #[test]
+        fn gb10_v4_layout_decodes_p8_and_p0() {
+            use super::NV_GPU_PERF_PSTATES_INFO_PRIVATE as V4;
+            let buf = gb10_v4_buffer();
+            let info: &V4 = unsafe { &*(buf.as_ptr() as *const V4) };
+            assert_eq!(info.table_version(), 0x50);
+            assert_eq!(
+                info.detect_layout(0),
+                Some(PstateLayout::IndexedRecordArray)
+            );
+            let rows = info.pstate_entries_domain_checked(0).expect("gb10 layout");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0],
+                PStateEntryRaw {
+                    pstate: 8,
+                    min_khz: Some(208_000),
+                    max_khz: Some(884_000),
+                }
+            );
+            assert_eq!(
+                rows[1],
+                PStateEntryRaw {
+                    pstate: 0,
+                    min_khz: Some(208_000),
+                    max_khz: Some(3_003_000),
+                }
+            );
+        }
+
+        #[test]
+        fn reference_compact_layout_still_decodes() {
+            use super::NV_GPU_PERF_PSTATES_INFO_PRIVATE as V4;
+            let mut buf = vec![0u8; std::mem::size_of::<V4>()];
+            put_u32(&mut buf, 0, 0x432D0);
+            put_u32(&mut buf, 0x88, 0x41);
+            buf[0x8C] = 0x35;
+            // compact slots: k-th set bit → slot k
+            put_u32(&mut buf, 0x2114, 8);
+            put_u32(&mut buf, 0x2114 + 0x2090, 0);
+            put_u32(&mut buf, 0x22C8, 208_000);
+            put_u32(&mut buf, 0x22F0, 884_000);
+            put_u32(&mut buf, 0x22C8 + 0x2090, 208_000);
+            put_u32(&mut buf, 0x22F0 + 0x2090, 2_000_000);
+            let info: &V4 = unsafe { &*(buf.as_ptr() as *const V4) };
+            assert_eq!(info.detect_layout(0), Some(PstateLayout::ReferenceCompact));
+            let rows = info
+                .pstate_entries_domain_checked(0)
+                .expect("reference layout");
+            assert_eq!(rows[0].pstate, 8);
+            assert_eq!(rows[0].max_khz, Some(884_000));
+            assert_eq!(rows[1].pstate, 0);
+            assert_eq!(rows[1].max_khz, Some(2_000_000));
+        }
+
+        #[test]
+        fn implausible_v4_rows_are_rejected() {
+            use super::NV_GPU_PERF_PSTATES_INFO_PRIVATE as V4;
+            let mut buf = gb10_v4_buffer();
+            // The old misdecode shape: min 15 kHz (record header), max 208 MHz.
+            let rec0 = 0x2114 + 0x250;
+            put_u32(&mut buf, rec0 + 0x24, 15);
+            let info: &V4 = unsafe { &*(buf.as_ptr() as *const V4) };
+            assert_eq!(info.detect_layout(0), None);
+            assert!(info.pstate_entries_domain_checked(0).is_none());
+            assert!(info.pstate_entries_domain(0).is_empty());
+        }
+
+        #[test]
+        fn v3_compact_overlay_decodes_public_domain_array() {
+            use super::super::NV_GPU_CLOCK_FREQUENCIES;
+            use super::NV_GPU_CLOCK_INFO_V3_COMPACT;
+            assert_eq!(
+                std::mem::size_of::<NV_GPU_CLOCK_FREQUENCIES>(),
+                std::mem::size_of::<NV_GPU_CLOCK_INFO_V3_COMPACT>()
+            );
+            let mut buf = vec![0u8; std::mem::size_of::<NV_GPU_CLOCK_INFO_V3_COMPACT>()];
+            put_u32(&mut buf, 0, 0x30108);
+            put_u32(&mut buf, 4, 2); // mode/clock-type in low nibble
+            // V1 domain array at +8: Graphics(0), Sys(2), Memory(4).
+            for (domain, freq) in [(0usize, 2_151_000u32), (2, 2_000_000), (4, 8_001_000)] {
+                put_u32(&mut buf, 8 + 8 * domain, 1);
+                put_u32(&mut buf, 8 + 8 * domain + 4, freq);
+            }
+            let info: &NV_GPU_CLOCK_INFO_V3_COMPACT =
+                unsafe { &*(buf.as_ptr() as *const NV_GPU_CLOCK_INFO_V3_COMPACT) };
+            assert_eq!(info.domain_frequency_khz(0), Some(2_151_000));
+            assert_eq!(info.domain_frequency_khz(4), Some(8_001_000));
+            assert_eq!(info.domain_frequency_khz(2), Some(2_000_000));
+            assert_eq!(info.domain_frequency_khz(1), None);
+            assert!(!info.domain_present(1));
+        }
+
+        #[test]
+        fn accepted_stamp_ladders_match_audit() {
+            use super::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE as Info;
+            use super::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE as Status;
+            assert_eq!(
+                Info::ACCEPTED_STAMPS,
+                [0x78604, 0x5A484, 0x3CFF4, 0x267FC, 0x1481C]
+            );
+            assert_eq!(
+                Status::ACCEPTED_STAMPS,
+                [0x1E8604, 0x174604, 0x49484, 0x3467C, 0x269F8, 0x14C18]
+            );
+            assert_eq!(clk_vfp_control::MAGIC, 0x474604);
+            assert_eq!(
+                clk_vfp_control::HELPER_TIERS,
+                [0x14420, 0x62040, 0xB407C, 0x149484]
+            );
+            assert!(!clk_vfp_control::HELPER_TIERS.contains(&0x16004));
+            assert_eq!(
+                CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS,
+                [0x109D8, 0x21624, 0x34128, 0x486AC, 0x506AC, 0x70700]
+            );
+            assert_eq!(
+                <NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO as StructVersion>::NVAPI_VERSION.data,
+                0x10928
+            );
+            assert_eq!(PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC, 0x379C8);
+            assert_eq!(PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN, 227_784);
+        }
+
+        #[test]
+        fn top_rels_mask_low32_reads_getinfo_mask() {
+            use super::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_INFO as Info;
+            let mut info = Info::zeroed();
+            let off = clk_top_rels_info::MASK - 4;
+            info.rest[off..off + 4].copy_from_slice(&0x7Fu32.to_le_bytes());
+            assert_eq!(info.relation_mask_low32(), 0x7F);
+            assert!(info.relation_masked(0) == Some(true));
+            assert!(info.relation_masked(1) == Some(true));
+            assert!(info.relation_masked(2) == Some(true));
+            assert!(info.relation_masked(3) == Some(true));
+            assert!(info.relation_masked(4) == Some(true));
+            assert!(info.relation_masked(5) == Some(true));
+            assert!(info.relation_masked(6) == Some(true));
         }
     }
 }

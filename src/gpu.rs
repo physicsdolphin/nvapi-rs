@@ -1,5 +1,6 @@
 use crate::Status;
 use crate::clock::{ClockDomain, ClockDomainInfo, VfpMask};
+use crate::power::{power_limit_raw_is_sentinel, power_live_raw_is_sentinel};
 use crate::pstate::{PState, PStates};
 use crate::sys::api::NvVersion;
 use crate::sys::gpu::{clock, cooler, display, ecc, power, pstate, register, thermal};
@@ -128,43 +129,216 @@ impl VoltRailEntry {
     }
 }
 
-/// Raw 192-byte rail descriptor from GetInfo. Decoded dwords: 19 = type,
-/// 20 = rail class, 22/31 = the two µV readings (semantics — nominal vs
-/// V/F-floor candidate — not yet A/B-confirmed; see
-/// `sys::gpu::power::undocumented::rail_entry` for the full marshal map).
+/// Which VoltRails GetInfo layout produced a [`RailDescriptor`].
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RailDescriptorLayout {
+    /// V1 0x10ACC (2764 B): dense 84-B stride; type/class @+0x4c,
+    /// uvA @+0x54, uvB @+0x70 (values spill past the 84-B slot).
+    V1Dense84,
+    /// V2 0x2184C (6220 B): 192-B stride indexed by rail bit
+    /// (type@+76, class@+80, uvA@+88, uvB@+124).
+    #[default]
+    V2Stride192,
+    /// V3 0x319CC (6604 B): 204-B stride, same first-132-B field offsets.
+    V3Stride204,
+}
+
+/// Raw rail descriptor from GetInfo. Decoded dwords: 19 = type, 20 = rail
+/// class, 22/31 = the two µV readings (V2/V3; V1 uses the dense 84-B layout
+/// and the accessors map its 76/84/112 byte offsets).
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RailDescriptor {
     pub rail_bit: u32,
-    /// 48 little-endian u32; decoded dwords pinned by the accessors below.
+    /// Raw little-endian u32 words for this descriptor (48 for V2, 51 for V3,
+    /// 29 for the V1 dense form so the spilled uv values are included).
     pub raw_u32: Vec<u32>,
+    /// Layout that produced this descriptor.
+    pub layout: RailDescriptorLayout,
 }
 
 impl RailDescriptor {
-    /// entry type discriminator (dword 19, byte offset +76)
+    /// entry type discriminator (V2/V3 dword 19 byte +76; V1 the same
+    /// +0x4c field, which is also the V1 class/type value).
     pub fn entry_type(&self) -> u32 {
         self.raw_u32.get(19).copied().unwrap_or(0)
     }
 
-    /// rail class 1..8 (dword 20, byte offset +80; identity-encoded from
-    /// the RM class byte, 0 = invalid). The field GetStatus **V1** mirrors
-    /// as its entry "type" — so a status type=1 with a descriptor type=0 on
-    /// the same rail is class 1, not a mismatch.
+    /// rail class 1..8 (V2/V3 dword 20 +80; V1 dense +0x4c carries the
+    /// class-derived type, so it mirrors entry_type).
     pub fn class(&self) -> u32 {
-        self.raw_u32.get(20).copied().unwrap_or(0)
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => self.raw_u32.get(19).copied().unwrap_or(0),
+            RailDescriptorLayout::V2Stride192 | RailDescriptorLayout::V3Stride204 => {
+                self.raw_u32.get(20).copied().unwrap_or(0)
+            }
+        }
     }
 
-    /// µV reading A (dword 22, byte offset +88; live 4060L rail 0: 750000
-    /// = 0.75 V). Nominal-vs-vfloor semantics unconfirmed.
+    /// µV reading A (V2/V3 dword 22 byte +88; V1 byte +84 = dword 21).
     pub fn uv_a(&self) -> u32 {
-        self.raw_u32.get(22).copied().unwrap_or(0)
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => self.raw_u32.get(21).copied().unwrap_or(0),
+            _ => self.raw_u32.get(22).copied().unwrap_or(0),
+        }
     }
 
-    /// µV reading B (dword 31, byte offset +124; live 4060L rail 0: 820000
-    /// = 0.82 V). Nominal-vs-vfloor semantics unconfirmed.
+    /// µV reading B (V2/V3 dword 31 byte +124; V1 byte +112 = dword 28).
     pub fn uv_b(&self) -> u32 {
-        self.raw_u32.get(31).copied().unwrap_or(0)
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => self.raw_u32.get(28).copied().unwrap_or(0),
+            _ => self.raw_u32.get(31).copied().unwrap_or(0),
+        }
     }
+}
+
+/// Version-independent raw VoltRails GetInfo (V3/V2/V1 ladder).
+#[derive(Clone, Debug)]
+struct VoltRailsInfoRaw {
+    layout: RailDescriptorLayout,
+    buf: Vec<u8>,
+    rail_mask: u32,
+}
+
+impl VoltRailsInfoRaw {
+    fn stride(&self) -> usize {
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => {
+                power::undocumented::NV_GPU_VOLT_RAILS_INFO_V1_STRIDE
+            }
+            RailDescriptorLayout::V2Stride192 => power::undocumented::rail_entry::STRIDE,
+            RailDescriptorLayout::V3Stride204 => {
+                power::undocumented::NV_GPU_VOLT_RAILS_INFO_V3_STRIDE
+            }
+        }
+    }
+
+    fn read_u32_at(&self, off: usize) -> Option<u32> {
+        self.buf
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Dense index of `bit` among the set bits of rail_mask, or bit itself
+    /// for the bit-indexed V2/V3 layouts.
+    fn base_for(&self, bit: u32) -> Option<usize> {
+        if bit >= 32 || self.rail_mask & (1 << bit) == 0 {
+            return None;
+        }
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => {
+                let dense = (self.rail_mask & ((1u32 << bit) - 1)).count_ones() as usize;
+                let base = dense.checked_mul(self.stride())?;
+                (base + 116 <= self.buf.len()).then_some(base)
+            }
+            RailDescriptorLayout::V2Stride192 | RailDescriptorLayout::V3Stride204 => {
+                let base = (bit as usize).checked_mul(self.stride())?;
+                (base + self.stride() <= self.buf.len()).then_some(base)
+            }
+        }
+    }
+
+    fn rail_type(&self, bit: u32) -> Option<u32> {
+        let base = self.base_for(bit)?;
+        let off = match self.layout {
+            RailDescriptorLayout::V1Dense84 => power::undocumented::NV_GPU_VOLT_RAILS_INFO_V1_CLASS,
+            _ => power::undocumented::rail_entry::TYPE,
+        };
+        self.read_u32_at(base + off)
+    }
+
+    fn rail_entry_raw(&self, bit: u32) -> Option<Vec<u32>> {
+        let base = self.base_for(bit)?;
+        match self.layout {
+            RailDescriptorLayout::V1Dense84 => {
+                (0..29).map(|i| self.read_u32_at(base + 4 * i)).collect()
+            }
+            _ => (0..self.stride() / 4)
+                .map(|i| self.read_u32_at(base + 4 * i))
+                .collect(),
+        }
+    }
+
+    /// Seed a dense 84-B control/status object (V1/V2) from the info table.
+    fn seed_entries(&self, mask_out: &mut u32, rest: &mut [u8]) {
+        *mask_out = self.rail_mask;
+        let mut dense = 0usize;
+        for bit in 0..32u32 {
+            if self.rail_mask & (1 << bit) == 0 {
+                continue;
+            }
+            let typ = self.rail_type(bit).unwrap_or(0).to_le_bytes();
+            let dst = power::undocumented::ctrl_entry::STRIDE * dense
+                + power::undocumented::ctrl_entry::TYPE;
+            if dst + 4 <= 8 + rest.len() {
+                rest[dst - 8..dst - 4].copy_from_slice(&typ);
+            }
+            dense += 1;
+        }
+    }
+}
+
+/// True when one V2 VoltRails status entry is structurally plausible for
+/// the R610.74 layout: type <= 3, enum byte <= 2, and every µV payload word
+/// either zero (absent) or in a sane 50 mV..=2.5 V band. A build with a
+/// different field permutation (582.41 P100) fails this gate cleanly.
+fn volt_rails_v2_entry_plausible(typ: u32, values: &[u32; 9], enum_byte: u8) -> bool {
+    if typ > 3 || enum_byte > 2 {
+        return false;
+    }
+    if !values
+        .iter()
+        .all(|&v| v == 0 || (50_000..=2_500_000).contains(&v))
+    {
+        return false;
+    }
+    // Exported type entries carry live current/wall bounds: current and
+    // min-hold cannot exceed the effective wall. A permuted build fails here
+    // even if its leading dword happens to decode as a small type.
+    if typ != 0 && (values[0] == 0 || values[5] > values[4] || values[0] > values[4]) {
+        return false;
+    }
+    true
+}
+
+/// Decode the per-rail-bit V2 VoltRails status entries, rejecting any entry
+/// that fails [`volt_rails_v2_entry_plausible`] (or is missing for a masked
+/// rail). Returns `None` so callers fall back to the V1 status form instead
+/// of exporting a permuted payload under the R610.74 field names.
+fn decode_volt_rails_status_v2(
+    status: &power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V2,
+    rail_mask: u32,
+) -> Option<Vec<VoltRailEntry>> {
+    let mut out = Vec::new();
+    let mut saw_nonzero = false;
+    for bit in 0..32u32 {
+        if rail_mask & (1 << bit) == 0 {
+            continue;
+        }
+        let (typ, values, enum_byte, _tail) = status.entry(bit)?;
+        if !volt_rails_v2_entry_plausible(typ, &values, enum_byte) {
+            return None;
+        }
+        saw_nonzero |= values.iter().any(|&v| v != 0);
+        out.push(VoltRailEntry {
+            rail_bit: bit,
+            entry_type: typ,
+            values: [
+                values[0] as i32,
+                values[1] as i32,
+                values[2] as i32,
+                values[3] as i32,
+                values[4] as i32,
+                values[5] as i32,
+            ],
+            extra_values: Some([values[6] as i32, values[7] as i32, values[8] as i32]),
+        });
+    }
+    if out.is_empty() || !saw_nonzero {
+        return None;
+    }
+    Some(out)
 }
 
 /// Read-only snapshot of the private VoltRails family: rail mask + per-rail
@@ -305,18 +479,28 @@ pub struct P0VoltageBounds {
 pub struct VoltDevice {
     /// device slot index (the present-mask bit position)
     pub index: u32,
-    /// packed domain id (R465 live: 0x0001ff01 core rail, 0x0004ff01 second)
+    /// packed domain id (live: low byte = type [1=rail, 3=monitor],
+    /// byte 2 = group/domain, byte 1 = 0xFF; e.g. 0x0001ff01 / 0x0004ff03)
     pub id: u32,
-    /// minimum controllable voltage, µV (live: 300000 = 300 mV)
+    /// minimum controllable voltage, µV (live: 300000/400000 = 300/400 mV)
     pub min_uV: u32,
-    /// voltage step, µV (live: 6250 = 6.25 mV)
+    /// voltage step, µV (live: 5000 = 5 mV)
     pub step_uV: u32,
-    /// maximum controllable voltage, µV (live: 1300000 = 1300 mV)
+    /// maximum controllable voltage, µV (live: 1400000 = 1400 mV)
     pub max_uV: u32,
-    /// default (boot) voltage, µV (live: 1000000 = 1000 mV)
+    /// default (boot) voltage, µV (live: 1100000/1000000)
     pub default_uV: u32,
-    /// sibling rail index (VoltRails mask bit space)
+    /// sibling rail index (raw dword 23; GB10 live 4/18/5/19 is OUTSIDE
+    /// rail_mask 0x3 — validate with `rail_index_valid` before using)
     pub rail_index: u32,
+    /// Device type decoded from `id & 0xFF`: 1 = voltage rail, 3 = monitor
+    /// (dword 18 is a µV value — 300000/400000 — not the type).
+    pub device_type: u32,
+    /// Group/domain byte from `(id >> 16) & 0xFF` (live 1/4).
+    pub domain: u32,
+    /// True only for type-1 entries whose rail_index sits inside the live
+    /// VoltRails mask (out-of-mask monitor entries are flagged false).
+    pub rail_index_valid: bool,
 }
 
 /// One PCI BAR from [`PhysicalGpu::bar_info`] — `GetBarInfo`
@@ -433,6 +617,143 @@ pub struct PstateClientLimit {
     pub pstate_id: u32,
     pub min_level: u32,
     pub max_level: u32,
+}
+
+/// Decoded private VFP GetControl/SetControl buffer geometry.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum VfpControlLayout {
+    /// Canonical 0x474604 block: 1060-byte records at +772 / +2172420,
+    /// mode @rec+36, value @rec+56.
+    Modern,
+    /// Legacy snapshot tier 0x14420 (R391/R47x/R53x): 0x44-byte normalized
+    /// records at +0x60, mode/flag @rec+0, value @rec+0x24.
+    Legacy,
+}
+
+/// Map a private VFP GetControl stamp to its modeled layout. The remaining
+/// accepted helper tiers (`0x62040`, `0xB407C`, `0x149484`) have unmodeled
+/// output geometry and must degrade to `NotSupported` rather than being
+/// decoded with the canonical/legacy layout.
+fn vfp_control_layout_for_stamp(stamp: u32) -> Option<VfpControlLayout> {
+    use clock::undocumented::clk_vfp_control as cfg;
+    if stamp == cfg::MAGIC {
+        Some(VfpControlLayout::Modern)
+    } else if stamp == cfg::MAGIC_SNAPSHOT {
+        Some(VfpControlLayout::Legacy)
+    } else {
+        None
+    }
+}
+
+/// Which request-bitmap seed a control attempt needs. The accepted control
+/// stamp's own layout decides for the modeled tiers (Modern -> canonical
+/// bank masks at +4/+2171652; Legacy 0x14420 -> 64-byte bitfield at +0);
+/// the GetInfo age is only a fallback hint for unmodeled helper probes.
+fn vfp_control_uses_legacy_seed(stamp: u32, legacy_info: bool) -> bool {
+    match vfp_control_layout_for_stamp(stamp) {
+        Some(VfpControlLayout::Legacy) => true,
+        Some(VfpControlLayout::Modern) => false,
+        None => legacy_info,
+    }
+}
+
+/// Result of the GB10/SoC identity probe. `Unknown` is treated as a fragile
+/// SoC by [`PhysicalGpu::is_gb10_soc`] (fail-closed) unless the diagnostic
+/// override `NVOC_GB10_DISABLE_GUARD=1` is set.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Gb10SocIdentity {
+    Soc,
+    NotSoc,
+    Unknown,
+}
+
+/// Does `name` contain the exact product token `GB10` (or a non-digit
+/// suffix such as `GB10B`), without matching `GB100` / `GB102` / `GB10x`
+/// where `x` is a digit?
+pub fn full_name_is_gb10_token(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| token.eq_ignore_ascii_case("GB10"))
+}
+
+fn pci_ids_match_gb10(device_id: u32, subsystem_id: u32) -> bool {
+    // NVAPI packs vendor in the low half and device/function in the high
+    // half: GB10 is 10de:2e12 with subsystem 10de:21ec. Accept either
+    // endian packing to stay robust across shims.
+    let dev_matches = device_id == 0x2E12_10DE
+        || device_id == 0x10DE_2E12
+        || (device_id & 0xFFFF) == 0x2E12
+        || (device_id >> 16) == 0x2E12;
+    let sub_matches = subsystem_id == 0x21EC_10DE
+        || subsystem_id == 0x10DE_21EC
+        || ((subsystem_id & 0xFFFF) == 0x10DE && (subsystem_id >> 16) == 0x21EC)
+        || ((subsystem_id & 0xFFFF) == 0x21EC && (subsystem_id >> 16) == 0x10DE);
+    dev_matches || sub_matches
+}
+
+/// Pure identity classifier for tests and [`PhysicalGpu::gb10_soc_identity`].
+/// Any single positive signal (short `GB20B`, full `GB10` token, PCI
+/// `10de:2e12`/`10de:21ec`, ArchInfo `GB200:0x0B`) marks the GPU as GB10.
+/// Otherwise an authoritative negative (non-zero PCI product != 0x2E12,
+/// non-GB200 arch, GB202 implementation 0x02, or a non-matching name) marks
+/// it NotSoc; all-absent/unknown stays Unknown for fail-closed handling.
+pub fn classify_gb10_soc_identity(
+    short_name: Option<&str>,
+    full_name: Option<&str>,
+    pci_ids: Option<(u32, u32)>,
+    arch_id: Option<u32>,
+    arch_impl: Option<u32>,
+) -> Gb10SocIdentity {
+    let short = short_name.map(str::trim).filter(|s| !s.is_empty());
+    let full = full_name.map(str::trim).filter(|s| !s.is_empty());
+
+    let short_pos = short.is_some_and(|s| s.eq_ignore_ascii_case("GB20B"));
+    let full_pos = full.is_some_and(full_name_is_gb10_token);
+    let pci_pos = pci_ids.is_some_and(|(dev, sub)| pci_ids_match_gb10(dev, sub));
+    let arch_pos = arch_id == Some(0x1B0) && arch_impl == Some(0x0B);
+    if short_pos || full_pos || pci_pos || arch_pos {
+        return Gb10SocIdentity::Soc;
+    }
+
+    let mut negative = false;
+    if let Some((device_id, subsystem_id)) = pci_ids {
+        // Only a populated product/vendor pair is authoritative; an all-zero
+        // or product-less response is treated as indeterminate.
+        let dev_product = device_id >> 16;
+        let dev_vendor = device_id & 0xFFFF;
+        let sub_product = subsystem_id >> 16;
+        let sub_vendor = subsystem_id & 0xFFFF;
+        let known = (dev_product != 0 && dev_vendor != 0) || (sub_product != 0 && sub_vendor != 0);
+        if known {
+            negative = true;
+        }
+    }
+    if let Some(id) = arch_id {
+        if id != 0 {
+            if id != 0x1B0 {
+                // Known architecture IDs that are not GB200 are authoritative
+                // negatives; truly unknown future IDs stay indeterminate so
+                // the fail-closed policy still applies.
+                if sys::gpu::ArchitectureId::try_from(id as i32).is_ok() {
+                    negative = true;
+                }
+            } else if arch_impl == Some(0x02) {
+                // GB202 (0x02) is the enumerated desktop Blackwell GB200
+                // implementation; any other non-zero impl stays Unknown so
+                // unknown GB20x/SoC parts remain fail-closed.
+                negative = true;
+            }
+        }
+    }
+    if short.is_some() || full.is_some() {
+        negative = true;
+    }
+    if negative {
+        Gb10SocIdentity::NotSoc
+    } else {
+        Gb10SocIdentity::Unknown
+    }
 }
 
 /// One decoded V2 STATUS entry plus its rail bit: (rail_bit, type,
@@ -630,29 +951,60 @@ impl PhysicalGpu {
         Ok(String::from(*buf))
     }
 
-    /// Reads the full VBIOS image via `NvAPI_GPU_GetVbiosImage` (0xFC13EE11).
-    /// Uses the V2 stamp (0x20010) with a 4 MiB buffer. On legacy drivers
-    /// (391.35) the underlying RM escape 0x0700004F succeeds where the
-    /// VFP-curve escape 0x0700004A is kernel-unimplemented, so this is the
-    /// viable path to the V/F curve on old GPUs: read the image, then parse
-    /// the BIT VoltageTable. Returns the image bytes (actual length written
-    /// by the driver, not the full buffer).
+    /// Reads the validated full VBIOS image via `NvAPI_GPU_GetVbiosImage`
+    /// (0xFC13EE11). Returns the image bytes (actual length written by the
+    /// driver) only when the PCIR/NPDS image chain, NVIDIA PCI identity and
+    /// additive checksums validate. See [`Self::vbios_image_detailed`] for
+    /// the accepted `cap` and `image_len` metadata.
+    ///
+    /// On legacy drivers (391.35) the underlying RM escape 0x0700004F
+    /// succeeds where the VFP-curve escape 0x0700004A is kernel-unimplemented,
+    /// so this is the viable path to the V/F curve on old GPUs: read the
+    /// image, then parse the BIT VoltageTable.
     pub fn vbios_image(&self) -> crate::NvapiResult<Vec<u8>> {
-        trace!("gpu.vbios_image()");
+        match self.vbios_image_detailed() {
+            Ok(img) => Ok(img.bytes),
+            Err(crate::Error::Nvapi(e)) => Err(e),
+            Err(e) => {
+                warn!("gpu.vbios_image: {e}");
+                Err(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_GetVbiosImage,
+                    Status::Error,
+                ))
+            }
+        }
+    }
+
+    /// Reads the full VBIOS image with a multi-rung buffer ladder, validates
+    /// the expansion-ROM chain and returns `cap`/`image_len` metadata.
+    ///
+    /// The kernel handler behind escape 0x0700004F enforces a size cap
+    /// (GA106: 4 MiB → `INSUFFICIENT_BUFFER` even though RM's full image is
+    /// 563,200 B) and silently truncates at the accepted cap. The descending
+    /// rung ladder therefore tries intermediate sizes (3/2.5/2 MiB, 2,048,000,
+    /// 1.5/1.25 MiB, 1 MiB, the historical 1,024,000 rung, 768/512/256/64 KiB)
+    /// and stops at the first accepted image. Every accepted image is then
+    /// validated structurally: exactly one NVIDIA (`10de`) legacy PCIR image
+    /// at offset 0, a contiguous identity-consistent PCIR/EFI/NPDS chain that
+    /// ends with a last-image flag, and additive checksum 0 on every chain
+    /// image. A driver `Ok` with `actual > cap` or an incomplete/truncated
+    /// chain is refused instead of returning partial bytes. `driver_capped`
+    /// records that a larger rung returned `INSUFFICIENT_BUFFER` before the
+    /// accepted cap; `cap`/`image_len` expose both sizes.
+    pub fn vbios_image_detailed(&self) -> crate::Result<VbiosImage> {
+        trace!("gpu.vbios_image_detailed()");
         use crate::sys::api::NvAPI_GPU_GetVbiosImage;
         use crate::sys::gpu::NV_GPU_VBIOS_IMAGE;
         use crate::sys::nvapi::NvVersion;
 
-        // Size ladder. Kernel-side handler behind escape 0x0700004F rejects
-        // oversized `size` fields with NVAPI_INSUFFICIENT_BUFFER even when
-        // the buffer exceeds the image (GA106: 4 MiB → -174 while nvflash
-        // reads 2,048,000 bytes) and silently truncates at the accepted cap
-        // (the Blackwell "core segment" observation). 1,024,000 is the
-        // known-good rung; 4 MiB stays first so any driver that accepts it
-        // gets the full image.
-        const INSUFFICIENT_CAP: usize = 1024000;
-        let mut last_err = None;
-        for cap in [4 * 1024 * 1024, INSUFFICIENT_CAP] {
+        let expected_pci = self.expected_vbios_pci_pair();
+        let requested_cap = VBIOS_IMAGE_CAP_LADDER
+            .first()
+            .copied()
+            .unwrap_or(4 * 1024 * 1024);
+        let mut saw_insufficient = false;
+        let mut last_err: Option<crate::Error> = None;
+        for &cap in VBIOS_IMAGE_CAP_LADDER {
             let mut buf = vec![0u8; cap];
             let mut image = NV_GPU_VBIOS_IMAGE {
                 // V2 stamp: handler compares the raw dword == 0x20010 (not
@@ -665,28 +1017,56 @@ impl PhysicalGpu {
             match crate::status_result(sys::Api::NvAPI_GPU_GetVbiosImage, st) {
                 Ok(()) => {
                     let actual = image.size as usize;
+                    if actual == 0 {
+                        return Err(crate::Error::InvalidVbiosImage(format!(
+                            "driver returned status Ok with zero image length at cap {cap}"
+                        )));
+                    }
                     if actual > cap {
-                        continue; // driver overfilled — guard, next rung
+                        return Err(crate::Error::InvalidVbiosImage(format!(
+                            "driver reported {actual} image bytes for a {cap}-byte buffer (refusing truncated image)"
+                        )));
                     }
                     buf.truncate(actual);
-                    return Ok(buf);
+                    let validation =
+                        validate_vbios_image_bytes(&buf, expected_pci).map_err(|msg| {
+                            crate::Error::InvalidVbiosImage(format!(
+                                "cap {cap}, image_len {actual}: {msg}"
+                            ))
+                        })?;
+                    return Ok(VbiosImage {
+                        bytes: buf,
+                        image_len: actual,
+                        cap,
+                        requested_cap,
+                        driver_capped: saw_insufficient,
+                        validation,
+                    });
                 }
-                Err(e) => {
-                    let insufficient = matches!(
-                        &e,
-                        crate::NvapiError {
-                            status: crate::Status::InsufficientBuffer,
-                            ..
-                        }
-                    );
-                    if !insufficient {
-                        return Err(e);
-                    }
-                    last_err = Some(e); // next rung
+                Err(e) if e.status == crate::Status::InsufficientBuffer => {
+                    saw_insufficient = true;
+                    last_err = Some(crate::Error::Nvapi(e));
                 }
+                Err(e) => return Err(crate::Error::Nvapi(e)),
             }
         }
-        Err(last_err.expect("ladder non-empty"))
+        Err(last_err.unwrap_or_else(|| {
+            crate::Error::InvalidVbiosImage("VBIOS image size ladder is empty".to_string())
+        }))
+    }
+
+    /// Expected PCI `(vendor, device)` pair for VBIOS identity validation, if
+    /// the driver exposes it in the standard packed `GetPCIIdentifiers` form
+    /// (`low16 = vendor`, `high16 = device`; odd word order accepted).
+    fn expected_vbios_pci_pair(&self) -> Option<(u16, u16)> {
+        let pci = self.pci_identifiers().ok()?;
+        let low = (pci.device_id & 0xFFFF) as u16;
+        let high = (pci.device_id >> 16) as u16;
+        match (low, high) {
+            (0x10DE, dev) if dev != 0 => Some((0x10DE, dev)),
+            (dev, 0x10DE) if dev != 0 => Some((0x10DE, dev)),
+            _ => None,
+        }
     }
 
     pub fn driver_model(&self) -> crate::NvapiResult<DriverModel> {
@@ -915,13 +1295,27 @@ impl PhysicalGpu {
         Ok(data.op[0].value)
     }
 
+    /// RegisterOp poison prefix check: `0xBADF****` / `0xBAD0****` are the
+    /// driver's no-sensor fault encodings (e.g. GB10 hotspot read returns
+    /// raw 0xBADF1100 — decoding its low 16 bits naively yields 17 °C).
+    pub fn register_value_is_poison(raw: u64) -> bool {
+        let v = raw as u32;
+        (v & 0xFFFF_0000) == 0xBADF_0000 || (v & 0xFFFF_0000) == 0xBAD0_0000
+    }
+
     /// Blackwell+ aggregated hotspot (register `0xAD0AA0`, 8.8 fixed point
-    /// in the low half-word). Errors on 0/255+ readings — the sentinel
-    /// values the register reports when the sensor is absent.
+    /// in the low half-word). Errors on poison (`0xBADF****` / `0xBAD0****`)
+    /// and on 0/255+ readings — the sentinel values the register reports
+    /// when the sensor is absent (live GB10 returns 0xBADF1100).
     pub fn blackwell_hotspot_register_c(&self) -> crate::Result<u32> {
         const REG_OFFSET_BLACKWELL_HOTSPOT_AGGREGATED: u32 = 0x00AD_0AA0;
         trace!("gpu.blackwell_hotspot_register_c()");
         let raw = self.read_register_u32(REG_OFFSET_BLACKWELL_HOTSPOT_AGGREGATED)?;
+        if Self::register_value_is_poison(raw) {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                (raw & 0xFFFF_FFFF) as i64,
+            )));
+        }
         let value = ((raw & 0xFFFF) / 256) as u32;
         if value == 0 || value >= u32::from(u8::MAX) {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
@@ -955,7 +1349,6 @@ impl PhysicalGpu {
     pub fn vram_chip_temps(&self, ram_type: RamType) -> crate::Result<Vec<(String, u64)>> {
         const REG_OFFSET_GDDR_CLAMSHELL: u32 = 0x0090_0200;
         const PARTITION_STRIDE: u32 = 0x4000;
-        const POISON_PREFIX: u64 = 0xBADF_0000;
         // (data base, status base) per generation: LACT's 0x9024C0 family,
         // plus the GB202 relocation for GDDR7.
         const BASE_LACT: (u32, u32) = (0x0090_24C0, 0x0090_24D0);
@@ -990,7 +1383,7 @@ impl PhysicalGpu {
                 };
 
                 // Explicit poison data
-                if status & 0xFFFF_0000 == POISON_PREFIX {
+                if Self::register_value_is_poison(status) {
                     continue;
                 }
 
@@ -1004,7 +1397,7 @@ impl PhysicalGpu {
 
                             if data == 0
                                 || data == u64::from(u32::MAX)
-                                || data & 0xFFFF_0000 == POISON_PREFIX
+                                || Self::register_value_is_poison(data)
                             {
                                 continue;
                             }
@@ -1197,35 +1590,25 @@ impl PhysicalGpu {
     }
 
     /// Legacy `NV_CLOCKS_INFO` (V1, 260-byte `0x10104` stamp) decode of the
-    /// same GetAllClocks ID. Slot semantics (RTSS/nvclock cross-ref, see the
-    /// sys-side FFI doc): `clocks[8]` = memory kHz; `clocks[30]` = core
-    /// kHz×2 with shader at full rate; when `[30]` is 0, `[0]`/`[14]` carry
-    /// core/shader directly.
+    /// same GetAllClocks ID. Struct-version audit [1]: the Linux 620 shim
+    /// treats versions 1/2/3 as V2 and writes V2 8-byte domain records into
+    /// this 260-byte buffer at +4, so decode via the V2-domain overlay first
+    /// (see [`crate::clock::effective_clocks_from_v1_bytes`]); genuine old
+    /// V1 responses fall back to the legacy `clocks[8]/[30]/[0]/[14]` slots.
     fn effective_clocks_v1(&self) -> crate::NvapiResult<crate::clock::EffectiveClocks> {
-        use crate::clock::ClockDomain;
         let mut data = clock::undocumented::NV_CLOCKS_INFO {
             version: NvVersion::new(size_of::<clock::undocumented::NV_CLOCKS_INFO>(), 1),
             ..Default::default()
         };
         let status = unsafe { sys::api::NvAPI_GPU_GetAllClocks(self.0, &mut data) };
         crate::status_result(sys::Api::NvAPI_GPU_GetAllClocks, status).map(|_| {
-            let clocks: &[u32] = &*data.clocks;
-            let mut out = crate::clock::EffectiveClocks::new();
-            if clocks[8] != 0 {
-                out.insert(ClockDomain::Memory, crate::Kilohertz(clocks[8]));
-            }
-            let (core, shader) = if clocks[30] != 0 {
-                (clocks[30] / 2, clocks[30])
-            } else {
-                (clocks[0], clocks[14])
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&data as *const clock::undocumented::NV_CLOCKS_INFO).cast::<u8>(),
+                    size_of::<clock::undocumented::NV_CLOCKS_INFO>(),
+                )
             };
-            if core != 0 {
-                out.insert(ClockDomain::Graphics, crate::Kilohertz(core));
-            }
-            if shader != 0 {
-                out.insert(ClockDomain::Processor, crate::Kilohertz(shader));
-            }
-            out
+            crate::clock::effective_clocks_from_v1_bytes(bytes)
         })
     }
 
@@ -1310,23 +1693,156 @@ impl PhysicalGpu {
 
     /// Base/boost clock pairs via GetAllClockFrequencies V3 compact (ID
     /// 0xDCB616C3, magic 0x30108 — discovered in AmpereOC). `mode` selects
-    /// the table: 1 = base, 2 = boost. slot[0] = core kHz, slot[1] = memory
-    /// kHz. Live-verified on Ada mobile (4060L: base 2175/8001 MHz, boost
-    /// 2370/8001 MHz). Returns `(core_kHz, memory_kHz)` for the mode.
+    /// the table: 1 = base, 2 = boost. Returns `(core_kHz, memory_kHz)`.
+    ///
+    /// DECODE NOTE (struct-version audit [0]): the Linux 620 shim treats
+    /// versions 1/2/3 of this ID as the 264-byte V1 domain array — 32×8B
+    /// `{present, frequency}` records at +8 with the clock type in the low
+    /// nibble of the +4 reserved/mode word. That is byte-identical to the
+    /// V3 compact 8×32B slot overlay only for slot0→domains0..3 and slot1→
+    /// domains4..7; raw `slots[k]` beyond k=1 would decode garbage domains.
+    /// We therefore decode through the public-domain overlay: slot0's first
+    /// pair is Graphics (domain 0) and slot1's first pair is Memory
+    /// (domain 4). Both layouts agree on those bytes. Live-verified 4060L:
+    /// base 2175/8001 MHz, boost 2370/8001 MHz; GB10 base 2151/boost 2418.
     pub fn base_boost_clocks(&self, mode: BaseBoostMode) -> crate::NvapiResult<(u32, u32)> {
         trace!("gpu.base_boost_clocks({mode:?})");
         let mut data =
             unsafe { std::mem::zeroed::<clock::undocumented::NV_GPU_CLOCK_INFO_V3_COMPACT>() };
         data.version = NvVersion::new(0x108, 3);
+        // V3 mode == V1 reserved low-nibble clock type: 1=base, 2=boost.
         data.mode = mode as u32;
         let status = unsafe {
             sys::api::NvAPI_GPU_GetAllClockFrequencies(self.0, ptr::from_mut(&mut data).cast())
         };
         crate::status_result(sys::Api::NvAPI_GPU_GetAllClockFrequencies, status).map(|_| {
-            let core = data.slots[0].value_kHz;
-            let mem = data.slots[1].value_kHz;
+            let core = data
+                .domain_frequency_khz(ClockDomain::Graphics.repr() as usize)
+                .unwrap_or(0);
+            let mem = data
+                .domain_frequency_khz(ClockDomain::Memory.repr() as usize)
+                .unwrap_or(0);
             (core, mem)
         })
+    }
+
+    /// Probe the accepted PowerMonitor GetInfo stamp ladder and return a
+    /// version-independent descriptor view. Accepted stamps (Linux 620):
+    /// V5 0x5C428 (50216 B), V4 0x418A8 (6312 B), V3 0x30CA8 (3240 B),
+    /// V1 0x10AA8 (2728 B), and header-only V1 0x10194 (404 B). Echoes the
+    /// requested stamp as dword0; a mismatch is skipped as incompatible.
+    fn power_monitor_info(&self) -> crate::NvapiResult<crate::power::PowerMonitorInfo> {
+        macro_rules! try_info {
+            ($ty:ty, $ver:expr) => {{
+                let mut info = <$ty>::default();
+                let ver = NvVersion::new(size_of::<$ty>(), $ver);
+                info.version = ver;
+                let status = unsafe {
+                    sys::api::NvAPI_GPU_PowerMonitorGetInfo(self.0, ptr::from_mut(&mut info).cast())
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetInfo, status)
+                    .ok()
+                    .filter(|_| info.version.data == ver.data)
+                    .map(|_| crate::power::PowerMonitorInfo::from(&info))
+            }};
+        }
+        try_info!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V4, 4)
+            .or_else(|| {
+                try_info!(
+                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V3_3240,
+                    3
+                )
+            })
+            .or_else(|| {
+                try_info!(
+                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
+                    1
+                )
+            })
+            .or_else(|| try_info!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V5, 5))
+            .or_else(|| try_info!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_404, 1))
+            .ok_or(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PowerMonitorGetInfo,
+                sys::Status::NotSupported,
+            ))
+    }
+
+    /// Newer PowerMonitor GetStatus stamp ladder returning the header-level
+    /// snapshot (echoed stamp, channel mask, and the full-GPU total mW at
+    /// +8). Accepted stamps: 0x52370 (9072 B), 0x124D8 (9432 B), 0x10F20
+    /// (3872 B), 0x1059C (1436 B), V1 0x10188 (392 B). The driver requires
+    /// the requested mask to be a subset of GetInfo's channel_mask (0x7f78
+    /// on GB10; anything else -> RM 0x2080A613 status 0x3B). On GB10 the
+    /// full mask returns 18623/18754 mW on the newer stamps (matching
+    /// nvidia-smi) while V1 reports 0 at +8 — per-channel extraction stays
+    /// on the per-bit V1 path in [`Self::power_rails`].
+    pub fn power_monitor_status(
+        &self,
+    ) -> crate::NvapiResult<crate::power::PowerMonitorStatusSnapshot> {
+        trace!("gpu.power_monitor_status()");
+        use power::undocumented::NV_GPU_POWER_MONITOR_STATUS_ACCEPTED_STAMPS;
+        let info = self.power_monitor_info()?;
+        let requested = info.channel_mask;
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PowerMonitorGetStatus,
+            sys::Status::NotSupported,
+        );
+        for stamp in NV_GPU_POWER_MONITOR_STATUS_ACCEPTED_STAMPS {
+            let size = (stamp & 0xFFFF) as usize;
+            if size < 16 {
+                continue;
+            }
+            let mut buf = vec![0u8; size];
+            buf[0..4].copy_from_slice(&stamp.to_ne_bytes());
+            buf[4..8].copy_from_slice(&requested.to_ne_bytes());
+            let status = unsafe {
+                sys::api::NvAPI_GPU_PowerMonitorGetStatus(self.0, buf.as_mut_ptr().cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetStatus, status) {
+                Ok(()) => {
+                    let echo = read_u32(&buf, 0);
+                    let mask = read_u32(&buf, 4);
+                    if echo != stamp {
+                        trace!("power_monitor_status: stamp {stamp:#x} echoed {echo:#x}");
+                        last = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_PowerMonitorGetStatus,
+                            sys::Status::IncompatibleStructVersion,
+                        );
+                        continue;
+                    }
+                    // Reject a mask echo outside the requested channel set:
+                    // the RM rule is requested ⊆ channel_mask; the output
+                    // should stay within the requested subset.
+                    if mask & !requested != 0 {
+                        trace!(
+                            "power_monitor_status: mask {mask:#x} outside requested {requested:#x}"
+                        );
+                        continue;
+                    }
+                    let total = read_u32(&buf, 8);
+                    let total_mw =
+                        (stamp != 0x10188 && total != 0 && !power_limit_raw_is_sentinel(total))
+                            .then_some(total);
+                    return Ok(crate::power::PowerMonitorStatusSnapshot {
+                        stamp,
+                        channel_mask: mask,
+                        total_mw,
+                        raw: buf,
+                    });
+                }
+                Err(e) => {
+                    last = e;
+                    trace!("power_monitor_status: stamp {stamp:#x} failed: {last}");
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Full-GPU power total (mW) from the newest accepted PowerMonitor
+    /// GetStatus stamp (matches nvidia-smi on GB10: 18623/18754 mW).
+    pub fn power_monitor_total_mw(&self) -> crate::NvapiResult<Option<u32>> {
+        Ok(self.power_monitor_status()?.total_mw)
     }
 
     /// Per-channel / per-rail power via PowerMonitor v4 GetInfo + v1 GetStatus
@@ -1340,47 +1856,13 @@ impl PhysicalGpu {
     /// supporting PowerMonitor — returns an error otherwise.
     pub fn power_monitor_v4(&self) -> crate::NvapiResult<crate::power::PowerMonitor> {
         trace!("gpu.power_monitor_v4()");
-        // GetInfo: try the richest layout first, fall back to smaller ones so
-        // older drivers that reject v4 still yield descriptors. v4|6312,
-        // v3|3240, v1|2728 share an identical header + descriptor-offset
-        // format (differ only in type=5 VF-LUT truncation), so the reader
-        // works on whichever succeeds. Each arm stamps its version magic and,
-        // on Ok, builds a version-independent PowerMonitorInfo.
-        macro_rules! try_getinfo {
-            ($ty:ty, $ver:expr) => {{
-                let mut info = <$ty>::default();
-                info.version = NvVersion::new(size_of::<$ty>(), $ver);
-                let status = unsafe {
-                    sys::api::NvAPI_GPU_PowerMonitorGetInfo(self.0, ptr::from_mut(&mut info).cast())
-                };
-                if crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetInfo, status).is_ok() {
-                    Some(crate::power::PowerMonitorInfo::from(&info))
-                } else {
-                    None
-                }
-            }};
-        }
-        let info = try_getinfo!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V4, 4)
-            .or_else(|| {
-                try_getinfo!(
-                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V3_3240,
-                    3
-                )
-            })
-            .or_else(|| {
-                try_getinfo!(
-                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
-                    1
-                )
-            })
-            .ok_or(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_PowerMonitorGetInfo,
-                sys::Status::NotSupported,
-            ))?;
+        let info = self.power_monitor_info()?;
 
         // GetStatus v1|392: the driver only fills channels whose bits are set
         // in the INPUT channel_mask at +0x04. Default (zero) fills only ch0;
         // pass GetInfo's full mask so every present channel is populated.
+        // Newer stamps are exposed separately via `power_monitor_status()`
+        // (full-mask total; per-bit V1 remains the per-channel extractor).
         let mut status_buf = [0u8; 392];
         // +0x00 version = (1<<16)|392, +0x04 channel_mask = GetInfo's mask.
         status_buf[0..4].copy_from_slice(&(NvVersion::new(392, 1).data).to_le_bytes());
@@ -1404,43 +1886,12 @@ impl PhysicalGpu {
     /// [`crate::power::PowerRails`] for the layout caveat.
     pub fn power_rails(&self) -> crate::NvapiResult<crate::power::PowerRails> {
         trace!("gpu.power_rails()");
-        // GetInfo (v4 -> v3 -> v1|2728 fallback) for the descriptor table +
-        // channel_mask. The descriptors tell us each channel's pwr_rail
-        // identity — we label each reading by that, NOT by a hardcoded GetStatus
-        // offset (offsets are channel-order-dependent and differ per GPU:
-        // e.g. +0x44 is InputTotalBoard on a 4060 laptop but InputPex12v1 / PCIe
-        // slot on a desktop Turing).
-        macro_rules! try_getinfo {
-            ($ty:ty, $ver:expr) => {{
-                let mut info = <$ty>::default();
-                info.version = NvVersion::new(size_of::<$ty>(), $ver);
-                let status = unsafe {
-                    sys::api::NvAPI_GPU_PowerMonitorGetInfo(self.0, ptr::from_mut(&mut info).cast())
-                };
-                if crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetInfo, status).is_ok() {
-                    Some(crate::power::PowerMonitorInfo::from(&info))
-                } else {
-                    None
-                }
-            }};
-        }
-        let info = try_getinfo!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V4, 4)
-            .or_else(|| {
-                try_getinfo!(
-                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V3_3240,
-                    3
-                )
-            })
-            .or_else(|| {
-                try_getinfo!(
-                    power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
-                    1
-                )
-            })
-            .ok_or(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_PowerMonitorGetInfo,
-                sys::Status::NotSupported,
-            ))?;
+        // GetInfo stamp ladder (V5 -> V4 -> V3 -> V1_2728 -> V1_404) for the
+        // descriptor table + channel_mask. The descriptors tell us each
+        // channel's pwr_rail identity — we label each reading by that, NOT by
+        // a hardcoded GetStatus offset (offsets are channel-order-dependent
+        // and differ per GPU).
+        let info = self.power_monitor_info()?;
 
         // channel_bit -> (pwr_rail, channel_type) from the descriptors.
         let rail_map = crate::power::descriptor_rail_map(&info);
@@ -1501,6 +1952,19 @@ impl PhysicalGpu {
         // resolved type=8 channel from leaking into every other channel's
         // candidate pool). Values are computed AFTER ownership settles.
         Ok(crate::power::disambiguate_power_rails(&rail_map, &per_bit))
+    }
+
+    /// Per-rail power plus the full-GPU total from the newest accepted
+    /// PowerMonitor GetStatus stamp (nvidia-smi cross-check: 18623/18754 mW
+    /// on GB10). Ambiguous rails carry `pwr_mw == 0` (see `Confidence`), so
+    /// summing `contributes_to_total()` readings stays consistent with the
+    /// reported total.
+    pub fn power_rails_with_total(
+        &self,
+    ) -> crate::NvapiResult<(crate::power::PowerRails, Option<u32>)> {
+        let rails = self.power_rails()?;
+        let total = self.power_monitor_status().ok().and_then(|s| s.total_mw);
+        Ok((rails, total))
     }
 
     pub fn current_pstate(&self) -> crate::Result<PState> {
@@ -1584,7 +2048,9 @@ impl PhysicalGpu {
                 version: NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES_INFO>(), ver),
                 ..Default::default()
             };
-            let status = unsafe { sys::api::NvAPI_GPU_GetPstatesInfoEx(self.0, 0u32, &mut raw) };
+            // Linux handler 0x1c200 expects (h, pInfo*, flags): pointer in
+            // x1, flags in w2. The old (h, flags, pInfo) order returned -5.
+            let status = unsafe { sys::api::NvAPI_GPU_GetPstatesInfoEx(self.0, &mut raw, 0u32) };
             crate::status_result(sys::Api::NvAPI_GPU_GetPstatesInfoEx, status).map(|_| raw)
         };
         let data = match call(3) {
@@ -1638,7 +2104,45 @@ impl PhysicalGpu {
         info.numPstates = map.len() as _;
         info.numClocks = map.iter().map(|v| v.1.1).max().unwrap_or(0) as _;
 
-        unsafe { nvcall!(NvAPI_GPU_SetPstates20(self.0, &info)) }
+        // Write stamp ladder: default V2(3) 0x31CF8 -> V2(2) 0x21CF8 ->
+        // V1(1) 0x11C94, mirroring the GET ladder. Retry only on
+        // IncompatibleStructVersion (-9); any other status is final.
+        let mut last_status = 0;
+        for ver in [3u16, 2] {
+            info.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO>(), ver);
+            let st =
+                unsafe { sys::api::NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&info).cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    trace!("gpu.set_pstates(): stamp ver{ver} rejected (-9), trying older tier");
+                    last_status = e.status.raw();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // V1 (7316 B, 0x11C94) has no over-voltage array; same pstate and
+        // clock records. Build from the prepared V2 fields.
+        let mut v1 = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>() };
+        v1.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>(), 1);
+        v1.bIsEditable = info.bIsEditable;
+        v1.numPstates = info.numPstates;
+        v1.numClocks = info.numClocks;
+        v1.numBaseVoltages = info.numBaseVoltages;
+        for (dst, src) in v1.pstates.iter_mut().zip(info.pstates.iter()) {
+            *dst = *src;
+        }
+        let st = unsafe { sys::api::NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&v1).cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st).map_err(|e| {
+            if e.status == Status::IncompatibleStructVersion && last_status != 0 {
+                crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_SetPstates20,
+                    Status::IncompatibleStructVersion,
+                )
+            } else {
+                e
+            }
+        })
     }
 
     /// `enable`: 1 unlocks overclocked-pstate range (50-series: extended memory OC
@@ -1743,19 +2247,53 @@ impl PhysicalGpu {
         _memory: M,
     ) -> crate::Result<()> {
         trace!("gpu.set_vfp_table({:?})", info);
-        let mut data = self.vfp_table_raw(info)?;
-        data.mask = info.mask.mask;
-        for (i, delta) in clocks {
-            trace!("gpu.set_vfp_table({:?}, {:?})", i, delta);
-            data.points[i].freqDeltaKHz = delta.0 / 2;
-            data.mask.set_bit(i);
+        let updates: Vec<(usize, Kilohertz2Delta)> = clocks.collect();
+        const MAX_PUBLIC_VFP_POINTS: usize = 255;
+        // Validate every requested point BEFORE touching the driver:
+        //  * index < 255 (the points[255] array — the old code panicked on
+        //    index >= 255),
+        //  * present in the GetInfo mask,
+        //  * type == Prog. Fixed/Dyn public points are read-only on observed
+        //    parts (GB10 reports all 127 points Fixed); reject rather than
+        //    emit a fake-OK write.
+        if !updates.is_empty() {
+            let curve = self.vfp_curve(info)?;
+            let mut types: BTreeMap<usize, crate::clock::VfPointType> = BTreeMap::new();
+            for entries in curve.points.values() {
+                for (idx, entry) in entries {
+                    types.insert(*idx, entry.point_type);
+                }
+            }
+            for &(i, _) in &updates {
+                let present = i < MAX_PUBLIC_VFP_POINTS && info.mask.mask.get_bit(i);
+                let ty = types.get(&i).copied();
+                if !present || ty != Some(crate::clock::VfPointType::Prog) {
+                    trace!(
+                        "gpu.set_vfp_table: rejecting point {i}: present={present}, type={ty:?}"
+                    );
+                    return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClockClientClkVfPointsSetControl,
+                        if !present {
+                            Status::InvalidArgument
+                        } else {
+                            Status::NotSupported
+                        },
+                    )));
+                }
+            }
         }
-        /*for (i, delta) in memory {
-            data.memFilled[i] = 1;
-            data.memDeltas[i] = delta.0;
-        }*/
-
-        unsafe { nvcall!(NvAPI_GPU_ClockClientClkVfPointsSetControl(self.0, &data) => err) }
+        let mut snapshot = self.vfp_table_raw(info)?;
+        snapshot.mask = info.mask.mask;
+        let handle = self.0;
+        apply_vfp_table_checked(
+            &snapshot,
+            &updates,
+            |table| {
+                unsafe { nvcall!(NvAPI_GPU_ClockClientClkVfPointsSetControl(handle, table)) }
+                    .map_err(crate::Error::from)
+            },
+            || self.vfp_table_raw(info),
+        )
     }
 
     pub fn vfp_ranges(
@@ -1763,9 +2301,262 @@ impl PhysicalGpu {
     ) -> crate::Result<
         <clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO as RawConversion>::Target,
     > {
-        trace!("gpu.vfp_ranges()");
+        self.vfp_ranges_with_source().map(|(info, _derived)| info)
+    }
 
-        unsafe { nvcall!(NvAPI_GPU_ClockClientClkDomainsGetInfo@get(self.0) => raw) }
+    /// `vfp_ranges()` plus provenance: `.1 == true` means the driver's public
+    /// ClkDomainsGetInfo returned zero-width ranges (GB10/620 SoC), so the
+    /// ranges were derived from the public VFP curve after the private
+    /// ClkDomainsGetInfo probe was consulted. Callers can label that clearly.
+    pub fn vfp_ranges_with_source(
+        &self,
+    ) -> crate::Result<(
+        <clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_INFO as RawConversion>::Target,
+        bool,
+    )> {
+        trace!("gpu.vfp_ranges_with_source()");
+
+        // Public ClkDomainsGetInfo: the shim accepts EXACTLY the V1 stamp
+        // 0x10928 (2344 B). The private 0x57B5A5DF family is distinct.
+        let public_res: crate::Result<ClockDomainInfo> =
+            unsafe { nvcall!(NvAPI_GPU_ClockClientClkDomainsGetInfo@get(self.0) => raw) };
+        let public = public_res?;
+        let has_real_range = public
+            .domains
+            .iter()
+            .any(|d| d.range.max.0 != 0 || d.range.min.0 != 0);
+        if has_real_range {
+            return Ok((public, false));
+        }
+
+        let mut domains = public.domains;
+
+        // Fallback probe: on GB10/620 the public RM path returns the Graphics
+        // domain with rangeMax/Min 0. Query the private ClkDomainsGetInfo
+        // family and decode the modeled capacity tiers so domain/route data is
+        // still consulted before any curve-derived fallback.
+        match self.clk_domains_info_private_raw() {
+            Ok(Some((stamp, buf))) => match decode_private_clk_domains_info(stamp, &buf) {
+                Some(decoded) => {
+                    trace!(
+                        "vfp_ranges: private ClkDomainsGetInfo stamp {stamp:#x} decoded mask {:#x} ({} records)",
+                        decoded.mask,
+                        decoded.records.len()
+                    );
+                    if domains.is_empty() {
+                        for rec in &decoded.records {
+                            let Ok(domain) = ClockDomain::try_from(rec.route_id as i32) else {
+                                continue;
+                            };
+                            domains.push(crate::clock::ClockRange {
+                                domain,
+                                range: crate::types::Range {
+                                    min: Kilohertz2Delta(0),
+                                    max: Kilohertz2Delta(0),
+                                },
+                                vfp_index: crate::types::Range { min: 0, max: 254 },
+                            });
+                        }
+                    }
+                }
+                None => trace!(
+                    "vfp_ranges: private ClkDomainsGetInfo stamp {stamp:#x} layout unmodeled/invalid"
+                ),
+            },
+            Ok(None) => trace!("vfp_ranges: private ClkDomainsGetInfo rejected all tiers"),
+            Err(e) => trace!("vfp_ranges: private ClkDomainsGetInfo probe failed: {e}"),
+        }
+
+        if domains.is_empty() {
+            return Ok((ClockDomainInfo { domains }, false));
+        }
+        let derived = self.derive_vfp_ranges_from_curve(&mut domains);
+        Ok((ClockDomainInfo { domains }, derived))
+    }
+
+    /// When ClkDomainsGetInfo reports zero-width ranges, derive a usable
+    /// per-domain frequency span from the public VFP curve. This is explicitly
+    /// flagged by the caller as `derived_from_vfp` (never presented as the
+    /// driver's own delta range).
+    fn derive_vfp_ranges_from_curve(&self, domains: &mut [crate::clock::ClockRange]) -> bool {
+        let Ok(mask) = self.vfp_mask() else {
+            return false;
+        };
+        let provisional = VfpInfo {
+            domains: ClockDomainInfo {
+                domains: domains.to_vec(),
+            },
+            mask,
+        };
+        let Ok(curve) = self.vfp_curve(&provisional) else {
+            return false;
+        };
+        let mut any = false;
+        for d in domains {
+            let Some(entries) = curve.points.get(&d.domain) else {
+                continue;
+            };
+            let mut min_khz = u32::MAX;
+            let mut max_khz = 0u32;
+            for (_, e) in entries {
+                for f in [
+                    e.current.frequency.0,
+                    e.default.frequency.0,
+                    e.overclocked.frequency.0,
+                ] {
+                    if f != 0 {
+                        min_khz = min_khz.min(f);
+                        max_khz = max_khz.max(f);
+                    }
+                }
+            }
+            if max_khz > 0 && min_khz <= max_khz {
+                // ClockRange stores Kilohertz2Delta; *2 round-trips to kHz
+                // in the public KilohertzDelta view.
+                d.range = crate::types::Range {
+                    min: Kilohertz2Delta((min_khz as i32).saturating_mul(2)),
+                    max: Kilohertz2Delta((max_khz as i32).saturating_mul(2)),
+                };
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Private ClkDomainsGetInfo (0x57B5A5DF) probe across the accepted
+    /// stamp ladder {0x109D8, 0x21624, 0x34128, 0x486AC, 0x506AC, 0x70700}.
+    /// The four modeled capacity tiers are decoded by
+    /// `decode_private_clk_domains_info`; the two hidden tiers
+    /// (0x506AC/0x70700) are returned raw with their accepted stamp and must
+    /// not be field-decoded until a layout is pinned. Returns `Ok(None)` when
+    /// all tiers answer IncompatibleStructVersion; other errors propagate.
+    ///
+    /// Each tier gets its own safe caller-buffer capacity (see
+    /// [`clk_domains_info_private_tier_buf_len`]): the hidden 0x506AC/0x70700
+    /// stamps declare a small low-16 size field but the shim handler writes
+    /// bit-indexed 0x830-byte records (copy-out reaches ~0x106AC; the 0x70700
+    /// direct-write type-0x10 tail can reach 0x1079C), so allocating
+    /// `max(stamp & 0xFFFF)` would be a buffer overflow on a full mask.
+    pub fn clk_domains_info_private_raw(&self) -> crate::Result<Option<(u32, Vec<u8>)>> {
+        trace!("gpu.clk_domains_info_private_raw()");
+        use clock::undocumented::CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS;
+        let mut last = Status::IncompatibleStructVersion;
+        for stamp in CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS {
+            let Some(buf_len) = clk_domains_info_private_tier_buf_len(stamp) else {
+                trace!(
+                    "clk_domains_info_private_raw: no safe buffer geometry for stamp {stamp:#x}; skipping"
+                );
+                continue;
+            };
+            let mut buf = vec![0u8; buf_len];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            let st = unsafe {
+                sys::api::NvAPI_GPU_ClockClkDomainsGetInfo(self.0, buf.as_mut_ptr().cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetInfo, st) {
+                Ok(()) => {
+                    let echo = read_u32(&buf, 0);
+                    if echo == stamp {
+                        return Ok(Some((stamp, buf)));
+                    }
+                    trace!("clk_domains_info_private_raw: stamp {stamp:#x} echoed {echo:#x}");
+                    last = Status::IncompatibleStructVersion;
+                }
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    last = e.status;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        trace!("gpu.clk_domains_info_private_raw(): all tiers rejected ({last:?})");
+        Ok(None)
+    }
+
+    /// Seed + GET the PerfClientLimits status table with the V2 0x2030C ->
+    /// V1 0x1030C stamp ladder. Both rungs are 780 B with identical 24-byte
+    /// entries and echo their stamp; V3 0x3030C is rejected (-9). Retry only
+    /// on IncompatibleStructVersion (or an echo mismatch), validating the
+    /// echoed stamp dword before accepting the table.
+    fn perf_client_limits_get_seeded(
+        &self,
+        seed: &clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS,
+    ) -> crate::NvapiResult<clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS> {
+        use clock::undocumented::{
+            NV_GPU_PERF_CLIENT_LIMITS_V1_MAGIC, NV_GPU_PERF_CLIENT_LIMITS_V2_MAGIC,
+        };
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfClientLimitsGetStatus,
+            crate::Status::IncompatibleStructVersion,
+        );
+        for stamp in [
+            NV_GPU_PERF_CLIENT_LIMITS_V2_MAGIC,
+            NV_GPU_PERF_CLIENT_LIMITS_V1_MAGIC,
+        ] {
+            let mut data = *seed;
+            data.version = NvVersion { data: stamp };
+            let st = unsafe {
+                sys::api::NvAPI_GPU_PerfClientLimitsGetStatus(
+                    self.0,
+                    ptr::from_mut(&mut data).cast(),
+                )
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_PerfClientLimitsGetStatus, st) {
+                Ok(()) => {
+                    if data.version.data == stamp {
+                        return Ok(data);
+                    }
+                    trace!(
+                        "perf_client_limits_get_seeded: stamp {stamp:#x} echoed {:#x}",
+                        data.version.data
+                    );
+                    last = crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_PerfClientLimitsGetStatus,
+                        crate::Status::IncompatibleStructVersion,
+                    );
+                }
+                Err(e) if e.status == crate::Status::IncompatibleStructVersion => {
+                    trace!(
+                        "perf_client_limits_get_seeded: stamp {stamp:#x} rejected (-9); trying V1"
+                    );
+                    last = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    /// SET the PerfClientLimits table, retrying the V1 0x1030C stamp on -9.
+    fn perf_client_limits_set(
+        &self,
+        data: &clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS,
+    ) -> crate::NvapiResult<()> {
+        use clock::undocumented::{
+            NV_GPU_PERF_CLIENT_LIMITS_V1_MAGIC, NV_GPU_PERF_CLIENT_LIMITS_V2_MAGIC,
+        };
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfClientLimitsSetStatus,
+            crate::Status::IncompatibleStructVersion,
+        );
+        for stamp in [
+            NV_GPU_PERF_CLIENT_LIMITS_V2_MAGIC,
+            NV_GPU_PERF_CLIENT_LIMITS_V1_MAGIC,
+        ] {
+            let mut req = *data;
+            req.version = NvVersion { data: stamp };
+            let st = unsafe {
+                sys::api::NvAPI_GPU_PerfClientLimitsSetStatus(self.0, ptr::from_ref(&req).cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_PerfClientLimitsSetStatus, st) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.status == crate::Status::IncompatibleStructVersion => {
+                    trace!("perf_client_limits_set: stamp {stamp:#x} rejected (-9); trying V1");
+                    last = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     pub fn vfp_locks<I: IntoIterator<Item = crate::clock::PerfLimitId>>(
@@ -1774,13 +2565,13 @@ impl PhysicalGpu {
     ) -> crate::Result<<clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS as RawConversion>::Target>
     {
         trace!("gpu.vfp_locks()");
-        let mut status = clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS::default();
-        for (limit, entry) in limits.into_iter().zip(&mut status.entries) {
+        let mut seed = clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS::default();
+        for (limit, entry) in limits.into_iter().zip(&mut seed.entries) {
             entry.id = limit.into();
-            status.count += 1;
+            seed.count += 1;
         }
-
-        unsafe { nvcall!(NvAPI_GPU_PerfClientLimitsGetStatus@get{status}(self.0) => raw) }
+        let status = self.perf_client_limits_get_seeded(&seed)?;
+        status.convert_raw().map_err(Into::into)
     }
 
     pub fn set_vfp_locks<I: IntoIterator<Item = crate::clock::ClockLockEntry>>(
@@ -1819,7 +2610,7 @@ impl PhysicalGpu {
             entry.clock_id = lock.clock.into();
         }
 
-        unsafe { nvcall!(NvAPI_GPU_PerfClientLimitsSetStatus(self.0, &data)) }
+        self.perf_client_limits_set(&data)
     }
 
     pub fn vfp_curve(&self, info: &VfpInfo) -> crate::Result<crate::clock::VfpCurve> {
@@ -1867,6 +2658,14 @@ impl PhysicalGpu {
         }
     }
 
+    /// Best-effort public VFP curve read used only to cross-check/derive
+    /// private Blackwell sparse defaults (never fatal — None when the public
+    /// family is absent or fails).
+    fn public_vfp_curve_for_defaults(&self) -> Option<crate::clock::VfpCurve> {
+        let info = self.vfp_info().ok()?;
+        self.vfp_curve(&info).ok()
+    }
+
     pub fn core_voltage(
         &self,
     ) -> crate::Result<
@@ -1902,13 +2701,76 @@ impl PhysicalGpu {
     /// on RTX 5060 Ti / 621.01 (mVolt+ "Write Voltage Boost percentage"
     /// uses the same 40B/0x10028 shape).
     pub fn set_core_voltage_boost(&self, value: Percentage) -> crate::NvapiResult<()> {
-        trace!("gpu.set_core_voltage_boost({:?})", value);
+        self.set_core_voltage_boost_checked(value)
+            .map_err(|e| match e {
+                crate::Error::Nvapi(ne) => ne,
+                other => {
+                    warn!("set_core_voltage_boost: {other}");
+                    crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClientVoltRailsSetControl,
+                        Status::Error,
+                    )
+                }
+            })
+    }
+
+    /// Checked ClientVoltRails boost write (F13/F120):
+    ///  * reject percent > 100 BEFORE constructing the struct (the public
+    ///    `Percentage` tuple lets CLI callers bypass `from_raw`);
+    ///  * on Blackwell/GB (50-series + GB10) refuse any non-zero boost until
+    ///    the documented stock-VBIOS-wall red line (wall guard + idle-power
+    ///    watchdog + auto rollback) exists — 0 (reset) stays allowed;
+    ///  * capture the previous value, SET, then read back and verify the
+    ///    retained percentage; on mismatch restore the previous boost and
+    ///    report `RetainMismatch` (a restore failure is propagated as
+    ///    `RollbackFailed`, never swallowed). A readback error is surfaced
+    ///    (the write's retention is unverified).
+    pub fn set_core_voltage_boost_checked(&self, value: Percentage) -> crate::Result<()> {
+        trace!("gpu.set_core_voltage_boost_checked({:?})", value);
+        use crate::sys::api::NvAPI_GPU_ClientVoltRailsSetControl;
+        if value.0 > 100 {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                value.0 as i64,
+            )));
+        }
+        if value.0 != 0 && self.is_blackwell_vf_layout() {
+            warn!(
+                "set_core_voltage_boost: refusing nonzero boost {}% on Blackwell/GB — stock-VBIOS-wall red line guard (F120) not implemented",
+                value.0
+            );
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientVoltRailsSetControl,
+                Status::NotSupported,
+            )));
+        }
+        let previous = self.core_voltage_boost().ok();
         let data = power::undocumented::NV_GPU_CLIENT_VOLT_RAILS_CONTROL {
             percent: value.0,
             ..Default::default()
         };
-
-        unsafe { nvcall!(NvAPI_GPU_ClientVoltRailsSetControl(self.0, &data)) }
+        let st = unsafe { NvAPI_GPU_ClientVoltRailsSetControl(self.0, &data) };
+        crate::status_result(sys::Api::NvAPI_GPU_ClientVoltRailsSetControl, st)?;
+        let retained = self.core_voltage_boost()?;
+        if retained.0 == value.0 {
+            return Ok(());
+        }
+        if let Some(prev) = previous {
+            let restore = power::undocumented::NV_GPU_CLIENT_VOLT_RAILS_CONTROL {
+                percent: prev.0,
+                ..Default::default()
+            };
+            let rst = unsafe { NvAPI_GPU_ClientVoltRailsSetControl(self.0, &restore) };
+            if let Err(e) = crate::status_result(sys::Api::NvAPI_GPU_ClientVoltRailsSetControl, rst)
+            {
+                warn!("set_core_voltage_boost: restore to {}% failed: {e}", prev.0);
+                return Err(rollback_failed(crate::Error::from(e)));
+            }
+        }
+        Err(crate::Error::RetainMismatch {
+            what: "ClientVoltRails boost percent",
+            wrote: value.0 as i32,
+            retained: retained.0 as i32,
+        })
     }
 
     /// Read-only walk of the private VoltRails family (the "melonVolt path" —
@@ -1930,37 +2792,88 @@ impl PhysicalGpu {
     /// confirming the entry is actually populated (R391/Fermi accepts V1
     /// too but fills an all-zero table → keep NotSupported there).
     /// Returns (info, legacy_v1).
-    fn volt_rails_info(
-        &self,
-    ) -> crate::Result<(power::undocumented::NV_GPU_VOLT_RAILS_INFO, bool)> {
+    fn volt_rails_info(&self) -> crate::Result<VoltRailsInfoRaw> {
         use crate::sys::api::NvAPI_GPU_VoltVoltRailsGetInfo;
-        use power::undocumented::NV_GPU_VOLT_RAILS_INFO;
-        let mut info = NV_GPU_VOLT_RAILS_INFO::default();
-        let st = unsafe { NvAPI_GPU_VoltVoltRailsGetInfo(self.0, ptr::from_mut(&mut info).cast()) };
-        if let Err(ne) = crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo, st) {
-            if ne.status != crate::Status::IncompatibleStructVersion {
-                return Err(crate::Error::from(ne));
-            }
-            info.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_INFO::MAGIC_V1);
-            let st2 =
-                unsafe { NvAPI_GPU_VoltVoltRailsGetInfo(self.0, ptr::from_mut(&mut info).cast()) };
-            crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo, st2)
-                .map_err(crate::Error::from)?;
-            if info.rail_mask == 0 {
-                if info.rail_type(0).unwrap_or(0) == 0 {
-                    // R391/Fermi accepts V1 but has no rail subsystem —
-                    // same NotSupported the pre-fallback code surfaced.
-                    return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                        sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo,
-                        crate::Status::NotSupported,
-                    )));
+        use power::undocumented::{
+            NV_GPU_VOLT_RAILS_INFO, NV_GPU_VOLT_RAILS_INFO_V1_SIZE,
+            NV_GPU_VOLT_RAILS_INFO_V3_MAGIC, NV_GPU_VOLT_RAILS_INFO_V3_SIZE,
+        };
+        let v2_stamp = <NV_GPU_VOLT_RAILS_INFO as sys::nvapi::StructVersion>::NVAPI_VERSION.data;
+        let tiers = [
+            (
+                NV_GPU_VOLT_RAILS_INFO_V3_MAGIC,
+                NV_GPU_VOLT_RAILS_INFO_V3_SIZE,
+                RailDescriptorLayout::V3Stride204,
+            ),
+            (
+                v2_stamp,
+                size_of::<NV_GPU_VOLT_RAILS_INFO>(),
+                RailDescriptorLayout::V2Stride192,
+            ),
+            (
+                NV_GPU_VOLT_RAILS_INFO::MAGIC_V1,
+                NV_GPU_VOLT_RAILS_INFO_V1_SIZE,
+                RailDescriptorLayout::V1Dense84,
+            ),
+        ];
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo,
+            Status::IncompatibleStructVersion,
+        );
+        for (stamp, size, layout) in tiers {
+            let mut buf = vec![0u8; size];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            let st = unsafe { NvAPI_GPU_VoltVoltRailsGetInfo(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) != stamp {
+                        last = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo,
+                            Status::IncompatibleStructVersion,
+                        );
+                        continue;
+                    }
+                    let mut rail_mask = read_u32(&buf, 4);
+                    if layout == RailDescriptorLayout::V1Dense84 && rail_mask == 0 {
+                        // R391/Fermi accepts V1 but fills an all-zero table —
+                        // surface NotSupported like the old fallback did. A
+                        // populated single dense rail gets synthesized bit 0.
+                        if buf
+                            .get(0x4c..0x50)
+                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                            == Some(0)
+                        {
+                            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                                sys::Api::NvAPI_GPU_VoltVoltRailsGetInfo,
+                                Status::NotSupported,
+                            )));
+                        }
+                        rail_mask = 1;
+                    }
+                    // Validate the header count/class field lightly: a zero
+                    // mask with all-zero V2/V3 buffer is still returned (the
+                    // caller handles empty rails); echo is the gate.
+                    return Ok(VoltRailsInfoRaw {
+                        layout,
+                        buf,
+                        rail_mask,
+                    });
                 }
-                info.rail_mask = 1;
+                Err(e)
+                    if matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::DataNotFound
+                    ) =>
+                {
+                    trace!("volt_rails_info: stamp {stamp:#x} rejected ({e:?}); trying older tier");
+                    last = e;
+                }
+                Err(e) => return Err(e.into()),
             }
-            Ok((info, true))
-        } else {
-            Ok((info, false))
         }
+        Err(last.into())
     }
 
     /// Enumerate the melonVolt voltage domains ("VRM devices") —
@@ -1982,20 +2895,44 @@ impl PhysicalGpu {
         };
         let st = unsafe { sys::api::NvAPI_GPU_VoltVoltDevicesGetInfo(self.0, &mut info) };
         crate::status_result(sys::Api::NvAPI_GPU_VoltVoltDevicesGetInfo, st)?;
+        if info.version.data != power::undocumented::NV_GPU_VOLT_DEVICES_INFO_V1_MAGIC {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_VoltVoltDevicesGetInfo,
+                Status::IncompatibleStructVersion,
+            ));
+        }
+        // V15 0x7A118 is rejected -9 by Linux 620 (documented constant only,
+        // never sent). Fetch the rail mask (best effort) so rail_index can be
+        // validated against it (golden: GB10 rail_index 4/18/5/19 are outside
+        // rail_mask 0x3 — those are monitor entries decoded as rails before).
+        let rail_mask = self.volt_rails_info().ok().map(|i| i.rail_mask);
         let mut out = Vec::new();
         for k in 0..32u32 {
             if info.present_mask & (1 << k) == 0 {
                 continue;
             }
             let e = &info.devices[k as usize];
+            let id = e[17];
+            // Live GB10: id low byte = 1 (voltage rail) / 3 (monitor);
+            // dword 18 is 300000/400000 (min µV), NOT the type dword the old
+            // handler doc claimed. dword 23 is rail_index (live 4/18/5/19).
+            let device_type = id & 0xFF;
+            let domain = (id >> 16) & 0xFF;
+            let rail_index = e[23];
+            let rail_index_valid = device_type == 1
+                && rail_index < 32
+                && rail_mask.is_none_or(|m| m & (1 << rail_index) != 0);
             out.push(VoltDevice {
                 index: k,
-                id: e[17],
+                id,
                 min_uV: e[21],
                 step_uV: e[20],
                 max_uV: e[19],
                 default_uV: e[22],
-                rail_index: e[23],
+                rail_index,
+                device_type,
+                domain,
+                rail_index_valid,
             });
         }
         Ok(out)
@@ -2058,45 +2995,99 @@ impl PhysicalGpu {
         use crate::sys::api::{
             NvAPI_GPU_VoltVoltRailsGetControl, NvAPI_GPU_VoltVoltRailsGetStatus,
         };
-        use power::undocumented::{NV_GPU_VOLT_RAILS_CONTROL, NV_GPU_VOLT_RAILS_STATUS_V1};
+        use power::undocumented::{
+            NV_GPU_VOLT_RAILS_CONTROL, NV_GPU_VOLT_RAILS_STATUS_V1, NV_GPU_VOLT_RAILS_STATUS_V2,
+        };
 
-        let (info, legacy_v1) = self.volt_rails_info()?;
+        let info = self.volt_rails_info()?;
 
         let mut control = NV_GPU_VOLT_RAILS_CONTROL::default();
-        control.seed_from_info(&info);
-        if legacy_v1 {
+        info.seed_entries(&mut control.rail_mask, &mut control.rest);
+        if info.layout == RailDescriptorLayout::V1Dense84 {
             control.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
         }
         let st = unsafe {
             NvAPI_GPU_VoltVoltRailsGetControl(self.0, ptr::from_mut(&mut control).cast())
         };
-        crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st)
-            .map_err(crate::Error::from)?;
+        match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st) {
+            Ok(()) => {}
+            Err(e)
+                if e.status == Status::IncompatibleStructVersion
+                    && info.layout != RailDescriptorLayout::V1Dense84 =>
+            {
+                trace!("volt_rails: control V2 rejected (-9); retrying V1 stamp");
+                control.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
+                let st = unsafe {
+                    NvAPI_GPU_VoltVoltRailsGetControl(self.0, ptr::from_mut(&mut control).cast())
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
 
-        // GetStatus requires the V1 stamp (0x10AC8) — best-effort: a driver
-        // without it still yields the control object.
-        let mut status = NV_GPU_VOLT_RAILS_STATUS_V1::default();
-        status.seed_from_info(&info);
-        let st =
-            unsafe { NvAPI_GPU_VoltVoltRailsGetStatus(self.0, ptr::from_mut(&mut status).cast()) };
-        let status_entries =
+        // STATUS: the V2 0x21620 nine-slot form is only order-stable on the
+        // R610.74-equivalent layout. Live 582.41 (P100) ACCEPTS the V2 stamp
+        // but returns a permuted payload whose type dword reads a voltage
+        // (sys src/gpu/power.rs NV_GPU_VOLT_RAILS_STATUS_V2 note). Decode
+        // with a plausibility gate and fall back to V1 0x10AC8 whenever the
+        // V2 answer looks permuted/invalid. Only when both fail do we
+        // degrade to a control-only snapshot (warn).
+        let mut status_entries: Vec<VoltRailEntry> = Vec::new();
+        let mut v2 = NV_GPU_VOLT_RAILS_STATUS_V2 {
+            version: <NV_GPU_VOLT_RAILS_STATUS_V2 as sys::nvapi::StructVersion>::NVAPI_VERSION,
+            rail_mask: info.rail_mask,
+            ..Default::default()
+        };
+        let st = unsafe { NvAPI_GPU_VoltVoltRailsGetStatus(self.0, ptr::from_mut(&mut v2).cast()) };
+        let v2_status_ok =
             match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetStatus, st) {
-                Ok(()) => status
-                    .entries_with_extra()
-                    .map(VoltRailEntry::from_status_raw)
-                    .collect(),
-                Err(e) => {
-                    warn!("VoltVoltRailsGetStatus failed ({e:?}); returning control-only snapshot");
-                    Vec::new()
+                Ok(()) => {
+                    v2.version.data
+                        == <NV_GPU_VOLT_RAILS_STATUS_V2 as sys::nvapi::StructVersion>::NVAPI_VERSION
+                            .data
                 }
+                Err(_) => false,
             };
+        if v2_status_ok {
+            match decode_volt_rails_status_v2(&v2, info.rail_mask) {
+                Some(entries) => status_entries = entries,
+                None => trace!(
+                    "volt_rails: V2 status accepted but failed plausibility/order validation (build-dependent permutation); falling back to V1 status"
+                ),
+            }
+        }
+        if status_entries.is_empty() {
+            let mut status = NV_GPU_VOLT_RAILS_STATUS_V1::default();
+            info.seed_entries(&mut status.rail_mask, &mut status.rest);
+            if info.layout == RailDescriptorLayout::V1Dense84 {
+                status.version =
+                    NvVersion::with_version(power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V1_MAGIC);
+            }
+            let st = unsafe {
+                NvAPI_GPU_VoltVoltRailsGetStatus(self.0, ptr::from_mut(&mut status).cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetStatus, st) {
+                Ok(()) => {
+                    status_entries = status
+                        .entries_with_extra()
+                        .map(VoltRailEntry::from_status_raw)
+                        .collect();
+                }
+                Err(e) => {
+                    warn!(
+                        "VoltVoltRailsGetStatus V2+V1 failed ({e:?}); returning control-only snapshot"
+                    );
+                }
+            }
+        }
 
         let rail_descriptors = (0..32u32)
             .filter(|bit| info.rail_mask & (1 << bit) != 0)
             .filter_map(|bit| {
                 info.rail_entry_raw(bit).map(|raw| RailDescriptor {
                     rail_bit: bit,
-                    raw_u32: raw.to_vec(),
+                    raw_u32: raw,
+                    layout: info.layout,
                 })
             })
             .collect();
@@ -2111,20 +3102,14 @@ impl PhysicalGpu {
 
     /// Read the V2 STATUS form (stamp 0x21620, 5664 B) — the nine-slot
     /// full-fidelity view the V1 struct lossily projects. Read-only.
-    /// Returns `None` when the driver rejects the V2 stamp (pre-R391-era
-    /// or differently-wired builds). Layout/RE:
-    /// `docs/reverse-engineering/nvapi/voltrails-family-full-layout-r610.md`.
-    ///
-    /// values[0..5] mirror the V1 six (current / target wall / vbios wall /
-    /// vrm max wall / effective wall / min hold); **values[6..8] are extra
-    /// telemetry with open semantics** (RM dwords +120/+124/+128; live
-    /// 4060L: 0/625000/0). Status-only: the SET path carries six dwords, so
-    /// slots 6..8 are not writable through this family.
+    /// Returns `None` when the driver rejects the V2 stamp. The unmodeled
+    /// extra word at entry+0x6c (struct +0x10c for rail 0) is exposed by
+    /// [`Self::volt_rails_status_v2_extra_0x6c`].
     pub fn volt_rails_status_v2(&self) -> crate::Result<Vec<VoltRailsStatusV2Reading>> {
         trace!("gpu.volt_rails_status_v2()");
         use crate::sys::nvapi::StructVersion;
         use power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V2;
-        let (info, _) = self.volt_rails_info()?;
+        let info = self.volt_rails_info()?;
         let mut status = NV_GPU_VOLT_RAILS_STATUS_V2 {
             version: <NV_GPU_VOLT_RAILS_STATUS_V2 as StructVersion>::NVAPI_VERSION,
             rail_mask: info.rail_mask,
@@ -2134,6 +3119,13 @@ impl PhysicalGpu {
             sys::api::NvAPI_GPU_VoltVoltRailsGetStatus(self.0, ptr::from_mut(&mut status).cast())
         };
         crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetStatus, st)?;
+        if status.version.data != <NV_GPU_VOLT_RAILS_STATUS_V2 as StructVersion>::NVAPI_VERSION.data
+        {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_VoltVoltRailsGetStatus,
+                Status::IncompatibleStructVersion,
+            )));
+        }
         let mut out = Vec::new();
         for bit in 0..32u32 {
             if info.rail_mask & (1 << bit) == 0 {
@@ -2146,7 +3138,26 @@ impl PhysicalGpu {
         Ok(out)
     }
 
-    /// Write a value into one rail's control-entry payload (index 0, @+76) and
+    /// Extra unmodeled V2 status word at entry+0x6c (struct +0x10c for rail 0;
+    /// live GB10 = 1020000 µV mirroring the current rail).
+    pub fn volt_rails_status_v2_extra_0x6c(&self, rail_bit: u32) -> crate::Result<Option<u32>> {
+        use power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V2;
+        let info = self.volt_rails_info()?;
+        if info.rail_mask & (1 << rail_bit) == 0 {
+            return Ok(None);
+        }
+        let mut status = NV_GPU_VOLT_RAILS_STATUS_V2 {
+            version: <NV_GPU_VOLT_RAILS_STATUS_V2 as sys::nvapi::StructVersion>::NVAPI_VERSION,
+            rail_mask: info.rail_mask,
+            ..Default::default()
+        };
+        let st = unsafe {
+            sys::api::NvAPI_GPU_VoltVoltRailsGetStatus(self.0, ptr::from_mut(&mut status).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetStatus, st)?;
+        Ok(status.entry_extra_0x6c(rail_bit))
+    }
+
     /// Write a value into one rail's control-entry payload (index 0, @+76) and
     /// verify the driver retained it — the mechanism half of melonVolt's
     /// protocol (snapshot → locate → patch → SET → readback). Policy (type
@@ -2159,8 +3170,9 @@ impl PhysicalGpu {
         self.set_volt_rail_slot(rail_bit, 0, value_uV)
     }
 
-    /// Generalized [`Self::set_volt_rail_value`]: write payload **slot**
-    /// `0..6` of one rail's control entry.
+    /// Generalized [`Self::set_volt_rail_value`]: write a writable payload
+    /// **slot** (`0..3`; slots 4/5 are crash-documented and refused) of one
+    /// rail's control entry.
     ///
     /// Slot semantics — **empirically pinned on Tesla P100 / 582.41**
     /// (slot-probe: +6.25 mV perturbation per slot, status diff; mVolt+
@@ -2205,31 +3217,69 @@ impl PhysicalGpu {
         slot: usize,
         value_uV: i32,
     ) -> crate::Result<i32> {
-        if slot >= power::undocumented::ctrl_entry::VALUES_LEN {
+        // F17/F120: slots 4/5 are documented driver-crash surfaces on
+        // 4060 Laptop / 610 (a -300 write took the driver down) — refuse in
+        // the library, not just in CLI help.
+        if slot >= 4 || slot >= power::undocumented::ctrl_entry::VALUES_LEN {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
                 i64::from(slot as u32),
             )));
         }
         trace!("gpu.set_volt_rail_slot({rail_bit}, {slot}, {value_uV})");
+        // F120 minimal safe refusal: on Blackwell/GB10 the stock VBIOS wall
+        // is reported as 0 (unknown) while offset_ceiling advertises +175 mV
+        // and no idle-power watchdog/auto-rollback exists. Refuse non-zero
+        // payload writes there; zero (recovery/reset) remains allowed. The
+        // full stock-wall/--force/watchdog guard lives at the outer layers
+        // (see handoff-nvapi.md).
+        if value_uV != 0 && self.is_blackwell_vf_layout() {
+            warn!(
+                "set_volt_rail_slot: refusing non-zero offset {value_uV} uV (rail {rail_bit} slot {slot}) on Blackwell/GB — stock-VBIOS-wall red line guard (F120)"
+            );
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_VoltVoltRailsSetControl,
+                Status::NotSupported,
+            )));
+        }
+        // Bound offset magnitude on every generation; the documented 50-series
+        // ceiling is +175 mV, and no sane per-slot offset exceeds +/-1 V.
+        if value_uV.unsigned_abs() > 1_000_000 {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                value_uV as i64,
+            )));
+        }
         use crate::sys::api::{
             NvAPI_GPU_VoltVoltRailsGetControl, NvAPI_GPU_VoltVoltRailsSetControl,
         };
         use power::undocumented::{NV_GPU_VOLT_RAILS_CONTROL, ctrl_entry};
 
-        let (info, legacy_v1) = self.volt_rails_info()?;
+        let info = self.volt_rails_info()?;
 
         let dense = Self::dense_index_for(info.rail_mask, rail_bit)?;
 
         let mut control = NV_GPU_VOLT_RAILS_CONTROL::default();
-        control.seed_from_info(&info);
+        info.seed_entries(&mut control.rail_mask, &mut control.rest);
+        let legacy_v1 = info.layout == RailDescriptorLayout::V1Dense84;
         if legacy_v1 {
             control.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
         }
         let st = unsafe {
             NvAPI_GPU_VoltVoltRailsGetControl(self.0, ptr::from_mut(&mut control).cast())
         };
-        crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st)
-            .map_err(crate::Error::from)?;
+        let mut legacy_v1 = legacy_v1;
+        match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st) {
+            Ok(()) => {}
+            Err(e) if e.status == Status::IncompatibleStructVersion && !legacy_v1 => {
+                trace!("set_volt_rail_slot: control V2 rejected (-9); retrying V1 stamp");
+                control.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
+                legacy_v1 = true;
+                let st = unsafe {
+                    NvAPI_GPU_VoltVoltRailsGetControl(self.0, ptr::from_mut(&mut control).cast())
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsGetControl, st)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         // patch payload slot k (entry byte +76 + 4k, dword units relative to `rest`)
         let off = ctrl_entry::STRIDE * dense + ctrl_entry::VALUES - 8 + slot * 4;
@@ -2241,12 +3291,21 @@ impl PhysicalGpu {
 
         let st =
             unsafe { NvAPI_GPU_VoltVoltRailsSetControl(self.0, ptr::from_ref(&control).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsSetControl, st)
-            .map_err(crate::Error::from)?;
+        match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsSetControl, st) {
+            Ok(()) => {}
+            Err(e) if e.status == Status::IncompatibleStructVersion && !legacy_v1 => {
+                let mut v1 = control;
+                v1.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
+                let st =
+                    unsafe { NvAPI_GPU_VoltVoltRailsSetControl(self.0, ptr::from_ref(&v1).cast()) };
+                crate::status_result(sys::Api::NvAPI_GPU_VoltVoltRailsSetControl, st)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         // readback: fresh seeded GET, compare the same slot
         let mut verify = NV_GPU_VOLT_RAILS_CONTROL::default();
-        verify.seed_from_info(&info);
+        info.seed_entries(&mut verify.rail_mask, &mut verify.rest);
         if legacy_v1 {
             verify.version = NvVersion::with_version(NV_GPU_VOLT_RAILS_CONTROL::MAGIC_V1);
         }
@@ -2290,26 +3349,86 @@ impl PhysicalGpu {
     /// GB10 / GB20B (Grace-Blackwell SoC) — integrated GPU whose GSP/PMU
     /// halts on the counter-based ClockClient MEASURE path (RM 0x20809018;
     /// live 2026-12-14: Xid 62 "PMU halted" → NV_ERR_RESET_REQUIRED, GPU
-    /// unrecoverable until host reboot). The `GB20B` short name is the
-    /// primary marker; the `GB10` product name covers drivers that report a
-    /// different short name.
-    fn is_gb10_soc(&self) -> bool {
-        if self
-            .short_name()
-            .ok()
-            .is_some_and(|s| s.eq_ignore_ascii_case("GB20B"))
-        {
-            return true;
+    /// unrecoverable until host reboot).
+    ///
+    /// Identity detection is fail-closed and cached per GPU handle: it
+    /// combines the short name (`GB20B`), product name (exact `GB10` token,
+    /// not the `GB100`/`GB102` prefix), PCI device/subsystem (`10de:2e12` /
+    /// `10de:21ec`) and ArchInfo (`GB200` implementation `0x0B`). If all
+    /// queries fail or return unknown values, the handle is treated as a
+    /// fragile SoC (fail-closed) unless the explicit diagnostic override
+    /// `NVOC_GB10_DISABLE_GUARD=1` is set.
+    pub fn is_gb10_soc(&self) -> bool {
+        match self.gb10_soc_identity() {
+            Gb10SocIdentity::Soc => true,
+            Gb10SocIdentity::NotSoc => false,
+            Gb10SocIdentity::Unknown => std::env::var_os("NVOC_GB10_DISABLE_GUARD").is_none(),
         }
-        self.full_name().ok().is_some_and(|n| n.contains("GB10"))
+    }
+
+    /// Cached identity classification (per-process, keyed by handle pointer).
+    fn gb10_soc_identity(&self) -> Gb10SocIdentity {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<usize, Gb10SocIdentity>>> = OnceLock::new();
+        let key = self.0.as_ptr() as usize;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(found) = cache.lock().ok().and_then(|guard| guard.get(&key).copied()) {
+            return found;
+        }
+        let short = self.short_name().ok();
+        let full = self.full_name().ok();
+        let pci = self
+            .pci_identifiers()
+            .ok()
+            .map(|p| (p.device_id, p.subsystem_id));
+        let arch = self.architecture().ok().map(|a| {
+            (
+                a.arch.raw_id().repr() as u32,
+                a.arch.raw_implementation().repr() as u32,
+            )
+        });
+        let identity = classify_gb10_soc_identity(
+            short.as_deref(),
+            full.as_deref(),
+            pci,
+            arch.map(|v| v.0),
+            arch.map(|v| v.1),
+        );
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, identity);
+        }
+        identity
     }
 
     /// True when the counter-based MEASURE family must be avoided on this
     /// GPU. Scoped to the V3 batch + single-domain counter paths only;
     /// `NVOC_GB10_ALLOW_COUNTER_MEASURE=1` re-enables them for deliberate
     /// post-reboot bisection (live: they halt the GB10 PMU).
-    fn gb10_counter_measure_blocked(&self) -> bool {
+    pub fn gb10_counter_measure_blocked(&self) -> bool {
         self.is_gb10_soc() && std::env::var_os("NVOC_GB10_ALLOW_COUNTER_MEASURE").is_none()
+    }
+
+    /// Is this GPU a Blackwell/GB generation whose private VFP records may
+    /// use the sparse record layout (zero +0x68, populated +0x24)? Unifies
+    /// the old short-name `GB*` gate with the fail-closed GB10/GB200 family
+    /// detection so a renamed driver cannot silently fall into the Ada
+    /// layout.
+    pub fn is_blackwell_vf_layout(&self) -> bool {
+        if self.is_gb10_soc() {
+            return true;
+        }
+        if self
+            .short_name()
+            .ok()
+            .is_some_and(|s| s.to_ascii_uppercase().starts_with("GB"))
+        {
+            return true;
+        }
+        matches!(
+            self.architecture().ok().map(|a| a.arch),
+            Some(Architecture::GB200(..) | Architecture::GB200Raw(..))
+        )
     }
 
     /// Controllable clock-domain block from the private ClockClient
@@ -2615,6 +3734,17 @@ impl PhysicalGpu {
         use crate::sys::api::NvAPI_GPU_ClockClkDomainsMeasureFreq;
         use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT;
 
+        // Post-reboot bisection kill switch: if direct MEASURE (RM
+        // 0x20809006) ever proves unsafe on a fragile SoC, suppress it here
+        // as well as in the batch wrapper. Direct callers (pynvoc, TUI,
+        // core) all route through this function.
+        if self.is_gb10_soc() && std::env::var_os("NVOC_GB10_DISABLE_DIRECT_MEASURE").is_some() {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkDomainsMeasureFreq,
+                Status::NotSupported,
+            )));
+        }
+
         // magic 0x0001000C = (1<<16)|0xC — version 1, 12-byte struct
         let mut m = NV_GPU_CLOCK_CLIENT_CLK_DOMAIN_MEASURE_FREQ_DIRECT {
             version: sys::api::NvVersion::new(0xC, 1),
@@ -2813,17 +3943,154 @@ impl PhysicalGpu {
         Ok(out)
     }
 
+    /// V1 (magic 0x10964, 2404-byte) ClkDomains SetControl fallback for
+    /// drivers that only implement the older control protocol (V1 marshals
+    /// protocol types {1,3..=9}; V2-only types are rejected). Uses the
+    /// documented bit-sparse record layout: type@rec+0, offset@rec+44,
+    /// range_min@+48, range_max@+52, applied@+56 (stride 72 at +100).
+    /// Same snapshot → version gate → patch → SET → GET verify → restore
+    /// recipe as the V2 path; GB10 is refused by the caller before reaching
+    /// this helper.
+    #[allow(non_snake_case)] // kHz suffix matches the sys-layer field naming
+    fn set_clk_domain_offset_v1(
+        &self,
+        domain_bit: u32,
+        offset_kHz: i32,
+        temporary: bool,
+    ) -> crate::Result<crate::clock::ClkDomainControlEntry> {
+        use crate::sys::api::{
+            NvAPI_GPU_ClockClkDomainsGetControl, NvAPI_GPU_ClockClkDomainsSetControl,
+        };
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL;
+        const V1_MAGIC: u32 = 0x10964;
+
+        let try_mask = |probe: &mut NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL, mask: u32| -> bool {
+            *probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL::default();
+            probe.set_mask(mask);
+            let st =
+                unsafe { NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(probe).cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st).is_ok()
+                && probe.version.data == V1_MAGIC
+        };
+        let mut probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL::default();
+        let mut found = try_mask(&mut probe, 0xFF) || try_mask(&mut probe, 0x3FF);
+        if !found {
+            let mut accepted = 0u32;
+            for bit in 0..32u32 {
+                if try_mask(&mut probe, 1u32 << bit) {
+                    accepted |= 1u32 << bit;
+                }
+            }
+            found = accepted != 0 && try_mask(&mut probe, accepted);
+        }
+        if !found {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkDomainsGetControl,
+                Status::NotSupported,
+            )));
+        }
+        let real_mask = probe.controllable_mask();
+        if domain_bit >= 32 || real_mask & (1 << domain_bit) == 0 {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                i64::from(domain_bit),
+            )));
+        }
+        let entry_type = probe.record_type(domain_bit).unwrap_or(0);
+        if !crate::clock::ClkDomainControlEntry::v1_marshalable(entry_type) {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkDomainsSetControl,
+                Status::NotSupported,
+            )));
+        }
+        // Snapshot with the discovered real mask.
+        let mut snapshot = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL::default();
+        snapshot.set_mask(real_mask);
+        let st = unsafe {
+            NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut snapshot).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st)
+            .map_err(crate::Error::from)?;
+        if snapshot.version.data != V1_MAGIC {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkDomainsSetControl,
+                Status::NotSupported,
+            )));
+        }
+        let mut modified = snapshot;
+        modified
+            .set_offset_khz(domain_bit, offset_kHz)
+            .ok_or(crate::Error::ArgumentRange(Default::default()))?;
+        let st =
+            unsafe { NvAPI_GPU_ClockClkDomainsSetControl(self.0, ptr::from_ref(&modified).cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)
+            .map_err(crate::Error::from)?;
+
+        // Read back with the same real mask: either the offset or applied
+        // field landing on the requested value proves retention.
+        let mut verify = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL::default();
+        verify.set_mask(real_mask);
+        let st = unsafe {
+            NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut verify).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st)
+            .map_err(crate::Error::from)?;
+        let off_now = verify.offset_khz(domain_bit).unwrap_or(i32::MIN);
+        let applied_now = verify.applied(domain_bit).unwrap_or(i32::MIN);
+        if off_now != offset_kHz && applied_now != offset_kHz {
+            // driver did not retain — restore the original snapshot and
+            // propagate a restore failure (G17: never swallow rollback errors).
+            let st = unsafe {
+                NvAPI_GPU_ClockClkDomainsSetControl(self.0, ptr::from_ref(&snapshot).cast())
+            };
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)?;
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        }
+        if temporary {
+            let st = unsafe {
+                NvAPI_GPU_ClockClkDomainsSetControl(self.0, ptr::from_ref(&snapshot).cast())
+            };
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)?;
+            let mut restored = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL::default();
+            restored.set_mask(real_mask);
+            let st = unsafe {
+                NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut restored).cast())
+            };
+            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st)
+                .map_err(crate::Error::from)?;
+            if restored.offset_khz(domain_bit) != snapshot.offset_khz(domain_bit)
+                || restored.applied(domain_bit) != snapshot.applied(domain_bit)
+            {
+                return Err(crate::Error::ArgumentRange(Default::default()));
+            }
+        }
+        Ok(crate::clock::ClkDomainControlEntry {
+            bit: domain_bit,
+            entry_type,
+            value_modifiable: true,
+            values_kHz: [
+                verify.offset_khz(domain_bit).unwrap_or(0),
+                verify.range_min(domain_bit).unwrap_or(0),
+                verify.range_max(domain_bit).unwrap_or(0),
+                verify.applied(domain_bit).unwrap_or(0),
+                0,
+                0,
+                0,
+                0,
+            ],
+        })
+    }
+
     /// Write a signed kHz offset into one clock-domain's control record and
     /// verify the driver retained it — the private ClockClient SET_CONTROL
     /// (RM 0x2080d01c, ID 0xD14B69CF). DANGEROUS GPU clock write.
     ///
     /// Implements the article's mandated reversible recipe (xbar.txt:62-72):
     /// snapshot the ENTIRE GetControl block → version/size gate (refuse if
-    /// the driver returned an unknown magic — only V2 0x261A4 is decoded for
-    /// the write path) → patch a copy with the offset → SET_CONTROL →
-    /// GET_CONTROL readback → verify retained → restore the snapshot on
-    /// mismatch. If `temporary`, the snapshot is written back and verified
-    /// restored before returning.
+    /// the driver returned an unknown magic — only V2 0x261A4 and the
+    /// documented V1 0x10964 are decoded for the write path) → patch a copy
+    /// with the offset → SET_CONTROL → GET_CONTROL readback → verify
+    /// retained → restore the snapshot on mismatch. If `temporary`, the
+    /// snapshot is written back and verified restored before returning.
     ///
     /// `domain_bit` is the domain INDEX/mask-bit (XBAR=1). `slot` picks which
     /// of the record's 8 value dwords to write (V2 rec+268+4*slot); slot
@@ -2863,34 +4130,21 @@ impl PhysicalGpu {
         // for every subsequent GET/SET — never submit a broad seed to SET_CONTROL
         // (it would ask the driver to apply 32 records, most of them empty).
         //
-        // V2 (magic 0x261A4) is the write path: it marshals the type-0x0A
-        // records this driver reports; V1 would silently drop them.
-        let mut probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
-        // same descending seed as clk_domains_control: 0x3FF (bits 0..=9,
-        // the Ada acceptance cap) with the historical 0xFF as fallback
-        let probe_seeded = [0x3FFu32, 0xFF].iter().any(|&m| {
-            probe.set_mask(m);
-            let st = unsafe {
-                NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut probe).cast())
-            };
-            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st).is_ok()
-        });
-        if !probe_seeded {
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_ClockClkDomainsGetControl,
-                Status::NotSupported,
-            )));
-        }
-
-        // Step 1/2: version/size gate — refuse the write if the driver
-        // returned an unknown/mismatched magic. Only V2 (0x261A4) is
-        // layout-decoded for the write path.
-        if probe.version.data != 0x261A4 {
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_ClockClkDomainsSetControl,
-                Status::NotSupported,
-            )));
-        }
+        // V2 (magic 0x261A4) is preferred: it marshals the type-0x0A records
+        // this driver reports. Older drivers that answer only V1 (0x10964)
+        // fall through to the documented V1 protocol below.
+        //
+        // Mask discovery matches clk_domains_control(): 0x3FF then 0xFF,
+        // then per-bit union when both broad seeds are rejected (on GB10
+        // this discovers 0x1F; the write is already refused above by the
+        // SoC guard, but non-GB10 strict shims need the same ladder).
+        let probe = match self.clk_domains_control2_discover() {
+            Some(p) if p.version.data == 0x261A4 => p,
+            _ => {
+                trace!("set_clk_domain_offset: V2 control unavailable; trying V1 0x10964 fallback");
+                return self.set_clk_domain_offset_v1(domain_bit, offset_kHz, temporary);
+            }
+        };
         if slot >= 8 {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
                 i64::from(slot),
@@ -2949,20 +4203,23 @@ impl PhysicalGpu {
             .value(domain_bit, slot as usize)
             .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
         if retained != offset_kHz {
-            // driver did not retain — restore the original snapshot (best effort).
-            let _ = unsafe {
+            // driver did not retain — restore the original snapshot and
+            // propagate a restore failure (G17).
+            let st = unsafe {
                 NvAPI_GPU_ClockClkDomainsSetControl(self.0, ptr::from_ref(&snapshot).cast())
             };
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)?;
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
         // Step 8 (temporary): write back the saved block + verify restored.
+        // A restore SET failure is reported as RollbackFailed so callers can
+        // distinguish "not retained" from "GPU may still hold the patch".
         if temporary {
             let st = unsafe {
                 NvAPI_GPU_ClockClkDomainsSetControl(self.0, ptr::from_ref(&snapshot).cast())
             };
-            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)
-                .map_err(crate::Error::from)?;
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkDomainsSetControl, st)?;
             let mut restored = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
             restored.set_mask(real_mask);
             let st = unsafe {
@@ -3001,24 +4258,50 @@ impl PhysicalGpu {
     // fresh GET readback → restore the snapshot on any mismatch.
     // ==================================================================
 
+    /// Mask-seeded GET_CONTROL V2 discovery: 0x3FF → 0xFF → per-bit union
+    /// (resetting the buffer before every probe so rejected seeds cannot
+    /// leak into the next attempt). Returns the first accepted V2 block or
+    /// None (version mismatch is left to callers).
+    fn clk_domains_control2_discover(
+        &self,
+    ) -> Option<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2> {
+        use crate::sys::api::NvAPI_GPU_ClockClkDomainsGetControl;
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2;
+
+        let try_mask = |probe: &mut NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2, mask: u32| -> bool {
+            *probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
+            probe.set_mask(mask);
+            let st =
+                unsafe { NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(probe).cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st).is_ok()
+        };
+        let mut probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
+        for mask in [0x3FFu32, 0xFF] {
+            if try_mask(&mut probe, mask) {
+                return Some(probe);
+            }
+        }
+        let mut accepted = 0u32;
+        for bit in 0..32u32 {
+            if try_mask(&mut probe, 1u32 << bit) {
+                accepted |= 1u32 << bit;
+            }
+        }
+        if accepted != 0 && try_mask(&mut probe, accepted) {
+            Some(probe)
+        } else {
+            None
+        }
+    }
+
     /// GET_CONTROL probe for the ClkDomains V2 block (mask-seeded, V2-magic
     /// gated). Shared by the typed xOCD wrappers; mirrors the probe stage of
     /// [`Self::set_clk_domain_offset`].
     fn clk_domains_control_v2_probe(
         &self,
     ) -> crate::Result<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2> {
-        use crate::sys::api::NvAPI_GPU_ClockClkDomainsGetControl;
-        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2;
-
-        let mut probe = NV_GPU_CLOCK_CLIENT_CLK_DOMAINS_CONTROL2::default();
-        for &m in &[0x3FFu32, 0xFFu32] {
-            probe.set_mask(m);
-            let st = unsafe {
-                NvAPI_GPU_ClockClkDomainsGetControl(self.0, ptr::from_mut(&mut probe).cast())
-            };
-            if crate::status_result(sys::Api::NvAPI_GPU_ClockClkDomainsGetControl, st).is_ok()
-                && probe.version.data == 0x261A4
-            {
+        if let Some(probe) = self.clk_domains_control2_discover() {
+            if probe.version.data == 0x261A4 {
                 return Ok(probe);
             }
         }
@@ -3028,15 +4311,51 @@ impl PhysicalGpu {
         )))
     }
 
+    /// Resolve the runtime record type and both xOCD semantic slot layouts
+    /// for a domain's ClkDomains V2 control record: the normal routed map
+    /// (`privateId != 0`: type 0x0F → freq=VALUES[2]/volt=VALUES[4]; any
+    /// other type → freq=VALUES[0]/volt=VALUES[1]) plus the shifted
+    /// `privateId == 0` variant (type 0x0F → VALUES[1]/VALUES[3]; legacy
+    /// freq lives at rec+264 before VALUES[]). `private_id_zero_auto_detected`
+    /// is always false: resolving it needs the 0x57B5A5DF routing table, so
+    /// callers must report the ambiguity or take an explicit raw slot.
+    pub fn clk_domain_field_slots_info(
+        &self,
+        domain_bit: u32,
+    ) -> crate::Result<ClkDomainFieldSlots> {
+        let probe = self.clk_domains_control_v2_probe()?;
+        let record_type = probe
+            .record_type(domain_bit)
+            .filter(|&t| t != 0)
+            .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+        let (freq, volt) = probe
+            .xocd_semantic_slots(domain_bit, false)
+            .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+        let (pid0_freq, pid0_volt) = match probe.xocd_semantic_slots(domain_bit, true) {
+            Some((f, v)) => ((f != usize::MAX).then_some(f), Some(v)),
+            None => (None, None),
+        };
+        Ok(ClkDomainFieldSlots {
+            record_type,
+            freq_slot: (freq != usize::MAX).then_some(freq),
+            volt_slot: volt,
+            freq_slot_private_id_zero: pid0_freq,
+            volt_slot_private_id_zero: pid0_volt,
+            private_id_zero_auto_detected: false,
+        })
+    }
+
     /// Resolve the (freq_kHz, volt_µV) VALUES[] slot pair for a domain's
     /// control record per the xOCD field map (record-type dispatched; see
     /// sys `clk_ctrl_entry_v2_semantics`). Assumes the normal routed map
     /// (privateId != 0); the GPC-class shifted variant needs the
-    /// 0x57B5A5DF routing table and is not auto-detected.
+    /// 0x57B5A5DF routing table and is not auto-detected — use
+    /// [`Self::clk_domain_field_slots_info`] when the ambiguity must be
+    /// surfaced to the caller.
     pub fn clk_domain_field_slots(&self, domain_bit: u32) -> crate::Result<(usize, usize)> {
-        let probe = self.clk_domains_control_v2_probe()?;
-        probe
-            .xocd_semantic_slots(domain_bit, false)
+        let info = self.clk_domain_field_slots_info(domain_bit)?;
+        info.freq_slot
+            .map(|freq| (freq, info.volt_slot))
             .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))
     }
 
@@ -3087,19 +4406,12 @@ impl PhysicalGpu {
         self.set_clk_domain_offset(domain_bit, clamped, slots.1 as u32, temporary)
     }
 
-    /// TopRels GET_CONTROL snapshot with the seed mask + exactly-one-relation
-    /// semantic gate (fails closed when the GPC→XBAR record is not unique).
-    fn top_rels_control_seeded(
+    /// GetInfo snapshot for TopRels (ID 0xE826E4F0).
+    fn top_rels_info_snapshot(
         &self,
-    ) -> crate::Result<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL> {
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkPropTopRelsGetControl, NvAPI_GPU_ClockClkPropTopRelsGetInfo,
-        };
-        use clock::undocumented::{
-            NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL,
-            NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_INFO,
-        };
-
+    ) -> crate::Result<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_INFO> {
+        use crate::sys::api::NvAPI_GPU_ClockClkPropTopRelsGetInfo;
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_INFO;
         let mut info = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_INFO::zeroed();
         info.version = NvVersion::with_version(clock::undocumented::clk_top_rels_info::MAGIC);
         let st = unsafe {
@@ -3107,14 +4419,22 @@ impl PhysicalGpu {
         };
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkPropTopRelsGetInfo, st)
             .map_err(crate::Error::from)?;
-        // NO hard gate on the GPC:XBAR record count: Blackwell carries FIVE
-        // ratio records (0.8/0.9/1.2/1.5/2.0 — default + regime variants),
-        // so len()==1 is a pre-Blackwell shape, not a support contract.
-        // Live: audit TopRels section (down-free/up-clamped walk).
+        Ok(info)
+    }
+
+    /// TopRels GET_CONTROL snapshot with a seed derived from the GetInfo
+    /// populated-relation mask. The seed MUST be a subset of that mask:
+    /// live GB10 GetInfo carries mask 0x7F while seeding 0xFF/all-ones makes
+    /// RM answer 0x20809083 / status 0x25 → NVAPI -1. Keep the minimal +4
+    /// dword seed (the full 32B seed_mask() form is rejected by drivers).
+    fn top_rels_control_with_mask(
+        &self,
+        mask: u32,
+    ) -> crate::Result<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL> {
+        use crate::sys::api::NvAPI_GPU_ClockClkPropTopRelsGetControl;
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL;
         let mut ctrl = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
-        // MINIMAL seed: +4 = 0xFF only. The 616.92-era seed_mask() (full 32B
-        // mask + rec0 dword) is REJECTED by 580.173.02 (-104/-1).
-        ctrl.rest[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
+        ctrl.rest[0..4].copy_from_slice(&mask.to_le_bytes());
         ctrl.version = NvVersion::with_version(clock::undocumented::clk_top_rels_control::MAGIC);
         let st = unsafe {
             NvAPI_GPU_ClockClkPropTopRelsGetControl(self.0, ptr::from_mut(&mut ctrl).cast())
@@ -3122,6 +4442,19 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkPropTopRelsGetControl, st)
             .map_err(crate::Error::from)?;
         Ok(ctrl)
+    }
+
+    /// TopRels GET_CONTROL snapshot with the GetInfo-derived seed mask.
+    fn top_rels_control_seeded(
+        &self,
+    ) -> crate::Result<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL> {
+        // NO hard gate on the GPC:XBAR record count: Blackwell carries FIVE
+        // ratio records (0.8/0.9/1.2/1.5/2.0 — default + regime variants),
+        // so len()==1 is a pre-Blackwell shape, not a support contract.
+        let info = self.top_rels_info_snapshot()?;
+        let mask = info.relation_mask_low32();
+        trace!("gpu.top_rels_control_seeded(): GetInfo relation mask {mask:#x}");
+        self.top_rels_control_with_mask(mask)
     }
 
     /// Current top-relation ratio: (resolved absolute offset, raw U16.16).
@@ -3208,23 +4541,23 @@ impl PhysicalGpu {
     /// Read one TopRels control record's ratio dword (raw U16.16) at
     /// relation index `idx`. Seed d0 covers the base relations plus `idx`.
     pub fn top_rels_ratio_at(&self, idx: usize) -> crate::Result<Option<u32>> {
-        use crate::sys::api::NvAPI_GPU_ClockClkPropTopRelsGetControl;
-        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL;
         use clock::undocumented::clk_top_rels_control;
         if idx >= 255 {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
-        let mut ctl = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
-        ctl.version = NvVersion::with_version(clk_top_rels_control::MAGIC);
-        let d0 = 0xFFu32 | (1u32 << idx);
-        ctl.rest[0..4].copy_from_slice(&d0.to_le_bytes());
-        let st = unsafe {
-            NvAPI_GPU_ClockClkPropTopRelsGetControl(self.0, ptr::from_mut(&mut ctl).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkPropTopRelsGetControl, st)?;
-        // Ratio dword: ABS 0x68 + i*0x108 (live-pinned on 580.173.02:
-        // slot0 = 0xE660, slots 10-13 = 0xCCC0/0x20000/0x13330/0x18000 at
-        // those offsets). RECORDS+REC_RATIO (0xCC) reads 0 — wrong plane.
+        // Derive the GET_CONTROL seed from GetInfo's populated-relation
+        // mask (live GB10: 0x7F). Seeding 0xFF/0xFF|bit is rejected with RM
+        // 0x20809083 status 0x25 → NVAPI -1. If the requested relation is
+        // not present in GetInfo, there is nothing to read.
+        let info = self.top_rels_info_snapshot()?;
+        let mask = info.relation_mask_low32();
+        if idx >= 32 || mask & (1u32 << idx) == 0 {
+            return Ok(None);
+        }
+        let ctl = self.top_rels_control_with_mask(mask)?;
+        // Ratio dword: ABS 0x68 + i*0x108 (live-pinned on GB10 rows
+        // 0,3,4,5,6 = 0xE660/0xCCC0/0x20000/0x13330/0x18000). RECORDS+
+        // REC_RATIO (0xCC) reads 0 — wrong plane.
         let off = clk_top_rels_control::REC_RATIO + idx * clk_top_rels_control::RECORD_STRIDE - 4; // rest begins at +4
         Ok(ctl
             .rest
@@ -3245,18 +4578,24 @@ impl PhysicalGpu {
         if idx >= 255 || raw > clk_top_rels_control::MAX_SANE_RAW {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
-        let d0 = 0xFFu32 | (1u32 << idx);
-        let seeded = || {
-            let mut ctl = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
-            ctl.version = NvVersion::with_version(clk_top_rels_control::MAGIC);
-            ctl.rest[0..4].copy_from_slice(&d0.to_le_bytes());
-            ctl
+        if self.is_gb10_soc() {
+            // TopRels SET_CONTROL has no privilege gate in the driver and is
+            // unverified on GB10/GB20B — refuse the clock-tree write.
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkPropTopRelsSetControl,
+                Status::NotSupported,
+            )));
+        }
+        // Seed derived from GetInfo's populated mask (subset rule).
+        let info = self.top_rels_info_snapshot()?;
+        let mask = info.relation_mask_low32();
+        if idx >= 32 || mask & (1u32 << idx) == 0 {
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        }
+        let seeded = || -> crate::Result<NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL> {
+            self.top_rels_control_with_mask(mask)
         };
-        let mut before = seeded();
-        let st = unsafe {
-            NvAPI_GPU_ClockClkPropTopRelsGetControl(self.0, ptr::from_mut(&mut before).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkPropTopRelsGetControl, st)?;
+        let before = seeded()?;
 
         // SET base = the GET snapshot (never a zero template — a mostly-zero
         // control body is rejected with -1; the proven slot-0 recipe).
@@ -3273,7 +4612,7 @@ impl PhysicalGpu {
         // to land the ratio verbatim AND answer -1 (operator live 2026-10-12,
         // 0.8 -> rc -1 -> fresh GET 0xCCCD). A non-zero rc with a matching
         // readback is an applied write.
-        let mut verify = seeded();
+        let mut verify = seeded()?;
         let vst = unsafe {
             NvAPI_GPU_ClockClkPropTopRelsGetControl(self.0, ptr::from_mut(&mut verify).cast())
         };
@@ -3287,10 +4626,15 @@ impl PhysicalGpu {
                 // refused AND not retained — surface the driver's verdict
                 crate::status_result(sys::Api::NvAPI_GPU_ClockClkPropTopRelsSetControl, st)?;
             }
-            // rc 0 but not retained — restore the original snapshot (best effort).
-            let _ = unsafe {
+            // rc 0 but not retained — restore the original snapshot and
+            // propagate a restore failure (G17).
+            let restore_status = unsafe {
                 NvAPI_GPU_ClockClkPropTopRelsSetControl(self.0, ptr::from_ref(&before).cast())
             };
+            restore_set_status(
+                sys::Api::NvAPI_GPU_ClockClkPropTopRelsSetControl,
+                restore_status,
+            )?;
             return Ok(None);
         }
         Ok(Some(landed))
@@ -3301,6 +4645,12 @@ impl PhysicalGpu {
         use crate::sys::api::NvAPI_GPU_ClockClkPropTopRelsSetControl;
         if raw > clock::undocumented::clk_top_rels_control::MAX_SANE_RAW {
             return Err(crate::Error::ArgumentRange(Default::default()));
+        }
+        if self.is_gb10_soc() {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkPropTopRelsSetControl,
+                Status::NotSupported,
+            )));
         }
         let snapshot = self.top_rels_control_seeded()?;
         let (off, current) = snapshot
@@ -3322,10 +4672,15 @@ impl PhysicalGpu {
         let verify = self.top_rels_control_seeded()?;
         let readback = verify.u32_at(off);
         if readback != Some(raw) {
-            // driver did not retain — restore the original snapshot (best effort).
-            let _ = unsafe {
+            // driver did not retain — restore the original snapshot and
+            // propagate a restore failure (G17).
+            let restore_status = unsafe {
                 NvAPI_GPU_ClockClkPropTopRelsSetControl(self.0, ptr::from_ref(&snapshot).cast())
             };
+            restore_set_status(
+                sys::Api::NvAPI_GPU_ClockClkPropTopRelsSetControl,
+                restore_status,
+            )?;
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
         Ok(raw)
@@ -3346,22 +4701,76 @@ impl PhysicalGpu {
         Ok(readback as f64 / 65536.0)
     }
 
-    /// Public Pstates20 GET with the version cascade, returning the raw
-    /// struct + the version stamp the driver accepted (3 = 0x31CF8, 2 =
-    /// 0x21CF8). Mirrors [`Self::pstates`] stamping.
-    fn pstates20_raw_stamped(&self) -> crate::Result<(pstate::NV_GPU_PERF_PSTATES20_INFO, u16)> {
-        for ver in [3u16, 2u16] {
-            let mut raw = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO>() };
-            raw.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO>(), ver);
+    /// Public Pstates20 GET for one explicit version tier: V2(3), V2(2), or
+    /// V1(1) 0x11C94 (7316 B). The V1 response is normalized into the V2
+    /// wrapper's leading `v1` block so callers can share indexing logic while
+    /// [`Self::pstates20_set_ver`] sends the exact V1 ABI when needed.
+    fn pstates20_get_ver(
+        &self,
+        ver: u16,
+    ) -> crate::NvapiResult<pstate::NV_GPU_PERF_PSTATES20_INFO> {
+        if ver == 1 {
+            let mut raw = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>() };
+            raw.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>(), 1);
             let st =
                 unsafe { sys::api::NvAPI_GPU_GetPstates20(self.0, ptr::from_mut(&mut raw).cast()) };
-            if crate::status_result(sys::Api::NvAPI_GPU_GetPstates20, st).is_ok() {
-                return Ok((raw, ver));
+            crate::status_result(sys::Api::NvAPI_GPU_GetPstates20, st)?;
+            let mut out = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO>() };
+            out.v1 = raw;
+            return Ok(out);
+        }
+        let mut raw = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO>() };
+        raw.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO>(), ver);
+        let st =
+            unsafe { sys::api::NvAPI_GPU_GetPstates20(self.0, ptr::from_mut(&mut raw).cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPstates20, st)?;
+        Ok(raw)
+    }
+
+    /// Build the V1 (0x11C94, 7316 B) request from a V2/V1 wrapper: identical
+    /// pstate/clock records, NO over-voltage tail (`voltages` is V2-only).
+    fn pstates20_v1_request(
+        info: &pstate::NV_GPU_PERF_PSTATES20_INFO,
+    ) -> pstate::NV_GPU_PERF_PSTATES20_INFO_V1 {
+        let mut v1 = info.v1;
+        v1.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>(), 1);
+        v1
+    }
+
+    /// SET Pstates20 using the same explicit version tier that GET accepted.
+    /// V2 tiers send 7416 B (`0x31CF8`/`0x21CF8`); V1 sends the 7316 B
+    /// `0x11C94` request with no voltage array.
+    fn pstates20_set_ver(
+        &self,
+        info: &pstate::NV_GPU_PERF_PSTATES20_INFO,
+        ver: u16,
+    ) -> crate::NvapiResult<()> {
+        if ver == 1 {
+            let v1 = Self::pstates20_v1_request(info);
+            let st = unsafe { sys::api::NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&v1).cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st)
+        } else {
+            let mut v2 = *info;
+            v2.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO>(), ver);
+            let st = unsafe { sys::api::NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&v2).cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st)
+        }
+    }
+
+    /// Public Pstates20 GET with the version cascade, returning the raw
+    /// struct + the version stamp the driver accepted (3 = 0x31CF8, 2 =
+    /// 0x21CF8, 1 = 0x11C94 V1). Mirrors [`Self::pstates`] stamping.
+    fn pstates20_raw_stamped(&self) -> crate::Result<(pstate::NV_GPU_PERF_PSTATES20_INFO, u16)> {
+        let mut last = Status::NotSupported;
+        for ver in [3u16, 2u16, 1u16] {
+            match self.pstates20_get_ver(ver) {
+                Ok(raw) => return Ok((raw, ver)),
+                Err(e) => last = e.status,
             }
         }
         Err(crate::Error::Nvapi(crate::NvapiError::new(
             sys::Api::NvAPI_GPU_GetPstates20,
-            Status::NotSupported,
+            last,
         )))
     }
 
@@ -3379,8 +4788,6 @@ impl PhysicalGpu {
         delta_khz: i32,
     ) -> crate::Result<i32> {
         trace!("gpu.set_pstate_clock_offset(pstate[{pstate_index}], {domain:?}, {delta_khz} kHz)");
-        use crate::sys::api::NvAPI_GPU_SetPstates20;
-
         let (snapshot, ver) = self.pstates20_raw_stamped()?;
         if pstate_index >= snapshot.numPstates as usize {
             return Err(crate::Error::ArgumentRange(Default::default()));
@@ -3408,15 +4815,11 @@ impl PhysicalGpu {
             .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
         entry.freqDelta_kHz.value = clamped;
 
-        let st = unsafe { NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&modified).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st).map_err(crate::Error::from)?;
+        self.pstates20_set_ver(&modified, ver)
+            .map_err(crate::Error::from)?;
 
         // Readback with the SAME stamp that GET/SET accepted.
-        let mut verify = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO>() };
-        verify.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO>(), ver);
-        let st =
-            unsafe { sys::api::NvAPI_GPU_GetPstates20(self.0, ptr::from_mut(&mut verify).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_GetPstates20, st).map_err(crate::Error::from)?;
+        let verify = self.pstates20_get_ver(ver).map_err(crate::Error::from)?;
         let retained = verify
             .pstates
             .get(pstate_index)
@@ -3430,9 +4833,16 @@ impl PhysicalGpu {
         match retained {
             Some(v) if v == clamped => Ok(v),
             _ => {
-                // driver did not retain — restore the original snapshot (best effort).
-                let _ = unsafe { NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&snapshot).cast()) };
-                Err(crate::Error::ArgumentRange(Default::default()))
+                // driver did not retain — restore the original snapshot via
+                // the same version tier, propagating a restore failure (G17).
+                let restore = self.pstates20_set_ver(&snapshot, ver);
+                match restore {
+                    Ok(()) => Err(crate::Error::ArgumentRange(Default::default())),
+                    Err(restore_err) => {
+                        warn!("set_pstate_clock_offset: rollback failed: {restore_err}");
+                        Err(rollback_failed(crate::Error::from(restore_err)))
+                    }
+                }
             }
         }
     }
@@ -3486,8 +4896,23 @@ impl PhysicalGpu {
         };
         req.pstates[0] = rec;
         let st = unsafe { NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&req).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st)?;
-        Ok(())
+        match crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st) {
+            Ok(()) => Ok(()),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                // V1 fallback (0x11C94): same pstate/clock records, no
+                // over-voltage array.
+                let mut v1 = unsafe { std::mem::zeroed::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>() };
+                v1.version = NvVersion::new(size_of::<pstate::NV_GPU_PERF_PSTATES20_INFO_V1>(), 1);
+                v1.bIsEditable = req.bIsEditable;
+                v1.numPstates = req.numPstates;
+                v1.numClocks = req.numClocks;
+                v1.numBaseVoltages = req.numBaseVoltages;
+                v1.pstates[0] = rec;
+                let st = unsafe { NvAPI_GPU_SetPstates20(self.0, ptr::from_ref(&v1).cast()) };
+                crate::status_result(sys::Api::NvAPI_GPU_SetPstates20, st)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// OCP / power-channel policy descriptors (xOCD info v4, stamp
@@ -3660,18 +5085,15 @@ impl PhysicalGpu {
             .iter()
             .find(|p| p.index == index)
             .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-        if matches!(
-            (policy.policy_id, policy.subtype),
-            power_channels_info_v4::OCP_NVVDD
-                | power_channels_info_v4::OCP_MSVDD
-                | power_channels_info_v4::OCP_NVVDD_AMPERE
-                | power_channels_info_v4::OCP_NVVDD_TURING
-                | power_channels_info_v4::OCP_MSVDD_LEGACY
-        ) && !(power_channels_info_v4::OCP_RAW_MIN..=power_channels_info_v4::OCP_RAW_MAX)
-            .contains(&value_raw)
-        {
+        // F32: guard ALL current-like rows, not just the five fixed OCP
+        // identities. GB10 current rails (25,10)/(25,12) carry min_raw==1
+        // and previously slipped past this clamp, allowing 0/1 mA/u32::MAX
+        // writes. `accepts_write_raw` also keeps u32::MAX rejected for every
+        // current row (it is not a "no limit" escape there).
+        if !policy.accepts_write_raw(value_raw) {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
+        let _ = power_channels_info_v4::OCP_NVVDD;
         self.set_channel_raw_core(&all, index as usize, value_raw)
     }
 
@@ -3710,8 +5132,9 @@ impl PhysicalGpu {
     /// ([`Self::set_tgp_watt`]) — the compact view is the more widely
     /// accepted stamp (R465+), where the wide 0x12720 view is 538+ only.
     ///
-    /// `value_raw` is clamped to the row's driver `[min,max]` window unless it
-    /// is the `u32::MAX` "no limit" sentinel. `all` must be the current
+    /// `value_raw` is clamped to the row's driver `[min,max]` window; raw 0
+    /// and `u32::MAX` are refused for every row (sentinel values are not
+    /// valid ordinary writes). `all` must be the current
     /// [`Self::power_channel_policies`] snapshot.
     fn set_channel_raw_core(
         &self,
@@ -3722,16 +5145,29 @@ impl PhysicalGpu {
         use crate::sys::api::{NvAPI_GPU_ClientTgpWattGetStatus, NvAPI_GPU_ClientTgpWattSetStatus};
         use power::undocumented::NV_GPU_CLIENT_TGP_WATT_STATUS_10A4C_V1;
         let arg = || crate::Error::ArgumentRange(Default::default());
+        if index >= 32 {
+            return Err(arg());
+        }
 
         let policy = all
             .iter()
             .find(|p| p.index as usize == index)
             .ok_or_else(arg)?;
-        let clamped = if value_raw == u32::MAX {
-            value_raw
-        } else {
-            value_raw.max(policy.min_raw).min(policy.max_raw)
-        };
+        // F32: current rows must obey the OCP hard clamp even when reached
+        // through the shared core (set_tgp_watt) — 0/1 mA/u32::MAX must not
+        // be clamped up to 1 or accepted as the non-current sentinel. The
+        // same gate refuses 0/u32::MAX on non-current power rows, including
+        // GB10 rows 11/12 whose min_raw is 0.
+        if !policy.accepts_write_raw(value_raw) {
+            return Err(arg());
+        }
+        if policy.max_raw < policy.min_raw {
+            return Err(arg());
+        }
+        let clamped = value_raw.clamp(policy.min_raw, policy.max_raw);
+        if clamped == 0 || clamped == u32::MAX {
+            return Err(arg());
+        }
         if clamped != value_raw {
             warn!(
                 "set_channel_raw_core: {value_raw} clamped to {clamped} (driver [{},{}])",
@@ -3807,19 +5243,19 @@ impl PhysicalGpu {
         };
         match retained {
             Some(v) if v == clamped => Ok(v),
-            // the "no limit" sentinel reads back filtered (readers drop
-            // 0xFFFFFFFF) — accept the driver's silence as retention.
-            None if clamped == u32::MAX => Ok(clamped),
+            // A filtered-away readback (None) is NOT retention — the old
+            // `None if clamped == u32::MAX` branch would mask a dropped write
+            // with a sentinel the policy layer now rejects before SET.
             _ => {
-                // driver did not retain — restore the original snapshot
-                // (best effort) under the same single-entry mask xOCD's
-                // rollback uses.
+                // driver did not retain — restore the original snapshot under
+                // the same single-entry mask xOCD's rollback uses; propagate
+                // any restore failure (G17).
                 let mut restore_buf = buf.clone();
                 restore_buf[4..8].copy_from_slice(&(1u32 << index).to_ne_bytes());
-                unsafe {
-                    let _ =
-                        NvAPI_GPU_ClientTgpWattSetStatus(self.0, restore_buf.as_ptr() as *const _);
-                }
+                let restore_status = unsafe {
+                    NvAPI_GPU_ClientTgpWattSetStatus(self.0, restore_buf.as_ptr() as *const _)
+                };
+                restore_set_status(sys::Api::NvAPI_GPU_ClientTgpWattSetStatus, restore_status)?;
                 Err(crate::Error::ArgumentRange(Default::default()))
             }
         }
@@ -4071,7 +5507,10 @@ impl PhysicalGpu {
             }
         }
         if value != before {
-            let _ = self.set_power_control_entry(geometry, channel, before);
+            if let Err(restore_err) = self.set_power_control_entry(geometry, channel, before) {
+                warn!("set_power_control_entry: rollback failed: {restore_err}");
+                return Err(rollback_failed(restore_err));
+            }
         }
         Err(crate::Error::RetainMismatch {
             what: "power-control row request",
@@ -4199,7 +5638,17 @@ impl PhysicalGpu {
     }
 
     /// Power-graph policy roles (NDA 0x67F31384; xOCD 2.0 `PolicyGraph` +
-    /// `BlackwellNativePort.PowerGraph`). Reads the 2,727,984-byte graph
+    /// `BlackwellNativePort.PowerGraph`).
+    ///
+    /// **GB10 / Linux-620 layout mismatch note [45]:** the shim's 0x2BA030
+    /// response is NOT the desktop xOCD PolicyGraph (root bytes are 0xFFFF;
+    /// entries at 1200+i*10604 carry policy_id/subtype/flag/min/default/max
+    /// mirroring PowerChannels v4). `decode_power_graph_roles` therefore
+    /// fails closed with `ArgumentRange` on GB10; row 11 (19,8) default 140000
+    /// remains an unverified TGP hypothesis. Do not invert roles until a
+    /// GB10-specific layout is pinned.
+    ///
+    /// Reads the 2,727,984-byte graph
     /// (stamp 0x2BA030); on INCOMPATIBLE_STRUCT_VERSION (-9) falls back to
     /// the 347,124-byte layout (stamp 0xF4BF4 — the struct
     /// [`Self::tgp_watt_range`] reads) and synthesizes the graph shape from
@@ -4460,7 +5909,7 @@ impl PhysicalGpu {
         use crate::clock::PerfLimitId;
         use clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS;
 
-        let mut status = NV_GPU_PERF_CLIENT_LIMITS::default();
+        let mut seed = NV_GPU_PERF_CLIENT_LIMITS::default();
         let ids = [
             PerfLimitId::Gpu,
             PerfLimitId::GpuLowerbound,
@@ -4470,14 +5919,12 @@ impl PhysicalGpu {
             PerfLimitId::PstateSelectUpper,
             PerfLimitId::Voltage,
         ];
-        for (entry, id) in status.entries.iter_mut().zip(ids) {
+        for (entry, id) in seed.entries.iter_mut().zip(ids) {
             entry.id = id.into();
-            status.count += 1;
+            seed.count += 1;
         }
-        let st = unsafe {
-            sys::api::NvAPI_GPU_PerfClientLimitsGetStatus(self.0, ptr::from_mut(&mut status).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_PerfClientLimitsGetStatus, st)
+        let status = self
+            .perf_client_limits_get_seeded(&seed)
             .map_err(crate::Error::from)?;
         Ok(status
             .entries()
@@ -4685,6 +6132,10 @@ impl PhysicalGpu {
         // raw 488B records, 1:1 with `points` (same push order) — only when
         // the caller asked (the dump path); empty otherwise
         let mut raw_records: Vec<crate::clock::ClkVfRawRecord> = Vec::new();
+        // Unified Blackwell/GB layout gate (was short_name.starts_with("GB")
+        // only, which fell back to the Ada layout if the driver renamed the
+        // short name; is_blackwell_vf_layout also catches GB10/GB200).
+        let blackwell_layout = self.is_blackwell_vf_layout();
         if status_layout == StatusLayout::Legacy {
             let mut warned_lossy = false;
             // Volta/R391-generation LEGACY small-table decode (live-RE'd on
@@ -4911,12 +6362,6 @@ impl PhysicalGpu {
                 }
             }
         } else {
-            // Blackwell (50-series) codename gate for the record-slot
-            // overrides below (computed once — short_name is an NVAPI call)
-            let blackwell_layout = self
-                .short_name()
-                .map(|c| c.starts_with("GB"))
-                .unwrap_or(false);
             for bank in 0..2usize {
                 for idx in 0..clock::undocumented::clk_vfp_info::POINTS {
                     if info.point_present(bank, idx) == Some(true) {
@@ -4951,9 +6396,10 @@ impl PhysicalGpu {
                     // 电压|电压偏置|当前|默认 maps to slots: current ← +0x24,
                     // offset ← +0x64 (i32), default ← +0x68 (UNVERIFIED —
                     // the Ada-verified +0x68 semantic is CURRENT VOLTAGE;
-                    // a 50-series --dump-records under an active offset
-                    // settles which one Blackwell uses; volt_current stays
-                    // unreported on BW until then).
+                    // GB10 sparse records leave +0x68 zero and derive the
+                    // default from public VFP / static +0x24 below, so
+                    // freq_current_mhz mirrors that static term there; the
+                    // CLI derives live current from the control readback).
                     // Codename gate: GB* covers desktop/laptop/workstation/
                     // server Blackwell; Volta GV100 and Pascal GP* don't
                     // collide with the prefix.
@@ -5042,6 +6488,21 @@ impl PhysicalGpu {
             }
         }
 
+        // Blackwell sparse records (GB10) leave +0x68 zero while +0x24 is
+        // populated; derive defaults safely BEFORE final segmentation: match
+        // public VFP defaults per segment/point, else use the populated
+        // +0x24 static term, else leave 0 (explicitly unavailable — never
+        // fabricate). The provisional segmentation supplies domain attribution.
+        if blackwell_layout
+            && points
+                .iter()
+                .any(|p| !vf_freq_plausible_mhz(p.freq_default_mhz))
+        {
+            let provisional = segment_vf_points(&points);
+            let public_curve = self.public_vfp_curve_for_defaults();
+            derive_blackwell_vfp_defaults(&mut points, &provisional, public_curve.as_ref());
+        }
+
         // Runs are the plottable units (bank 0 packs GPC curve, mem
         // pstate bins, XBAR curve, ... back-to-back), and the runs also
         // carry the kind / domain attribution — see `segment_vf_points`.
@@ -5111,7 +6572,143 @@ impl PhysicalGpu {
             points,
             segments,
             raw_records,
+            fabric_ext_unavailable: blackwell_layout,
         })
+    }
+
+    /// Shared private VFP GetInfo stamp ladder used by every private
+    /// read/write path: modern 0x78604 → R535_WIDE 0x5A484 (512-bit mask
+    /// windows, needed for points ≥256) → gen-1 legacy 0x1481C. Returns
+    /// `(info, legacy_layout, accepted_magic)` where `legacy_layout` is true
+    /// for anything below the modern stamp (R535/R47x/R391 control geometry).
+    fn vfp_info_probe(
+        &self,
+    ) -> crate::Result<(
+        Box<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>,
+        bool,
+        u32,
+    )> {
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsGetInfo;
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE as Info;
+        let mut last = None;
+        for magic in [Info::MAGIC, Info::MAGIC_R535_WIDE, Info::MAGIC_LEGACY] {
+            let mut attempt = unsafe {
+                let b = Box::<Info>::new_zeroed();
+                let mut b = b.assume_init();
+                b.version = NvVersion::with_version(magic);
+                b
+            };
+            let st = unsafe {
+                NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *attempt).cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st) {
+                Ok(()) => return Ok((attempt, magic != Info::MAGIC, magic)),
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    last = Some(crate::Error::from(e));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo,
+                Status::IncompatibleStructVersion,
+            ))
+        }))
+    }
+
+    fn vfp_control_box(
+        info: &clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
+        legacy_info: bool,
+        stamp: u32,
+    ) -> Box<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> {
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE as Ctrl;
+        let mut b = unsafe {
+            let b = Box::<Ctrl>::new_zeroed();
+            b.assume_init()
+        };
+        b.version = NvVersion::with_version(stamp);
+        if vfp_control_uses_legacy_seed(stamp, legacy_info) {
+            b.legacy_seed_masks_from_info(info);
+        } else {
+            b.seed_masks_from_info(info);
+        }
+        b
+    }
+
+    fn vfp_control_clone(
+        src: &clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE,
+    ) -> Box<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> {
+        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE as Ctrl;
+        let mut b = unsafe {
+            let b = Box::<Ctrl>::new_zeroed();
+            b.assume_init()
+        };
+        b.version = src.version;
+        b.rest.copy_from_slice(&src.rest);
+        b
+    }
+
+    /// Fetch a mask-seeded private VFP GetControl snapshot across the
+    /// accepted control stamp tiers. Canonical 0x474604 modern layout is
+    /// tried first when the modern GetInfo answered; legacy-info drivers
+    /// start at the 0x14420 snapshot tier. The unsupported 0x16004 stamp is
+    /// NEVER sent (not accepted by Linux 620/GB10). Higher helper tiers
+    /// (0x62040/0xB407C/0x149484) are accepted by the shim but their output
+    /// geometry is unmodeled — only 0x474604 (Modern) and 0x14420 (Legacy)
+    /// are decoded; an unmodeled-only accept degrades to NotSupported.
+    fn vfp_control_get_snapshot(
+        &self,
+        info: &clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
+        legacy_info: bool,
+    ) -> crate::Result<(
+        Box<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>,
+        VfpControlLayout,
+        u32,
+    )> {
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsGetControl;
+        use clock::undocumented::clk_vfp_control as cfg;
+        let mut candidates: Vec<u32> = Vec::new();
+        if !legacy_info {
+            candidates.push(cfg::MAGIC);
+        }
+        candidates.extend_from_slice(&cfg::HELPER_TIERS);
+        let mut last: Option<crate::Error> = None;
+        for stamp in candidates {
+            let mut ctrl = Self::vfp_control_box(info, legacy_info, stamp);
+            let st = unsafe {
+                NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *ctrl).cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st) {
+                Ok(()) => {
+                    let Some(layout) = vfp_control_layout_for_stamp(stamp) else {
+                        // Candidates are ordered modeled-first, so an accept
+                        // beyond Modern/Legacy means the driver only exposes
+                        // an unmodeled helper geometry. Return explicit
+                        // NotSupported immediately: continuing used to let a
+                        // later candidate's -9 overwrite this verdict.
+                        trace!(
+                            "vfp_control_get_snapshot: unmodeled helper tier {stamp:#x} accepted; layout unmodeled -> NotSupported"
+                        );
+                        return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl,
+                            Status::NotSupported,
+                        )));
+                    };
+                    return Ok((ctrl, layout, stamp));
+                }
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    last = Some(crate::Error::from(e));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl,
+                Status::IncompatibleStructVersion,
+            ))
+        }))
     }
 
     /// Read the private ClockClient V/F-POINTS CONTROL override table
@@ -5125,101 +6722,15 @@ impl PhysicalGpu {
     pub fn clk_vf_control_private(&self) -> crate::Result<crate::clock::ClkVfControlPrivate> {
         #![allow(non_snake_case)]
         trace!("gpu.clk_vf_control_private()");
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetControl, NvAPI_GPU_ClockClkVfPointsGetInfo,
-        };
-        use clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE;
-
-        // Same stack-overflow hazard as clk_vf_points_private: the control
-        // block alone is 4.3 MB — allocate zeroed, never Box::new(default()).
-        //
-        // GetInfo stamp ladder (mirrors clk_vf_points_private): modern →
-        // R535-wide 369796 (512-bit mask window — the control seed then
-        // covers points ≥160, e.g. the XBAR curve's upper half whose
-        // mode/offset readback was blank under the gen-1 256-bit window)
-        // → gen-1 legacy 83996. `legacy_layout` here means "anything below
-        // the modern INFO accepted", which selects the gen1 CONTROL
-        // snapshot stamp (0x14420) — the R47x/R53x control whitelists
-        // reject the R582 canonical (0x474604) exactly like R391 does.
-        let mut info = None;
-        let mut info_last = None;
-        let mut legacy_layout = false;
-        for magic in [
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC_R535_WIDE,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC_LEGACY,
-        ] {
-            let mut attempt = unsafe {
-                let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-                let mut b = b.assume_init();
-                b.version = NvVersion::with_version(magic);
-                b
-            };
-            let st = unsafe {
-                NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *attempt).cast())
-            };
-            match crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-                .map_err(crate::Error::from)
-            {
-                Ok(()) => {
-                    info = Some(attempt);
-                    legacy_layout = magic != NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC;
-                    break;
-                }
-                Err(e) if e.nvapi_status() == Some(crate::Status::IncompatibleStructVersion) => {
-                    info_last = Some(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let info = match info {
-            Some(i) => i,
-            None => return Err(info_last.expect("info ladder is non-empty")),
-        };
-
-        let mut ctrl = unsafe {
-            let b = Box::<clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            // Volta takes the R610 snapshot magic (0x14420); the canonical
-            // 0x474604 AND the GT730 legacy stamp 0x16004 are both -9 there.
-            b.version = NvVersion::with_version(if legacy_layout {
-                clock::undocumented::clk_vfp_control::MAGIC_SNAPSHOT
-            } else {
-                clock::undocumented::clk_vfp_control::MAGIC
-            });
-            b
-        };
-        if legacy_layout {
-            // legacy mask = LE bitfield at rest[0..0x11] (17B, 136 bits);
-            // the R610 2×128B bank seed would smear GetInfo descriptor
-            // bytes into the control head, which the driver validates.
-            ctrl.legacy_seed_masks_from_info(&info);
-        } else {
-            ctrl.seed_masks_from_info(&info);
-        }
-        let st = unsafe {
-            NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *ctrl).cast())
-        };
-        let ctrl_err = crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st)
-            .map_err(crate::Error::from);
-        if let Err(ref e) = ctrl_err {
-            if e.nvapi_status() == Some(crate::Status::IncompatibleStructVersion) && !legacy_layout
-            {
-                ctrl.version =
-                    NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC_LEGACY);
-                ctrl.seed_masks_from_info(&info);
-                let st2 = unsafe {
-                    NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *ctrl).cast())
-                };
-                crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st2)
-                    .map_err(crate::Error::from)?;
-            } else {
-                ctrl_err?;
-            }
-        }
+        let (info, legacy_layout, _info_magic) = self.vfp_info_probe()?;
+        let (ctrl, control_layout, control_stamp) =
+            self.vfp_control_get_snapshot(&info, legacy_layout)?;
+        trace!(
+            "gpu.clk_vf_control_private(): info legacy={legacy_layout}, control stamp {control_stamp:#x}, layout {control_layout:?}"
+        );
 
         let mut points = Vec::new();
-        if legacy_layout {
+        if control_layout == VfpControlLayout::Legacy {
             // Volta legacy control records: the mode dword (rec+0x24) is
             // state-filled and readable (0 = stock/absolute, 1 = raw-delta
             // record stored by a SET); the value lives at rec+0x38 in USER
@@ -5328,76 +6839,24 @@ impl PhysicalGpu {
         trace!(
             "gpu.set_vfp_point_private(bank={bank}, idx={idx}, freq_mode={freq_mode}, value={value})"
         );
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetControl, NvAPI_GPU_ClockClkVfPointsGetInfo,
-            NvAPI_GPU_ClockClkVfPointsSetControl,
-        };
-        use clock::undocumented::{
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
-        };
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsSetControl;
 
         if bank > 1 || idx >= clock::undocumented::clk_vfp_control::POINTS {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
         // 1. GetInfo → seed bank masks (mandatory, same as the read path).
-        // R610 stamp first; Volta rejects it (-9) and takes the LEGACY
-        // small-table layout, which has a different control geometry.
-        let mut info: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            b.version =
-                NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC);
-            b
-        };
-        let st =
-            unsafe { NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast()) };
-        let info_err = crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-            .map_err(crate::Error::from);
-        let mut legacy_layout = false;
-        if let Err(ref e) = info_err {
-            if e.nvapi_status() == Some(crate::Status::IncompatibleStructVersion) {
-                legacy_layout = true;
-                info.version = NvVersion::with_version(
-                    NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC_LEGACY,
-                );
-                let st2 = unsafe {
-                    NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast())
-                };
-                crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st2)
-                    .map_err(crate::Error::from)?;
-            } else {
-                info_err?;
-            }
-        }
+        // Full ladder: modern → R535_WIDE → legacy (previously skipped
+        // R535_WIDE, so R535-era drivers rejected the write with -9).
+        let (info, legacy_info, _info_magic) = self.vfp_info_probe()?;
+        // 2. GetControl snapshot with seeded masks — the RMW source (tries
+        // the control helper tiers, never sends the unsupported 0x16004).
+        let (mut snapshot, control_layout, control_stamp) =
+            self.vfp_control_get_snapshot(&info, legacy_info)?;
+        let original = Self::vfp_control_clone(&snapshot);
 
-        // 2. GetControl snapshot with seeded masks — the RMW source.
-        // Use unsafe { zeroed() } not default() — the 4MB rest[] array
-        // would overflow the stack when Box::new moves it from stack to heap.
-        let mut snapshot: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        snapshot.version = sys::api::NvVersion::with_version(if legacy_layout {
-            clock::undocumented::clk_vfp_control::MAGIC_SNAPSHOT
-        } else {
-            clock::undocumented::clk_vfp_control::MAGIC
-        });
-        if legacy_layout {
-            snapshot.legacy_seed_masks_from_info(&info);
-        } else {
-            snapshot.seed_masks_from_info(&info);
-        }
-        let st = unsafe {
-            NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *snapshot).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st)
-            .map_err(crate::Error::from)?;
-
-        // 3. Patch the snapshot IN PLACE (no clone — the 4MB struct
-        // would overflow the stack if cloned). We restore it on mismatch.
-        if legacy_layout {
+        // 3. Patch the snapshot IN PLACE (original copy kept for rollback).
+        if control_layout == VfpControlLayout::Legacy {
             // Volta legacy SET (538.78 sub_180258570 case 0x14420): the
             // 0x44 records are read as mode@rec+0 (0 = abs u32 kHz, 1 =
             // delta i16, other = silently skipped) + value@rec+0x24. The
@@ -5416,8 +6875,9 @@ impl PhysicalGpu {
             let (mode, raw) = if freq_mode {
                 (0u32, value)
             } else {
-                // mode-1 raw: low i16 is the control word (R610 convention)
-                (1u32, (value as u16) as u32)
+                // mode-1 raw: low i16 control word, sign-extended to the full
+                // dword (same convention as the R610 wire i16 path).
+                (1u32, (value as i16 as i32) as u32)
             };
             snapshot
                 .legacy_set_mode_value(idx, mode, raw)
@@ -5445,21 +6905,8 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)
             .map_err(crate::Error::from)?;
 
-        // 5. Readback + verify
-        let mut verify: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        verify.version = sys::api::NvVersion::with_version(if legacy_layout {
-            clock::undocumented::clk_vfp_control::MAGIC_SNAPSHOT
-        } else {
-            clock::undocumented::clk_vfp_control::MAGIC
-        });
-        if legacy_layout {
-            verify.legacy_seed_masks_from_info(&info);
-        } else {
-            verify.seed_masks_from_info(&info);
-        }
+        // 5. Readback + verify (same accepted control stamp/seeds).
+        let mut verify = Self::vfp_control_box(&info, legacy_info, control_stamp);
         let readback = self.vfp_post_set_readback(&mut verify)?;
 
         // Readback unavailable (-9 persisted through retries): report what we
@@ -5467,7 +6914,7 @@ impl PhysicalGpu {
         // the not-yet-settled verify block here would invent wrong values.
         let retained_mode = if !readback {
             0
-        } else if legacy_layout {
+        } else if control_layout == VfpControlLayout::Legacy {
             // rec+0x24 is the ONE state-filled, readable-back field: the
             // marker probe showed the driver overwriting user input here.
             // A mode-1 SET reading back as 1 = storage proof; 0 = dropped.
@@ -5475,7 +6922,7 @@ impl PhysicalGpu {
         } else {
             verify.mode(bank, idx).unwrap_or(0)
         };
-        let retained_value = if !readback || legacy_layout {
+        let retained_value = if !readback || control_layout == VfpControlLayout::Legacy {
             // -9 window: report what we sent. Legacy layout: the value dword
             // (rec+0x38) is USER space — GetControl echoes the current call's
             // input over it, so a stored value is structurally unreadable
@@ -5488,7 +6935,7 @@ impl PhysicalGpu {
 
         // For mode 0: value must match exactly
         // For mode 1: low i16 must match
-        let ok = if !readback || legacy_layout {
+        let ok = if !readback || control_layout == VfpControlLayout::Legacy {
             // NO readback verify on legacy: both candidate readback fields
             // are structurally unusable (rec+0x38 is user-echo — a GET
             // overwrites it with the current call's input; rec+0x24 reads
@@ -5506,10 +6953,11 @@ impl PhysicalGpu {
         };
 
         if !ok {
-            // restore the original snapshot (best effort)
-            let _ = unsafe {
-                NvAPI_GPU_ClockClkVfPointsSetControl(self.0, ptr::from_ref(&*snapshot).cast())
+            // restore the original pre-patch snapshot; propagate restore failure.
+            let st = unsafe {
+                NvAPI_GPU_ClockClkVfPointsSetControl(self.0, ptr::from_ref(&*original).cast())
             };
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)?;
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
@@ -5545,9 +6993,7 @@ impl PhysicalGpu {
         trace!(
             "gpu.clk_vf_calibrate_private({idx_lo}..={idx_hi}, pt_step={pt_step}, d_step={d_step}, dmax={dmax})"
         );
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetInfo, NvAPI_GPU_ClockClkVfPointsGetStatus,
-        };
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsGetStatus;
         use clock::undocumented::{
             NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
             NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE,
@@ -5569,18 +7015,9 @@ impl PhysicalGpu {
         let dmax = dmax.clamp(200, 1000);
 
         // baseline: info + seeded status read (the ladder reuses `info` to
-        // re-read status after each write)
-        let mut info: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            b.version =
-                NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC);
-            b
-        };
-        let st =
-            unsafe { NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-            .map_err(crate::Error::from)?;
+        // re-read status after each write). Use the shared ladder so
+        // R535_WIDE / legacy drivers calibrate too.
+        let (info, _legacy_info, _info_magic) = self.vfp_info_probe()?;
         let read_status = |info: &NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE| {
             let mut s = Box::new(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE::default());
             info.seed_status_header(&mut s);
@@ -5594,6 +7031,7 @@ impl PhysicalGpu {
         let baseline = read_status(&info)?;
 
         let ladder: Vec<i64> = (0..=dmax).step_by(d_step as usize).collect();
+        let blackwell_vf = self.is_blackwell_vf_layout();
         let mut out = Vec::new();
         let mut n = 0usize;
         for idx in idx_lo..=idx_hi {
@@ -5608,9 +7046,16 @@ impl PhysicalGpu {
             // Pascal type-1 decode: frequency terms are doubled
             let typ = baseline.record_type(BANK, idx).unwrap_or(0);
             let div: i64 = if typ == 1 { 2 } else { 1 };
-            let def = baseline.freq_default_mhz(BANK, idx).unwrap_or(0) as i64 / div;
+            let mut def = baseline.freq_default_mhz(BANK, idx).unwrap_or(0) as i64 / div;
             let volt_mv = baseline.voltage_uv(BANK, idx).unwrap_or(0) / 1000;
             let base_cur = baseline.freq_current_mhz(BANK, idx).unwrap_or(0) as i64 / div;
+            // Blackwell/GB sparse records zero +0x68; the populated +0x24
+            // static/current term is the only grounded default source (and
+            // matches the public VFP default 127/127 on GB10). Never
+            // fabricate: only adopt it when nonzero and plausible.
+            if def == 0 && (1..=10_000).contains(&base_cur) && blackwell_vf {
+                def = base_cur;
+            }
             let push = |out: &mut Vec<crate::clock::ClkVfCalPoint>,
                         kind: crate::clock::ClkVfCalKind| {
                 out.push(crate::clock::ClkVfCalPoint {
@@ -5712,77 +7157,22 @@ impl PhysicalGpu {
         delta_mhz: i16,
     ) -> crate::Result<()> {
         trace!("gpu.set_vfp_range_private(bank={bank}, {start}..={end}, delta={delta_mhz})");
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetControl, NvAPI_GPU_ClockClkVfPointsGetInfo,
-            NvAPI_GPU_ClockClkVfPointsSetControl,
-        };
-        use clock::undocumented::{
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
-        };
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsSetControl;
 
         if bank > 1 || start > end || end >= clock::undocumented::clk_vfp_control::POINTS {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
-        // 1. GetInfo → seed masks. Volta rejects the R610 stamp (-9) and
-        // takes the LEGACY small-table layout — its control geometry is
-        // handled below (see set_vfp_point_private for the full map).
-        let mut info: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            b.version =
-                NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC);
-            b
-        };
-        let st =
-            unsafe { NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast()) };
-        let info_err = crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-            .map_err(crate::Error::from);
-        let mut legacy_layout = false;
-        if let Err(ref e) = info_err {
-            if e.nvapi_status() == Some(crate::Status::IncompatibleStructVersion) {
-                legacy_layout = true;
-                info.version = NvVersion::with_version(
-                    NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC_LEGACY,
-                );
-                let st2 = unsafe {
-                    NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast())
-                };
-                eprintln!(
-                    "DBG range: getinfo fallback stamp={:#x} st={st2:#x}",
-                    NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC_LEGACY
-                );
-                crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st2)
-                    .map_err(crate::Error::from)?;
-            } else {
-                info_err?;
-            }
-        }
-
-        // 2. GetControl snapshot (on heap, zeroed to avoid stack overflow)
-        let mut snapshot: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        snapshot.version = sys::api::NvVersion::with_version(if legacy_layout {
-            clock::undocumented::clk_vfp_control::MAGIC_SNAPSHOT
-        } else {
-            clock::undocumented::clk_vfp_control::MAGIC
-        });
-        if legacy_layout {
-            snapshot.legacy_seed_masks_from_info(&info);
-        } else {
-            snapshot.seed_masks_from_info(&info);
-        }
-        let st = unsafe {
-            NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *snapshot).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st)
-            .map_err(crate::Error::from)?;
+        // 1. GetInfo ladder (modern → R535_WIDE → legacy); previously the
+        // write path skipped R535_WIDE and failed -9 on R535-era drivers.
+        let (info, legacy_info, _info_magic) = self.vfp_info_probe()?;
+        // 2. GetControl snapshot across the accepted control tiers.
+        let (mut snapshot, control_layout, control_stamp) =
+            self.vfp_control_get_snapshot(&info, legacy_info)?;
+        let original = Self::vfp_control_clone(&snapshot);
 
         // 3. Patch every point in [start, end] in-place
-        if legacy_layout {
+        if control_layout == VfpControlLayout::Legacy {
             // one RMW over the contiguous range (mode-1 delta i16 per
             // point, SET map = mode@rec+0 + value@rec+0x24); scrub every
             // other masked record to neutral so the GET-echoed flag bytes
@@ -5790,14 +7180,14 @@ impl PhysicalGpu {
             if bank != 0 {
                 return Err(crate::Error::ArgumentRange(Default::default()));
             }
-            for r in 0..132usize {
+            for r in 0..255usize {
                 if !(start..=end).contains(&r) {
                     snapshot.legacy_set_neutral(r);
                 }
             }
             for idx in start..=end {
                 snapshot
-                    .legacy_set_mode_value(idx, 1, (delta_mhz as u16) as u32)
+                    .legacy_set_mode_value(idx, 1, (delta_mhz as i32) as u32)
                     .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
             }
         } else {
@@ -5822,26 +7212,30 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)
             .map_err(crate::Error::from)?;
 
-        if legacy_layout {
+        if control_layout == VfpControlLayout::Legacy {
             // no readback verify on legacy — the value field is user-echo
             // (unreadable) and the mode dword does not mirror user input
             // (see set_vfp_point_private); the SET status is the gate.
             return Ok(());
         }
 
-        // 5. Readback first + last point's mode to verify SET succeeded
-        let mut verify: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        verify.version =
-            sys::api::NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC);
-        verify.seed_masks_from_info(&info);
-        if self.vfp_post_set_readback(&mut verify)? && verify.mode(bank, start).unwrap_or(0) != 1 {
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl,
-                Status::NotSupported,
-            )));
+        // 5. Readback first + last point's mode and delta value.
+        let mut verify = Self::vfp_control_box(&info, legacy_info, control_stamp);
+        if self.vfp_post_set_readback(&mut verify)? {
+            let start_ok = verify.mode(bank, start).unwrap_or(0) == 1
+                && (verify.value(bank, start).unwrap_or(0) as i16) == delta_mhz;
+            let end_ok = verify.mode(bank, end).unwrap_or(0) == 1
+                && (verify.value(bank, end).unwrap_or(0) as i16) == delta_mhz;
+            if !start_ok || !end_ok {
+                let st = unsafe {
+                    NvAPI_GPU_ClockClkVfPointsSetControl(self.0, ptr::from_ref(&*original).cast())
+                };
+                restore_set_status(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)?;
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl,
+                    Status::NotSupported,
+                )));
+            }
         }
 
         Ok(())
@@ -5863,14 +7257,7 @@ impl PhysicalGpu {
             "gpu.set_vfp_range_per_point_private(bank={bank}, {start}..={end}, {} pts)",
             deltas.len()
         );
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetControl, NvAPI_GPU_ClockClkVfPointsGetInfo,
-            NvAPI_GPU_ClockClkVfPointsSetControl,
-        };
-        use clock::undocumented::{
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
-        };
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsSetControl;
 
         if bank > 1 || start > end || end >= clock::undocumented::clk_vfp_control::POINTS {
             return Err(crate::Error::ArgumentRange(Default::default()));
@@ -5879,42 +7266,40 @@ impl PhysicalGpu {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
-        let mut info: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            b.version =
-                NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC);
-            b
-        };
-        let st =
-            unsafe { NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-            .map_err(crate::Error::from)?;
+        // Shared Info ladder + control tier probe (previously modern-only,
+        // which failed -9 on Volta/R535-era drivers where reads still work).
+        let (info, legacy_info, _info_magic) = self.vfp_info_probe()?;
+        let (mut snapshot, control_layout, control_stamp) =
+            self.vfp_control_get_snapshot(&info, legacy_info)?;
+        let original = Self::vfp_control_clone(&snapshot);
 
-        let mut snapshot: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        snapshot.version =
-            sys::api::NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC);
-        snapshot.seed_masks_from_info(&info);
-        let st = unsafe {
-            NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *snapshot).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st)
-            .map_err(crate::Error::from)?;
-
-        let user_type = if bank == 0 { 8 } else { 6 };
-        for (offset, idx) in (start..=end).enumerate() {
-            snapshot
-                .set_mask_bit(bank, idx)
-                .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-            snapshot
-                .set_record_type(bank, idx, user_type)
-                .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-            snapshot
-                .set_delta(bank, idx, deltas[offset])
-                .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+        if control_layout == VfpControlLayout::Legacy {
+            if bank != 0 {
+                return Err(crate::Error::ArgumentRange(Default::default()));
+            }
+            for r in 0..255usize {
+                if !(start..=end).contains(&r) {
+                    snapshot.legacy_set_neutral(r);
+                }
+            }
+            for (offset, idx) in (start..=end).enumerate() {
+                snapshot
+                    .legacy_set_mode_value(idx, 1, (deltas[offset] as i32) as u32)
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+            }
+        } else {
+            let user_type = if bank == 0 { 8 } else { 6 };
+            for (offset, idx) in (start..=end).enumerate() {
+                snapshot
+                    .set_mask_bit(bank, idx)
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+                snapshot
+                    .set_record_type(bank, idx, user_type)
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+                snapshot
+                    .set_delta(bank, idx, deltas[offset])
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+            }
         }
 
         let st = unsafe {
@@ -5923,19 +7308,27 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)
             .map_err(crate::Error::from)?;
 
-        // verify the first point took mode=1
-        let mut verify: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        verify.version =
-            sys::api::NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC);
-        verify.seed_masks_from_info(&info);
-        if self.vfp_post_set_readback(&mut verify)? && verify.mode(bank, start).unwrap_or(0) != 1 {
-            return Err(crate::Error::Nvapi(crate::NvapiError::new(
-                sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl,
-                Status::NotSupported,
-            )));
+        if control_layout == VfpControlLayout::Legacy {
+            return Ok(());
+        }
+
+        // verify first + last point took mode=1 with the requested value
+        let mut verify = Self::vfp_control_box(&info, legacy_info, control_stamp);
+        if self.vfp_post_set_readback(&mut verify)? {
+            let start_ok = verify.mode(bank, start).unwrap_or(0) == 1
+                && (verify.value(bank, start).unwrap_or(0) as i16) == deltas[0];
+            let end_ok = verify.mode(bank, end).unwrap_or(0) == 1
+                && (verify.value(bank, end).unwrap_or(0) as i16) == deltas[deltas.len() - 1];
+            if !start_ok || !end_ok {
+                let st = unsafe {
+                    NvAPI_GPU_ClockClkVfPointsSetControl(self.0, ptr::from_ref(&*original).cast())
+                };
+                restore_set_status(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)?;
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl,
+                    Status::NotSupported,
+                )));
+            }
         }
         Ok(())
     }
@@ -5962,75 +7355,62 @@ impl PhysicalGpu {
     /// the bank has no points (an empty GPU, e.g. during hot-remove).
     pub fn reset_vfp_private(&self, bank: usize, only_mode: Option<u32>) -> crate::Result<usize> {
         trace!("gpu.reset_vfp_private(bank={bank}, only_mode={only_mode:?})");
-        use crate::sys::api::{
-            NvAPI_GPU_ClockClkVfPointsGetControl, NvAPI_GPU_ClockClkVfPointsGetInfo,
-            NvAPI_GPU_ClockClkVfPointsSetControl,
-        };
-        use clock::undocumented::{
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE,
-            NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE,
-        };
+        use crate::sys::api::NvAPI_GPU_ClockClkVfPointsSetControl;
 
         if bank > 1 {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
 
-        // 1. GetInfo → point masks + descriptors (mandatory seed).
-        let mut info: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();
-            let mut b = b.assume_init();
-            b.version =
-                NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE::MAGIC);
-            b
-        };
-        let st =
-            unsafe { NvAPI_GPU_ClockClkVfPointsGetInfo(self.0, ptr::from_mut(&mut *info).cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetInfo, st)
-            .map_err(crate::Error::from)?;
-
-        // 2. GetControl snapshot with seeded masks — the RMW source.
-        let mut snapshot: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-            let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-            b.assume_init()
-        };
-        snapshot.version =
-            sys::api::NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC);
-        snapshot.seed_masks_from_info(&info);
-        let st = unsafe {
-            NvAPI_GPU_ClockClkVfPointsGetControl(self.0, ptr::from_mut(&mut *snapshot).cast())
-        };
-        crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsGetControl, st)
-            .map_err(crate::Error::from)?;
+        // Shared Info ladder + control tier probe: previously modern-only,
+        // so whole-bank reset failed -9 on Volta/R535-era drivers.
+        let (info, legacy_info, _info_magic) = self.vfp_info_probe()?;
+        let (mut snapshot, control_layout, control_stamp) =
+            self.vfp_control_get_snapshot(&info, legacy_info)?;
+        let original = Self::vfp_control_clone(&snapshot);
 
         // 3. Patch every PRESENT point to mode 0 / value 0 (clear override).
-        // `only_mode` restricts the clear to points currently in that mode
-        // (0 = absolute kHz, 1 = raw delta) — None clears BOTH (mode-1
-        // leftovers otherwise survive: writing mode 0/0 over a mode-1 point
-        // is the clear for either mode).
-        // The record type byte (8 for bank 0, 6 for bank 1) is the
-        // CONTROL-family user type, not the GetStatus type — same as the
-        // single-point setter. `seed_masks_from_info` already set the mask
-        // bits for present points, so we only need to patch the record body.
-        let user_type = if bank == 0 { 8 } else { 6 };
         let mut written = 0usize;
         let mut first_patched: Option<usize> = None;
-        for idx in 0..clock::undocumented::clk_vfp_control::POINTS {
-            if !info.point_present(bank, idx).unwrap_or(false) {
-                continue;
+        let mut last_patched: Option<usize> = None;
+        if control_layout == VfpControlLayout::Legacy {
+            if bank != 0 {
+                return Err(crate::Error::ArgumentRange(Default::default()));
             }
-            if let Some(want) = only_mode {
-                if snapshot.mode(bank, idx).unwrap_or(0) != want {
-                    continue;
+            // Legacy normalized geometry: mode@rec+0 + value@rec+0x24.
+            // Scrub all records neutral (mode 0 / value 0); count present
+            // bits from the info mask. Legacy SET is effectively inert on
+            // R391 (write matrix), so the SET status is the gate.
+            for r in 0..255usize {
+                snapshot.legacy_set_neutral(r);
+            }
+            for r in 0..255usize {
+                if info.rest[r / 8] & (1 << (r % 8)) != 0 {
+                    first_patched.get_or_insert(r);
+                    last_patched = Some(r);
+                    written += 1;
                 }
             }
-            snapshot
-                .set_record_type(bank, idx, user_type)
-                .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-            snapshot
-                .set_absolute(bank, idx, 0)
-                .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
-            first_patched.get_or_insert(idx);
-            written += 1;
+        } else {
+            let user_type = if bank == 0 { 8 } else { 6 };
+            for idx in 0..clock::undocumented::clk_vfp_control::POINTS {
+                if !info.point_present(bank, idx).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(want) = only_mode {
+                    if snapshot.mode(bank, idx).unwrap_or(0) != want {
+                        continue;
+                    }
+                }
+                snapshot
+                    .set_record_type(bank, idx, user_type)
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+                snapshot
+                    .set_absolute(bank, idx, 0)
+                    .ok_or_else(|| crate::Error::ArgumentRange(Default::default()))?;
+                first_patched.get_or_insert(idx);
+                last_patched = Some(idx);
+                written += 1;
+            }
         }
 
         // 4. SetControl — pass the Box's inner pointer.
@@ -6040,27 +7420,24 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)
             .map_err(crate::Error::from)?;
 
-        // 5. Readback + verify the first present point took mode 0 / value 0.
-        // A present-but-empty bank (written==0) skips verification: there is
-        // no point to read back, and the SET was a no-op snapshot round-trip.
-        if written > 0 {
-            let mut verify: Box<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE> = unsafe {
-                let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE>::new_zeroed();
-                b.assume_init()
-            };
-            verify.version =
-                sys::api::NvVersion::with_version(clock::undocumented::clk_vfp_control::MAGIC);
-            verify.seed_masks_from_info(&info);
-
-            // find the first PATCHED point and confirm mode==0, value==0
-            // (with only_mode, untouched points keep their mode). The -9
-            // settling window (see vfp_post_set_readback) skips the check —
-            // the SET status is the gate, same as every write path above.
+        // 5. Readback + verify the first and last patched points took
+        // mode 0 / value 0. Present-but-empty bank (written==0) skips.
+        if written > 0 && control_layout == VfpControlLayout::Modern {
+            let mut verify = Self::vfp_control_box(&info, legacy_info, control_stamp);
+            // The -9 settling window (see vfp_post_set_readback) skips the
+            // check — the SET status is the gate, same as every write path.
             if self.vfp_post_set_readback(&mut verify)? {
-                if let Some(idx) = first_patched {
+                for idx in [first_patched, last_patched].into_iter().flatten() {
                     let mode = verify.mode(bank, idx).unwrap_or(1);
                     let value = verify.value(bank, idx).unwrap_or(1);
                     if mode != 0 || value != 0 {
+                        let st = unsafe {
+                            NvAPI_GPU_ClockClkVfPointsSetControl(
+                                self.0,
+                                ptr::from_ref(&*original).cast(),
+                            )
+                        };
+                        restore_set_status(sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl, st)?;
                         return Err(crate::Error::Nvapi(crate::NvapiError::new(
                             sys::Api::NvAPI_GPU_ClockClkVfPointsSetControl,
                             Status::NotSupported,
@@ -6080,111 +7457,276 @@ impl PhysicalGpu {
     // (probe_vfe example); SETs are elevation-gated and stay at this layer.
 
     /// PerfVfeEqu GET_INFO (ID 0x8D49471C, RM 0x2080A0B5): equation
-    /// directory — mask + per-entry type/name. No input seeding needed.
+    /// directory — mask + per-entry type/name. Tier ladder follows the
+    /// accepted stamps {83996, 209092, 221508, 885828}; the 83996 tier is
+    /// tried first because its entry offsets are the only live-calibrated
+    /// ones (larger tiers decode the common 1024-B mask@+4 and leave entries
+    /// empty rather than guessing offsets). The echoed stamp is validated.
     pub fn vfe_equ_info(&self) -> crate::Result<crate::clock::VfeEquInfo> {
         trace!("gpu.vfe_equ_info()");
-        use crate::sys::api::NvAPI_GPU_PerfVfeEquGetInfo;
-        use clock::undocumented::{NV_PERF_VFE_EQU_INFO, vfe_equ_info};
+        let mut cache = BTreeMap::new();
+        self.vfe_equ_info_cached(&mut cache)
+    }
 
-        let mut buf = vec![0u8; vfe_equ_info::SIZE];
-        buf[0..4].copy_from_slice(&vfe_equ_info::MAGIC.to_le_bytes());
-        let st = unsafe { NvAPI_GPU_PerfVfeEquGetInfo(self.0, buf.as_mut_ptr().cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetInfo, st)
-            .map_err(crate::Error::from)?;
-        let s: &NV_PERF_VFE_EQU_INFO = unsafe { &*buf.as_ptr().cast() };
-
-        let mut out = crate::clock::VfeEquInfo::default();
-        for i in 0..vfe_equ_info::MAX_ENTRIES {
-            if s.mask_bit(i).unwrap_or(false) {
-                out.mask_bits.push(i as u32);
+    /// Tier ladder over EquInfo with a per-call tier cache: each stamp is
+    /// fetched at most once, so the paired 885828 mask needed by
+    /// [`Self::vfe_equ_control_solver`] is not fetched again if it was
+    /// already read for the directory result.
+    fn vfe_equ_info_cached(
+        &self,
+        cache: &mut BTreeMap<u32, crate::clock::VfeEquInfo>,
+    ) -> crate::Result<crate::clock::VfeEquInfo> {
+        use clock::undocumented::vfe_equ_info;
+        let mut last = crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeEquGetInfo,
+            Status::IncompatibleStructVersion,
+        ));
+        for stamp in vfe_equ_info::ACCEPTED_STAMPS {
+            match fetch_cached_tier(cache, stamp, |s| self.vfe_equ_info_tier(s)) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    trace!("vfe_equ_info: stamp {stamp} failed: {e}");
+                    last = e;
+                }
             }
-            if let Some(t) = s.entry_type(i).filter(|&t| t != 0) {
-                out.entries.push(crate::clock::VfeEquInfoEntry {
+        }
+        Err(last)
+    }
+
+    /// Fetch + decode one PerfVfeEqu GetInfo tier. Buffer size equals the
+    /// accepted stamp (83996/209092/221508/885828); mask is always 1024 B at
+    /// +4. Entry decoding only for 83996 (entries@1244 stride 72, type@+8).
+    fn vfe_equ_info_tier(&self, stamp: u32) -> crate::Result<crate::clock::VfeEquInfo> {
+        use crate::sys::api::NvAPI_GPU_PerfVfeEquGetInfo;
+        use clock::undocumented::vfe_equ_info;
+        let size = stamp as usize;
+        if size < vfe_equ_info::MASK + vfe_equ_info::MASK_LEN {
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        }
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(&stamp.to_le_bytes());
+        let st = unsafe { NvAPI_GPU_PerfVfeEquGetInfo(self.0, buf.as_mut_ptr().cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetInfo, st)?;
+        if read_u32(&buf, 0) != stamp {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeEquGetInfo,
+                Status::IncompatibleStructVersion,
+            )));
+        }
+        let mask_bits = vfe_mask_bits(&buf, vfe_equ_info::MASK, vfe_equ_info::MASK_LEN);
+        if mask_bits.is_empty() {
+            // A status-0 empty mask is the fake skeleton shape — reject so
+            // the ladder tries the next tier instead of reporting success.
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeEquGetInfo,
+                Status::DataNotFound,
+            )));
+        }
+        let entries_decoded = stamp == vfe_equ_info::MAGIC;
+        let mut entries = Vec::new();
+        if entries_decoded {
+            for i in 0..8192usize {
+                let base = vfe_equ_info::ENTRIES + vfe_equ_info::STRIDE * i;
+                if base + vfe_equ_info::STRIDE > buf.len() {
+                    break;
+                }
+                let t = read_u32(&buf, base + vfe_equ_info::TYPE);
+                if t == 0 {
+                    continue;
+                }
+                let name = u16::from_le_bytes(
+                    buf[base + vfe_equ_info::NAME..base + vfe_equ_info::NAME + 2]
+                        .try_into()
+                        .unwrap(),
+                );
+                let aux = u16::from_le_bytes(
+                    buf[base + vfe_equ_info::AUX..base + vfe_equ_info::AUX + 2]
+                        .try_into()
+                        .unwrap(),
+                );
+                let mut dwords = Vec::with_capacity(8);
+                let payload = base + vfe_equ_info::PAYLOAD;
+                for k in 0..8 {
+                    if payload + 4 * k + 4 > buf.len() {
+                        break;
+                    }
+                    dwords.push(read_u32(&buf, payload + 4 * k));
+                }
+                entries.push(crate::clock::VfeEquInfoEntry {
                     index: i as u32,
                     entry_type: t,
-                    name: s.entry_name(i).unwrap_or(0),
-                    aux: s.entry_aux(i).unwrap_or(0),
-                    dwords: s.entry_dwords(i, 8).unwrap_or_default(),
+                    name,
+                    aux,
+                    dwords,
                 });
             }
         }
-        Ok(out)
+        Ok(crate::clock::VfeEquInfo {
+            stamp,
+            entries_decoded,
+            mask_bits,
+            entries,
+        })
     }
 
-    /// PerfVfeEqu GET_CONTROL (ID 0x4C75C9FE, RM 0x2080A0B6). Seeds the
-    /// input mask from GetInfo (proper cascade), falls back to seeding the
-    /// first 64 bits if info fails. Tries the largest capacity magic first,
-    /// then the live-verified smaller one.
+    /// One EquControl attempt with the exact info-mask bits copied verbatim
+    /// (never expanded to u32::MAX) at capacity stamp `stamp`. Returns None
+    /// when the handler rejects or answers with a skeleton; the caller walks
+    /// the tier table.
+    fn vfe_equ_control_try(
+        &self,
+        stamp: u32,
+        info_mask: &[u8],
+    ) -> Option<crate::clock::VfeEquControl> {
+        use crate::sys::api::NvAPI_GPU_PerfVfeEquGetControl;
+        use clock::undocumented::vfe_equ_control;
+        let size = stamp as usize;
+        if size < vfe_equ_control::ENTRIES || info_mask.len() < vfe_equ_control::MASK_LEN {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(&stamp.to_le_bytes());
+        buf[vfe_equ_control::MASK..vfe_equ_control::MASK + vfe_equ_control::MASK_LEN]
+            .copy_from_slice(&info_mask[..vfe_equ_control::MASK_LEN]);
+        let st = unsafe { NvAPI_GPU_PerfVfeEquGetControl(self.0, buf.as_mut_ptr().cast()) };
+        if crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetControl, st).is_err() {
+            return None;
+        }
+        if read_u32(&buf, 0) != stamp {
+            return None;
+        }
+        let mask_bits = vfe_mask_bits(&buf, vfe_equ_control::MASK, vfe_equ_control::MASK_LEN);
+        // Fake skeleton: zero mask echo or no nonzero payload words after
+        // the header entry region.
+        if mask_bits.is_empty() {
+            return None;
+        }
+        let payload_nz = buf[vfe_equ_control::ENTRIES..]
+            .chunks_exact(4)
+            .any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0);
+        if !payload_nz {
+            return None;
+        }
+        let mut entries = Vec::new();
+        for i in mask_bits.iter().copied() {
+            let base = vfe_equ_control::ENTRIES + vfe_equ_control::STRIDE * i as usize;
+            if base + vfe_equ_control::STRIDE > buf.len() {
+                continue;
+            }
+            let t = read_u32(&buf, base + vfe_equ_control::TYPE);
+            if t == 0 {
+                continue;
+            }
+            let mut dwords = Vec::with_capacity(8);
+            for k in 0..8 {
+                dwords.push(read_u32(&buf, base + 4 * k));
+            }
+            entries.push(crate::clock::VfeEquControlEntry {
+                index: i,
+                type_raw: t,
+                dwords,
+            });
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some(crate::clock::VfeEquControl {
+            stamp,
+            mask_bits,
+            entries,
+        })
+    }
+
+    /// Solve EquControl over the paired tier table. Each EquInfo tier's mask
+    /// (1024 B @+4) is paired with its matching EquControl capacity stamps:
+    /// strongest pair first (885828 -> 1410116/352580, then 221508 -> ...,
+    /// 209092 -> ..., 83996 -> 85016). `cache` holds every EquInfo tier
+    /// already fetched in this call, so a paired tier is never fetched twice
+    /// and `vfe_tables()` can share its directory result with the solver.
+    fn vfe_equ_control_solver(
+        &self,
+        cache: &mut BTreeMap<u32, crate::clock::VfeEquInfo>,
+    ) -> crate::Result<crate::clock::VfeEquControl> {
+        use clock::undocumented::vfe_tiers;
+        let mut last = crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeEquGetControl,
+            Status::IncompatibleStructVersion,
+        ));
+        for pair in vfe_tiers::EQU_TIERS {
+            let info =
+                match fetch_cached_tier(cache, pair.info_stamp, |s| self.vfe_equ_info_tier(s)) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        trace!("vfe_equ_control: info tier {} failed: {e}", pair.info_stamp);
+                        last = e;
+                        continue;
+                    }
+                };
+            let mask = vfe_mask_bytes_from_bits(&info.mask_bits);
+            for &control_stamp in pair.control_stamps {
+                if let Some(ctrl) = self.vfe_equ_control_try(control_stamp, &mask) {
+                    trace!(
+                        "vfe_equ_control: paired info {} with control {} ({} entries)",
+                        pair.info_stamp,
+                        control_stamp,
+                        ctrl.entries.len()
+                    );
+                    return Ok(ctrl);
+                }
+                trace!(
+                    "vfe_equ_control: pair info {} -> control {} rejected/skeleton",
+                    pair.info_stamp, control_stamp
+                );
+            }
+            last = crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeEquGetControl,
+                Status::NotSupported,
+            ));
+        }
+        Err(last)
+    }
+
+    /// PerfVfeEqu GET_CONTROL (ID 0x4C75C9FE, RM 0x2080A0B6). Pairs each
+    /// accepted EquInfo tier with its matching EquControl tier and copies
+    /// the exact mask bits (no u32::MAX expansion). Falls back across all
+    /// modeled capacity classes; zero-seed status-0 skeletons are rejected.
+    /// `crate::clock::VfeTablesSnapshot` via [`Self::vfe_tables`] gives a
+    /// partial-result view that preserves the other three tables on failure.
     pub fn vfe_equ_control(&self) -> crate::Result<crate::clock::VfeEquControl> {
         trace!("gpu.vfe_equ_control()");
-        use crate::sys::api::NvAPI_GPU_PerfVfeEquGetControl;
-        use clock::undocumented::{NV_PERF_VFE_EQU_CONTROL, vfe_equ_control, vfe_equ_info};
+        let mut cache = BTreeMap::new();
+        self.vfe_equ_control_solver(&mut cache)
+    }
 
-        let info = self.vfe_equ_info().ok();
-        let mut buf = vec![0u8; vfe_equ_control::SIZE_MAX];
-        // helper view over the raw buffer
-        macro_rules! view {
-            ($b:expr) => {
-                unsafe { &*($b.as_ptr().cast::<NV_PERF_VFE_EQU_CONTROL>()) }
-            };
+    /// Partial-result PerfVFE reader: each of the four tables is queried
+    /// independently and stored even if another sub-query fails. This is the
+    /// API that closes F105/G34 (previously one EquControl failure discarded
+    /// the three successful tables). `equ_info` is reused inside the
+    /// EquControl pairing to avoid an unnecessary duplicate call.
+    pub fn vfe_tables(&self) -> crate::clock::VfeTablesSnapshot {
+        trace!("gpu.vfe_tables()");
+        let mut out = crate::clock::VfeTablesSnapshot::default();
+        match self.vfe_var_info() {
+            Ok(v) => out.var_info = Some(v),
+            Err(e) => out.var_info_error = Some(e.to_string()),
         }
-
-        for &magic in &[vfe_equ_control::MAGIC_MAX, vfe_equ_control::MAGIC_MIN] {
-            buf.iter_mut().for_each(|b| *b = 0);
-            buf[0..4].copy_from_slice(&magic.to_le_bytes());
-            {
-                let s: &mut NV_PERF_VFE_EQU_CONTROL = unsafe { &mut *buf.as_mut_ptr().cast() };
-                match &info {
-                    Some(i) => {
-                        // seed mask dwords from GetInfo's mask
-                        for dword in 0..256u32 {
-                            let bit_source = (0..32).any(|b| {
-                                let idx = dword * 32 + b;
-                                idx < vfe_equ_info::MAX_ENTRIES as u32
-                                    && i.mask_bits.contains(&(dword * 32 + b))
-                            });
-                            let v = if bit_source { u32::MAX } else { 0 };
-                            let abs = vfe_equ_control::MASK + 4 * dword as usize;
-                            if abs >= 4 && abs - 4 + 4 <= s.rest.len() {
-                                s.rest[abs - 4..abs].copy_from_slice(&v.to_le_bytes());
-                            }
-                        }
-                    }
-                    None => {
-                        let s2: &mut NV_PERF_VFE_EQU_CONTROL =
-                            unsafe { &mut *buf.as_mut_ptr().cast() };
-                        s2.seed_mask_bits(64);
-                    }
-                }
-            }
-            let st = unsafe { NvAPI_GPU_PerfVfeEquGetControl(self.0, buf.as_mut_ptr().cast()) };
-            if crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetControl, st).is_ok() {
-                let s = view!(buf);
-                let mut out = crate::clock::VfeEquControl::default();
-                for i in 0..8192usize {
-                    if s.mask_bit(i).unwrap_or(false) {
-                        out.mask_bits.push(i as u32);
-                    }
-                    if let Some(t) = s.entry_type(i).filter(|&t| t != 0) {
-                        out.entries.push(crate::clock::VfeEquControlEntry {
-                            index: i as u32,
-                            type_raw: t,
-                            dwords: s.entry_dwords(i, 8).unwrap_or_default(),
-                        });
-                    }
-                }
-                return Ok(out);
-            }
-            // remember last status for error propagation
-            if magic == vfe_equ_control::MAGIC_MIN {
-                crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetControl, st)
-                    .map_err(crate::Error::from)?;
-            }
+        match self.vfe_var_control() {
+            Ok(v) => out.var_control = Some(v),
+            Err(e) => out.var_control_error = Some(e.to_string()),
         }
-        Err(crate::Error::Nvapi(crate::NvapiError::new(
-            sys::Api::NvAPI_GPU_PerfVfeEquGetControl,
-            Status::NotSupported,
-        )))
+        // Shared per-call EquInfo tier cache: the directory query and the
+        // paired control solver see every fetched stamp only once (no
+        // duplicate 918-KB EquInfo tier fetches on GB10).
+        let mut equ_info_cache: BTreeMap<u32, crate::clock::VfeEquInfo> = BTreeMap::new();
+        match self.vfe_equ_info_cached(&mut equ_info_cache) {
+            Ok(v) => out.equ_info = Some(v),
+            Err(e) => out.equ_info_error = Some(e.to_string()),
+        }
+        match self.vfe_equ_control_solver(&mut equ_info_cache) {
+            Ok(v) => out.equ_control = Some(v),
+            Err(e) => out.equ_control_error = Some(e.to_string()),
+        }
+        out
     }
 
     /// PerfVfeEqu SET_CONTROL (ID 0x68B798C4) — DANGEROUS equation write,
@@ -6204,68 +7746,158 @@ impl PhysicalGpu {
     }
 
     /// PerfVfeVar GET_INFO (ID 0xB9DA41D6, RM 0x2080A0B1): variable
-    /// directory — 256-bit mask + per-entry type. Uses the live-verified
-    /// 70344 tier (larger tiers use different internal offsets).
+    /// directory. Tier ladder tries the rich 3118440 tier (32-byte mask@+4,
+    /// 255 x 11200 B records at offset 0, type@+296) then the calibrated
+    /// 70344 tier. Unmodeled accepted stamps (70600/489736/0x15F424) are
+    /// deliberately not decoded.
     pub fn vfe_var_info(&self) -> crate::Result<crate::clock::VfeVarInfo> {
         trace!("gpu.vfe_var_info()");
-        use crate::sys::api::NvAPI_GPU_PerfVfeVarGetInfo;
-        use clock::undocumented::{NV_PERF_VFE_VAR_INFO, vfe_var_info};
-
-        let mut buf = vec![0u8; vfe_var_info::SIZE];
-        buf[0..4].copy_from_slice(&vfe_var_info::MAGIC.to_le_bytes());
-        let st = unsafe { NvAPI_GPU_PerfVfeVarGetInfo(self.0, buf.as_mut_ptr().cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarGetInfo, st)
-            .map_err(crate::Error::from)?;
-        let s: &NV_PERF_VFE_VAR_INFO = unsafe { &*buf.as_ptr().cast() };
-
-        let mut out = crate::clock::VfeVarInfo::default();
-        for i in 0..vfe_var_info::MAX_ENTRIES {
-            if s.mask_bit(i).unwrap_or(false) {
-                out.mask_bits.push(i as u32);
-            }
-            if let Some(t) = s.entry_type(i).filter(|&t| t != 0) {
-                out.entries.push(crate::clock::VfeVarInfoEntry {
-                    index: i as u32,
-                    entry_type: t,
-                    dwords: s.entry_dwords(i, 8).unwrap_or_default(),
-                });
+        use clock::undocumented::vfe_var_info;
+        let mut last = crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeVarGetInfo,
+            Status::IncompatibleStructVersion,
+        ));
+        for stamp in [vfe_var_info::LARGE_MAGIC, vfe_var_info::MAGIC] {
+            match self.vfe_var_info_tier(stamp) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    trace!("vfe_var_info: stamp {stamp} failed: {e}");
+                    last = e;
+                }
             }
         }
-        Ok(out)
+        Err(last)
     }
 
-    /// PerfVfeVar GET_CONTROL (ID 0x5D387298, RM 0x2080A0B3). Uses the
-    /// live-verified 68300 tier: mask 0xFFFF seed (first 16 entries),
-    /// count @+8, 88-byte records from +0x4C.
+    fn vfe_var_info_tier(&self, stamp: u32) -> crate::Result<crate::clock::VfeVarInfo> {
+        use crate::sys::api::NvAPI_GPU_PerfVfeVarGetInfo;
+        use clock::undocumented::vfe_var_info as layout;
+        let large = stamp == layout::LARGE_MAGIC;
+        let size = if large {
+            layout::LARGE_SIZE
+        } else {
+            layout::SIZE
+        };
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(&stamp.to_le_bytes());
+        let st = unsafe { NvAPI_GPU_PerfVfeVarGetInfo(self.0, buf.as_mut_ptr().cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarGetInfo, st)?;
+        parse_vfe_var_info(stamp, &buf)
+    }
+    /// PerfVfeVar GET_CONTROL (ID 0x5D387298, RM 0x2080A0B3). Tier ladder
+    /// tries the rich 171976 tier (32-byte selection mask@+4 seeded with
+    /// 0xFFFFFFFF; count@+0x24; 160 B records @+0x68 indexed by mask bit)
+    /// then the calibrated 68300 tier (mask 0xFFFF @+4, count@+8, 88 B
+    /// records @+76). The accepted-but-unmodeled 0x3ABBC stamp is not sent.
     pub fn vfe_var_control(&self) -> crate::Result<crate::clock::VfeVarControl> {
         trace!("gpu.vfe_var_control()");
-        use crate::sys::api::NvAPI_GPU_PerfVfeVarGetControl;
-        use clock::undocumented::{NV_PERF_VFE_VAR_CONTROL, vfe_var_control};
-
-        let mut buf = vec![0u8; vfe_var_control::SIZE];
-        buf[0..4].copy_from_slice(&vfe_var_control::MAGIC.to_le_bytes());
-        buf[4..8].copy_from_slice(&0xFFFF_u32.to_le_bytes());
-        let st = unsafe { NvAPI_GPU_PerfVfeVarGetControl(self.0, buf.as_mut_ptr().cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarGetControl, st)
-            .map_err(crate::Error::from)?;
-        let s: &NV_PERF_VFE_VAR_CONTROL = unsafe { &*buf.as_ptr().cast() };
-        let count = s.count().unwrap_or(0);
-        let mut out = crate::clock::VfeVarControl {
-            count,
-            entries: Vec::new(),
-        };
-        // records are dense from +0x4C, `count` of them (live 70)
-        let n = (count as usize).min(vfe_var_control::MAX_ENTRIES);
-        for i in 0..n {
-            let dwords = s.entry_dwords(i, 8).unwrap_or_default();
-            if dwords.iter().any(|&d| d != 0) {
-                out.entries.push(crate::clock::VfeVarControlEntry {
-                    index: i as u32,
-                    dwords,
-                });
+        use clock::undocumented::vfe_var_control as layout;
+        let mut last = crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+            Status::IncompatibleStructVersion,
+        ));
+        for stamp in [layout::LARGE_MAGIC, layout::MAGIC] {
+            match self.vfe_var_control_tier(stamp) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    trace!("vfe_var_control: stamp {stamp} failed: {e}");
+                    last = e;
+                }
             }
         }
-        Ok(out)
+        Err(last)
+    }
+
+    fn vfe_var_control_tier(&self, stamp: u32) -> crate::Result<crate::clock::VfeVarControl> {
+        use crate::sys::api::NvAPI_GPU_PerfVfeVarGetControl;
+        use clock::undocumented::vfe_var_control as layout;
+        let large = stamp == layout::LARGE_MAGIC;
+        let size = if large {
+            layout::LARGE_SIZE
+        } else {
+            layout::SIZE
+        };
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(&stamp.to_le_bytes());
+        if large {
+            // 32-byte selection mask @+4: low 32 bits set (accepted live;
+            // a 25-byte all-FF mask is rejected -1).
+            buf[layout::LARGE_MASK..layout::LARGE_MASK + 4]
+                .copy_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            buf[layout::MASK..layout::MASK + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        }
+        let st = unsafe { NvAPI_GPU_PerfVfeVarGetControl(self.0, buf.as_mut_ptr().cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarGetControl, st)?;
+        if read_u32(&buf, 0) != stamp {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                Status::IncompatibleStructVersion,
+            )));
+        }
+        let mut entries = Vec::new();
+        let count;
+        if large {
+            count = read_u32(&buf, layout::LARGE_COUNT);
+            let mask_bits = vfe_mask_bits(&buf, layout::LARGE_MASK, layout::LARGE_MASK_LEN);
+            if mask_bits.is_empty() {
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                    Status::DataNotFound,
+                )));
+            }
+            for &bit in &mask_bits {
+                let base = layout::LARGE_ENTRIES + layout::LARGE_STRIDE * bit as usize;
+                if base + layout::LARGE_STRIDE > buf.len() {
+                    continue;
+                }
+                let mut dwords = Vec::with_capacity(8);
+                for k in 0..8 {
+                    dwords.push(read_u32(&buf, base + 4 * k));
+                }
+                if dwords.iter().any(|&d| d != 0) {
+                    entries.push(crate::clock::VfeVarControlEntry { index: bit, dwords });
+                }
+            }
+            if entries.is_empty() {
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                    Status::DataNotFound,
+                )));
+            }
+        } else {
+            count = read_u32(&buf, layout::COUNT);
+            let n = (count as usize).min(layout::MAX_ENTRIES);
+            for i in 0..n {
+                let base = layout::ENTRIES + layout::STRIDE * i;
+                if base + layout::STRIDE > buf.len() {
+                    break;
+                }
+                let mut dwords = Vec::with_capacity(8);
+                for k in 0..8 {
+                    dwords.push(read_u32(&buf, base + 4 * k));
+                }
+                if dwords.iter().any(|&d| d != 0) {
+                    entries.push(crate::clock::VfeVarControlEntry {
+                        index: i as u32,
+                        dwords,
+                    });
+                }
+            }
+            // Small tier may legitimately have no nonzero records (static
+            // projection); the stamp/count echo above is the validity gate.
+            if entries.is_empty() && count == 0 {
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                    Status::DataNotFound,
+                )));
+            }
+        }
+        Ok(crate::clock::VfeVarControl {
+            stamp,
+            count,
+            entries,
+        })
     }
 
     /// PerfVfeVar SET_CONTROL (ID 0x79FA23A2) — DANGEROUS variable write,
@@ -6273,8 +7905,34 @@ impl PhysicalGpu {
     pub fn set_vfe_var_control_raw(&self, block: &[u8]) -> crate::Result<()> {
         trace!("gpu.set_vfe_var_control_raw(len={})", block.len());
         use crate::sys::api::NvAPI_GPU_PerfVfeVarSetControl;
-        if block.len() < 4 || block.len() > clock::undocumented::vfe_var_control::SIZE {
-            return Err(crate::Error::ArgumentRange(Default::default()));
+        // Validate the complete fixed-size block header BEFORE any gate or
+        // read: mask@+4 / count@+8 require at least 12 bytes, and the driver
+        // consumes the full NV_PERF_VFE_VAR_CONTROL struct (68300 B), so a
+        // short buffer is both an out-of-bounds read here and an FFI overrun
+        // there. The old >=4 check panicked in read_u32 on 4..11-byte blocks.
+        let (mask, count) = validate_vfe_var_control_raw_block(block)?;
+        // Same F119 preconditions as the typed entry write: boost must be 0%
+        // and the documented identity bootstrap must verify (fails closed on
+        // GB10). Also refuse any raw block that would write a record's
+        // dword0 type tag (mask-selected records with nonzero byte0).
+        self.vfe_var_write_boost_gate()?;
+        self.vfe_var_identity_gate()?;
+        for i in 0..count as usize {
+            if mask & (1u32 << (i & 31)) == 0 {
+                continue;
+            }
+            let base = clock::undocumented::vfe_var_control::ENTRIES
+                + clock::undocumented::vfe_var_control::STRIDE * i;
+            if base + 4 > block.len() {
+                break;
+            }
+            // A nonzero type tag at record+0 is legitimate in a snapshot
+            // block, so raw writes cannot distinguish a type-tag mutation
+            // from an echoed snapshot; require the caller to use the typed
+            // set_vfe_var_entry path instead.
+            if read_u32(block, base) != 0 {
+                return Err(crate::Error::ArgumentRange(Default::default()));
+            }
         }
         let st = unsafe { NvAPI_GPU_PerfVfeVarSetControl(self.0, block.as_ptr().cast()) };
         crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarSetControl, st)
@@ -6295,7 +7953,8 @@ impl PhysicalGpu {
     /// [`crate::Error::RetainMismatch`].
     ///
     /// `dword_off` indexes 4-byte words within the 88-byte record
-    /// (payload starts at +4; 0..21). Entry semantics are type-tagged per
+    /// (payload starts at +4; valid 1..21 — word 0 is the record type tag
+    /// and is refused). Entry semantics are type-tagged per
     /// the Var GetInfo directory — consult `vfe_var_info()` before writing;
     /// the driver is the final validator and will refuse nonsense fields by
     /// not retaining them.
@@ -6309,9 +7968,41 @@ impl PhysicalGpu {
         use crate::sys::api::{NvAPI_GPU_PerfVfeVarGetControl, NvAPI_GPU_PerfVfeVarSetControl};
         use clock::undocumented::{NV_PERF_VFE_VAR_CONTROL, vfe_var_control};
 
-        if index >= vfe_var_control::MAX_ENTRIES || dword_off >= vfe_var_control::STRIDE / 4 {
+        // F119 semantic guards before touching the driver:
+        //  * never write dword 0 (the record type tag) — payload starts at 1;
+        //  * require the documented mVolt+ boost-0% precondition;
+        //  * require the documented small-EquControl -> V2 1024-B identity
+        //    bootstrap to verify; fail closed where it cannot be verified
+        //    (the identity slices are rejected on GB10);
+        //  * require the variable to be present in the Var GetInfo directory
+        //    with a known type tag (2/3/5/7/8/9/10/11/13/15/17/18).
+        if dword_off == 0 || dword_off >= vfe_var_control::STRIDE / 4 {
             return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
                 dword_off as i64,
+            )));
+        }
+        if index >= vfe_var_control::MAX_ENTRIES {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                index as i64,
+            )));
+        }
+        self.vfe_var_write_boost_gate()?;
+        self.vfe_var_identity_gate()?;
+        let var_info = self.vfe_var_info()?;
+        let present = var_info.mask_bits.contains(&(index as u32));
+        let ty = var_info
+            .entries
+            .iter()
+            .find(|e| e.index == index as u32)
+            .map(|e| e.entry_type);
+        if !present
+            || !matches!(
+                ty,
+                Some(2 | 3 | 5 | 7 | 8 | 9 | 10 | 11 | 13 | 15 | 17 | 18)
+            )
+        {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                index as i64,
             )));
         }
 
@@ -6322,6 +8013,12 @@ impl PhysicalGpu {
         let st = unsafe { NvAPI_GPU_PerfVfeVarGetControl(self.0, buf.as_mut_ptr().cast()) };
         crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarGetControl, st)
             .map_err(crate::Error::from)?;
+        if read_u32(&buf, 0) != vfe_var_control::MAGIC {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                Status::IncompatibleStructVersion,
+            )));
+        }
         let snapshot = buf.clone();
 
         let count =
@@ -6347,11 +8044,28 @@ impl PhysicalGpu {
             }
             Some(u32::from_le_bytes(probe[abs..abs + 4].try_into().unwrap()))
         };
+        let restore = || -> crate::Result<()> {
+            let st = unsafe { NvAPI_GPU_PerfVfeVarSetControl(self.0, snapshot.as_ptr().cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarSetControl, st)
+                .map_err(crate::Error::from)
+        };
 
-        // SET the patched block
+        // SET the patched block. If the SET fails, the driver may still have
+        // consumed part of the buffer, so attempt the snapshot restore and
+        // propagate the restore failure (if any) in preference to the original
+        // error — a failed rollback is the more dangerous outcome.
         let st = unsafe { NvAPI_GPU_PerfVfeVarSetControl(self.0, buf.as_ptr().cast()) };
-        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarSetControl, st)
-            .map_err(crate::Error::from)?;
+        if let Err(set_err) = crate::status_result(sys::Api::NvAPI_GPU_PerfVfeVarSetControl, st) {
+            match restore() {
+                Ok(()) => return Err(set_err.into()),
+                Err(restore_err) => {
+                    warn!(
+                        "set_vfe_var_entry: SET failed ({set_err}); rollback also failed: {restore_err}"
+                    );
+                    return Err(rollback_failed(restore_err));
+                }
+            }
+        }
 
         // converge: mVolt requires 2 consecutive matching reads (50 ms, ≤12)
         let mut consecutive = 0usize;
@@ -6373,13 +8087,104 @@ impl PhysicalGpu {
                 None => break,
             }
         }
-        // not retained — roll the snapshot back and report honestly
-        let _ = unsafe { NvAPI_GPU_PerfVfeVarSetControl(self.0, snapshot.as_ptr().cast()) };
-        Err(crate::Error::RetainMismatch {
-            what: "PerfVfeVar entry dword",
-            wrote: value as i32,
-            retained: retained.map(|v| v as i32).unwrap_or(-1),
-        })
+        // not retained — roll the snapshot back and PROPAGATE the rollback
+        // result: a successful restore reports RetainMismatch; a failed restore
+        // surfaces RollbackFailed so callers know the GPU may hold the patch.
+        match restore() {
+            Ok(()) => Err(crate::Error::RetainMismatch {
+                what: "PerfVfeVar entry dword",
+                wrote: value as i32,
+                retained: retained.map(|v| v as i32).unwrap_or(-1),
+            }),
+            Err(restore_err) => {
+                warn!("set_vfe_var_entry: not retained and rollback failed: {restore_err}");
+                Err(rollback_failed(restore_err))
+            }
+        }
+    }
+
+    /// Boost-0% precondition for the experimental VFE override lane:
+    /// mVolt+ refuses to run unless Voltage Boost reads back exactly 0 %.
+    /// Fail closed when the boost control cannot be read.
+    fn vfe_var_write_boost_gate(&self) -> crate::Result<()> {
+        let boost = self.core_voltage_boost()?;
+        if boost.0 != 0 {
+            warn!(
+                "vfe_var_write_boost_gate: Voltage Boost is {}% (requires 0%) — refusing VFE write",
+                boost.0
+            );
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientVoltRailsGetControl,
+                Status::NotSupported,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Documented mVolt+ identity bootstrap check (read-only): GET the small
+    /// EquControl 85016 with the exact 83996 EquInfo mask, take the first
+    /// 1024 B of the response as the identity block, feed it to EquControl
+    /// 1410116, and require a status-0 response with substantive payload
+    /// (richness > 8 nonzero dwords). Zero/identity slices on GB10 are
+    /// rejected (-1), so this fails closed there while passing on cards where
+    /// the large VFE write lane is actually consumable.
+    fn vfe_var_identity_gate(&self) -> crate::Result<()> {
+        use crate::sys::api::{NvAPI_GPU_PerfVfeEquGetControl, NvAPI_GPU_PerfVfeEquGetInfo};
+        use clock::undocumented::{vfe_equ_control, vfe_equ_info};
+        let mut small_mask = vec![0u8; 1024];
+        {
+            let mut buf = vec![0u8; vfe_equ_info::SIZE];
+            buf[0..4].copy_from_slice(&vfe_equ_info::MAGIC.to_le_bytes());
+            let st = unsafe { NvAPI_GPU_PerfVfeEquGetInfo(self.0, buf.as_mut_ptr().cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetInfo, st)?;
+            if read_u32(&buf, 0) != vfe_equ_info::MAGIC {
+                return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_PerfVfeEquGetInfo,
+                    Status::IncompatibleStructVersion,
+                )));
+            }
+            small_mask.copy_from_slice(
+                &buf[vfe_equ_info::MASK..vfe_equ_info::MASK + vfe_equ_info::MASK_LEN],
+            );
+        }
+        // Small tier GET for the identity block.
+        let mut small = vec![0u8; vfe_equ_control::MAGIC_MIN as usize];
+        small[0..4].copy_from_slice(&vfe_equ_control::MAGIC_MIN.to_le_bytes());
+        small[vfe_equ_control::MASK..vfe_equ_control::MASK + vfe_equ_control::MASK_LEN]
+            .copy_from_slice(&small_mask);
+        let st = unsafe { NvAPI_GPU_PerfVfeEquGetControl(self.0, small.as_mut_ptr().cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetControl, st)?;
+        if read_u32(&small, 0) != vfe_equ_control::MAGIC_MIN || small.len() < 1024 {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeEquGetControl,
+                Status::NotSupported,
+            )));
+        }
+        let identity = small[..1024].to_vec();
+        let mut big = vec![0u8; vfe_equ_control::MAGIC_MAX as usize];
+        big[0..4].copy_from_slice(&vfe_equ_control::MAGIC_MAX.to_le_bytes());
+        big[4..1028].copy_from_slice(&identity);
+        let st = unsafe { NvAPI_GPU_PerfVfeEquGetControl(self.0, big.as_mut_ptr().cast()) };
+        let rich = crate::status_result(sys::Api::NvAPI_GPU_PerfVfeEquGetControl, st)
+            .ok()
+            .filter(|_| read_u32(&big, 0) == vfe_equ_control::MAGIC_MAX)
+            .map(|_| {
+                big.chunks_exact(4)
+                    .skip(1)
+                    .filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0)
+                    .count()
+            })
+            .unwrap_or(0);
+        if rich <= 8 {
+            warn!(
+                "vfe_var_identity_gate: large-tier identity check failed (richness {rich}) — refusing VFE write"
+            );
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeEquGetControl,
+                Status::NotSupported,
+            )));
+        }
+        Ok(())
     }
 
     #[allow(unused_assignments)]
@@ -6549,10 +8354,14 @@ impl PhysicalGpu {
         }
     }
 
-    /// TGP-watts power range (min/default/max in **milliwatts**) + the active
-    /// policy-table index, from the private ClientPowerPoliciesGetInfo variant
-    /// (NDA, ID 0x67F31384). `policy_index` defaults to 2 when the driver
-    /// reports none (0xFF), matching the ref tool.
+    /// TGP-watts power range (min/default/max in **milliwatts**) + the
+    /// selected policy-table index and its provenance, from the private
+    /// ClientPowerPoliciesGetInfo variant (NDA, ID 0x67F31384). The driver's
+    /// active index is preferred when it names a plausible row; otherwise the
+    /// first plausible non-sentinel board row is selected. When no plausible
+    /// row exists the range fields are `None`, the driver's active index is
+    /// preserved if in-table, else `policy_index` is
+    /// [`TGP_POLICY_INDEX_UNKNOWN`] with `policy_index_known == false`.
     ///
     /// Stamp cascade: ver-15 (`0xF4BF4`, the 347KB struct) is R560+; on
     /// INCOMPATIBLE_STRUCT_VERSION (-9) the universal pre-R560 small stamp
@@ -6586,12 +8395,41 @@ impl PhysicalGpu {
             status,
         ) {
             Ok(()) => {
-                let idx = info.policy_index().unwrap_or(2) as usize;
-                Ok(Some(TgpWattRange {
-                    policy_index: idx,
-                    min_mw: info.min_mw(idx),
-                    default_mw: info.default_mw(idx),
-                    max_mw: info.max_mw(idx),
+                // F29/F30: never blindly default to index 2 and never render
+                // the 5_001_000 / 1_001_000 sentinels as real watt limits.
+                // Prefer the driver-reported active index when its row is
+                // plausible; otherwise scan for the first plausible board row
+                // (GB10: index 2 is sentinel; index 11 default 140000 mW is
+                // the candidate, current rails have min==1 and are skipped).
+                let row = |idx: usize| -> Option<(u32, u32, u32)> {
+                    let mn = info.min_mw(idx)?;
+                    let def = info.default_mw(idx)?;
+                    let mx = info.max_mw(idx)?;
+                    if power_limit_raw_is_sentinel(def) || !(5_000..=1_500_000).contains(&def) {
+                        return None;
+                    }
+                    if mn == 1 || mn > def {
+                        return None;
+                    }
+                    if mx != 0 && !power_limit_raw_is_sentinel(mx) && mx < def {
+                        return None;
+                    }
+                    Some((mn, def, mx))
+                };
+                let active = info.policy_index().map(|b| b as usize);
+                let selected = active
+                    .filter(|&i| i < 32 && row(i).is_some())
+                    .or_else(|| (0..32usize).find(|&i| row(i).is_some()));
+                Ok(Some(match selected {
+                    Some(i) => {
+                        let (mn, def, mx) = row(i).unwrap();
+                        let mut range = tgp_watt_range_from_row(i, mn, def, mx);
+                        if active == Some(i) {
+                            range.policy_index_source = TgpPolicyIndexSource::DriverActive;
+                        }
+                        range
+                    }
+                    None => tgp_watt_range_no_plausible_row(active.filter(|&i| i < 32)),
                 }))
             }
             Err(err) if err.status == crate::Status::IncompatibleStructVersion => {
@@ -6649,7 +8487,8 @@ impl PhysicalGpu {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let plausible = |v: u32| (5_000..=1_500_000).contains(&v);
+        let plausible =
+            |v: u32| (5_000..=1_500_000).contains(&v) && !power_limit_raw_is_sentinel(v);
         for (i, w) in dwords.windows(3).enumerate() {
             let (min, def, max) = (w[0], w[1], w[2]);
             if plausible(min)
@@ -6659,16 +8498,14 @@ impl PhysicalGpu {
                 && def <= max
                 && min * 10 >= max * 3
             {
+                let row_offset = 4 + i * 4;
                 trace!(
                     "gpu.tgp_watt_range_small: scan hit at buffer byte +{} (payload dword {i}): min={min} def={def} max={max}",
-                    4 + i * 4,
+                    row_offset,
                 );
-                return Ok(Some(TgpWattRange {
-                    policy_index: 2,
-                    min_mw: Some(min),
-                    default_mw: Some(def),
-                    max_mw: Some(max),
-                }));
+                return Ok(Some(tgp_watt_range_from_pattern_scan(
+                    row_offset, min, def, max,
+                )));
             }
         }
         Ok(None)
@@ -6681,8 +8518,9 @@ impl PhysicalGpu {
     /// exposed on its own. Mirrors set_tgp_watt's proven call sequence:
     /// best-effort private lifecycle init → GetInfoPrivate prime (which also
     /// resolves the active policy index) → GET. Returns `Ok(None)` where the
-    /// driver doesn't expose the private interface, or when the GET reports the
-    /// `0xFFFFFFFF` reset sentinel instead of a live value.
+    /// driver doesn't expose the private interface, no known policy-table index
+    /// can be resolved, or when the GET reports the `0xFFFFFFFF` reset
+    /// sentinel instead of a live value.
     pub fn tgp_watt_status(&self) -> crate::NvapiResult<Option<TgpWattStatus>> {
         trace!("gpu.tgp_watt_status()");
         if let Err(e) = self.private_lifecycle_init() {
@@ -6692,10 +8530,15 @@ impl PhysicalGpu {
             );
         }
         // Prime + resolve the active policy index exactly like set_tgp_watt.
+        // Without a known policy-table index we cannot seed the GET mask, so
+        // report no requested value rather than probing a fabricated slot.
         let idx = match self.tgp_watt_range()? {
-            Some(range) => range.policy_index,
-            None => return Ok(None),
+            Some(range) if range.has_known_policy_index() => range.policy_index,
+            _ => return Ok(None),
         };
+        if idx >= 32 {
+            return Ok(None);
+        }
         // 10KB — heap-backed to be stack-safe (same as set_tgp_watt).
         let mut buf: Vec<u8> =
             vec![0u8; std::mem::size_of::<power::undocumented::NV_GPU_CLIENT_TGP_WATT_STATUS>()];
@@ -6716,7 +8559,8 @@ impl PhysicalGpu {
                         unsafe { &*(buf.as_ptr() as *const _) };
                     // 0xFFFFFFFF is the SET-side "reset to rated" sentinel; treat it
                     // as "no live requested value" rather than 4.29 million watts.
-                    data.power_mw(idx).filter(|mw| *mw != 0xFFFF_FFFF)
+                    data.power_mw(idx)
+                        .filter(|mw| !power_live_raw_is_sentinel(*mw))
                 }
                 // 0x12720 is 538+ only (R465 rejects it with -9, IDA-confirmed:
                 // the handler's switch takes {0x10298, 0x106DC, 0x10A4C, 0x11F10}).
@@ -6820,7 +8664,7 @@ impl PhysicalGpu {
                 power_mw: None,
             });
             if didx != -1 {
-                lvl.power_mw = info.dnotify_power_mw(didx);
+                lvl.power_mw = clean_dnotify_power_mw(info.dnotify_power_mw(didx));
             }
             lvl
         });
@@ -6834,7 +8678,7 @@ impl PhysicalGpu {
         // fill the ACTIVE level's cap from the same table the levels array
         // reads, so `active.power_mw` is the real cap (D1 keeps None=Unlimited).
         if let Some(active) = active.as_mut() {
-            active.power_mw = info.dnotify_power_mw(active.index);
+            active.power_mw = clean_dnotify_power_mw(info.dnotify_power_mw(active.index));
         }
 
         Ok(Some(DNotifierInfo { active, levels }))
@@ -6891,16 +8735,26 @@ impl PhysicalGpu {
         };
         match crate::status_result(sys::Api::NvAPI_GPU_PerfPstatesGetInfoPrivate, status) {
             Ok(()) => {
-                let pstates = info
-                    .pstate_entries_domain(domain)
-                    .into_iter()
-                    .map(|e| PStateClockRange {
-                        pstate: e.pstate,
-                        min_khz: e.min_khz,
-                        max_khz: e.max_khz,
-                    })
-                    .collect();
-                return Ok(Some(PStateLevelsInfo { pstates }));
+                // Decode ONLY through a validated layout: GB10's V4 table is
+                // the indexed record array (slot=mask bit, records at
+                // slot+0x250 stride 0xDC, min+0x24/max+0x4C); reference
+                // drivers keep the compact-slot table. `checked` rejects
+                // implausible rows (min<10 MHz, max==0, max<min) instead of
+                // emitting garbage. On failure fall back to public
+                // GetPstates20 ranges, then unsupported.
+                if let Some(rows) = info.pstate_entries_domain_checked(domain) {
+                    if let Some(levels) = Self::pstate_levels_from_rows(rows) {
+                        return Ok(Some(levels));
+                    }
+                }
+                warn!(
+                    "gpu.pstate_levels_domain({domain}): V4 table layout/values implausible; \
+                     falling back to public GetPstates20"
+                );
+                if let Some(levels) = self.pstate_levels_from_public(domain) {
+                    return Ok(Some(levels));
+                }
+                return Ok(None);
             }
             // Pre-V4 drivers (IDA-verified on all audited branches: the
             // handler takes exactly 0x379C8/0x319C8/0x119C8) reject the V4
@@ -6915,7 +8769,70 @@ impl PhysicalGpu {
             }
             Err(_) => return Ok(None),
         }
-        self.pstate_levels_legacy(domain)
+        match self.pstate_levels_legacy(domain)? {
+            Some(levels) => Ok(Some(levels)),
+            None => Ok(self.pstate_levels_from_public(domain)),
+        }
+    }
+
+    fn pstate_levels_from_rows(
+        rows: Vec<clock::undocumented::PStateEntryRaw>,
+    ) -> Option<PStateLevelsInfo> {
+        if rows.is_empty() {
+            return None;
+        }
+        let mut pstates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let min = row.min_khz?;
+            let max = row.max_khz?;
+            if row.pstate > 15 || !clock::undocumented::perf_pstates_range_plausible(min, max) {
+                return None;
+            }
+            pstates.push(PStateClockRange {
+                pstate: row.pstate,
+                min_khz: Some(min),
+                max_khz: Some(max),
+            });
+        }
+        Some(PStateLevelsInfo { pstates })
+    }
+
+    /// Public GetPstates20 fallback for [`Self::pstate_levels_domain`] when
+    /// the private table layout is unrecognized/implausible. Maps the legacy
+    /// domain index (0=Graphics/core, 2=Memory, 3=Video, plus public clock ids
+    /// 0/4/7/8) to the public clock-domain table. Returns `None` when the
+    /// requested domain has no public entry or all ranges are implausible.
+    fn pstate_levels_from_public(&self, domain: usize) -> Option<PStateLevelsInfo> {
+        let public_domain = match domain {
+            0 => ClockDomain::Graphics,
+            2 => ClockDomain::Memory,
+            3 | 8 => ClockDomain::Video,
+            4 => ClockDomain::Memory,
+            7 => ClockDomain::Processor,
+            _ => return None,
+        };
+        let settings = self.pstates().ok()?;
+        let mut pstates = Vec::new();
+        for ps in settings.pstates {
+            let Some(entry) = ps.clocks.iter().find(|c| c.domain() == public_domain) else {
+                continue;
+            };
+            let (min, max) = match entry {
+                crate::pstate::ClockEntry::Single { frequency, .. } => (frequency.0, frequency.0),
+                crate::pstate::ClockEntry::Range {
+                    frequency_range, ..
+                } => (frequency_range.min.0, frequency_range.max.0),
+            };
+            if !clock::undocumented::perf_pstates_range_plausible(min, max) {
+                continue;
+            }
+            pstates.push(PStateClockRange {
+                pstate: ps.id.repr() as u8,
+                min_khz: Some(min),
+                max_khz: Some(max),
+            });
+        }
+        (!pstates.is_empty()).then_some(PStateLevelsInfo { pstates })
     }
 
     /// Legacy-layout fallback for `pstate_levels_domain` (pre-V4 drivers):
@@ -6930,12 +8847,20 @@ impl PhysicalGpu {
         use clock::undocumented::{
             PERF_PSTATES_INFO_PRIVATE_V1_LEGACY_LEN, PERF_PSTATES_INFO_PRIVATE_V1_LEGACY_MAGIC,
             PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_LEN, PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_MAGIC,
-            perf_pstates_legacy_domain_clock, perf_pstates_legacy_header_plausible,
-            perf_pstates_legacy_id_from_header, perf_pstates_legacy_mask,
-            perf_pstates_legacy_record,
+            PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN,
+            PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC, perf_pstates_legacy_domain_clock,
+            perf_pstates_legacy_header_plausible, perf_pstates_legacy_id_from_header,
+            perf_pstates_legacy_mask, perf_pstates_legacy_record,
         };
 
         for (len, magic, tag) in [
+            // Native V3 (0x379C8, 227784 B) is accepted alongside the
+            // normalized 0x319C8 V3 and 0x119C8 V1; try it first.
+            (
+                PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_LEN,
+                PERF_PSTATES_INFO_PRIVATE_V3_NATIVE_LEGACY_MAGIC,
+                "V3native",
+            ),
             (
                 PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_LEN,
                 PERF_PSTATES_INFO_PRIVATE_V3_LEGACY_MAGIC,
@@ -7016,7 +8941,21 @@ impl PhysicalGpu {
                                 max_khz: max.filter(|v| *v > 0),
                             }
                         })
-                        .collect();
+                        .filter(|p| {
+                            // Reject implausible rows (e.g. the GB10 legacy
+                            // sample decodes record headers as 8/15 kHz and
+                            // zeros) instead of returning garbage.
+                            p.pstate <= 15
+                                && matches!(
+                                    (p.min_khz, p.max_khz),
+                                    (Some(mn), Some(mx))
+                                        if clock::undocumented::perf_pstates_range_plausible(mn, mx)
+                                )
+                        })
+                        .collect::<Vec<_>>();
+                    if pstates.is_empty() {
+                        continue;
+                    }
                     return Ok(Some(PStateLevelsInfo { pstates }));
                 }
                 Err(crate::NvapiError {
@@ -7136,12 +9075,16 @@ impl PhysicalGpu {
             }
         }
 
-        unsafe {
-            nvcall!(NvAPI_GPU_PerfClientLimitsSetStatus(
-                self.0,
-                buf.as_ptr() as *const _
-            ))
-        }
+        // Copy into the typed buffer and use the V2->V1 stamp ladder.
+        let mut typed = clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS::zeroed();
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut typed as *mut clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS).cast::<u8>(),
+                size_of::<clock::undocumented::NV_GPU_PERF_CLIENT_LIMITS>(),
+            )
+        };
+        dst.copy_from_slice(&buf);
+        self.perf_client_limits_set(&typed)
     }
 
     /// Set the GPU frequency perf-cap (the ref tool `-gpuclk:<MHz>` SETTER,
@@ -7170,39 +9113,79 @@ impl PhysicalGpu {
     /// (max/min); `locked` is true where the cap is currently applied.
     pub fn perf_freq_caps(&self) -> crate::NvapiResult<Vec<PerfFreqCapEntry>> {
         trace!("gpu.perf_freq_caps()");
-        let count = self.perf_limits_info_count()?;
+        // Linux 620 shim requires count seed 0xF5 (GetInfo also reports 245);
+        // fall back to the documented seed if GetInfo returned 0/unreadable.
+        let mut count = self.perf_limits_info_count().unwrap_or(0);
+        if count == 0 {
+            count = PERF_LIMITS_SHIM_COUNT_SEED;
+        }
 
-        let mut buf = vec![0u8; PERF_LIMITS_SIZE];
-        buf[..4].copy_from_slice(&PERF_LIMITS_MAGIC.to_ne_bytes());
-        buf[PERF_LIMITS_OFF_COUNT..PERF_LIMITS_OFF_COUNT + 4].copy_from_slice(&count.to_ne_bytes());
+        // The Linux 620 shim requires count seed 0xF5 (245); seed the GetInfo
+        // count first and retry with the documented 0xF5 seed if the handler
+        // rejects the count (e.g. -5 INVALID_ARGUMENT).
+        let mut seeds = vec![count];
+        if count != PERF_LIMITS_SHIM_COUNT_SEED {
+            seeds.push(PERF_LIMITS_SHIM_COUNT_SEED);
+        }
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfLimitsGetStatus,
+            crate::Status::Error,
+        );
+        for seed_count in seeds {
+            let mut buf = vec![0u8; PERF_LIMITS_SIZE];
+            buf[..4].copy_from_slice(&PERF_LIMITS_MAGIC.to_ne_bytes());
+            buf[PERF_LIMITS_OFF_COUNT..PERF_LIMITS_OFF_COUNT + 4]
+                .copy_from_slice(&seed_count.to_ne_bytes());
+            let st = unsafe {
+                sys::api::NvAPI_GPU_PerfLimitsGetStatus(self.0, buf.as_mut_ptr() as *mut _)
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_PerfLimitsGetStatus, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) != PERF_LIMITS_MAGIC {
+                        last = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_PerfLimitsGetStatus,
+                            crate::Status::IncompatibleStructVersion,
+                        );
+                        continue;
+                    }
+                    return Ok(parse_perf_limits_status(&buf));
+                }
+                Err(e) => {
+                    trace!(
+                        "perf_freq_caps: count seed {seed_count} rejected ({e:?}){}",
+                        if seed_count != PERF_LIMITS_SHIM_COUNT_SEED {
+                            "; retrying with 0xF5"
+                        } else {
+                            ""
+                        }
+                    );
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Decode the full `PerfLimitsGetInfo` (0x1300C) capability/policy table:
+    /// count@+8 and `count` 48-byte records at +0x0C (4 raw fields + 16-byte
+    /// ASCII name + 16 pad; live: `UTIL_DOMAIN_GROUP0`, `NO_CLIENT`, ...).
+    pub fn perf_limits_info(&self) -> crate::NvapiResult<PerfLimitsInfo> {
+        trace!("gpu.perf_limits_info()");
+        let mut buf = vec![0u8; PERF_LIMITS_INFO_SIZE];
+        buf[..4].copy_from_slice(&PERF_LIMITS_INFO_MAGIC.to_ne_bytes());
         unsafe {
-            nvcall!(NvAPI_GPU_PerfLimitsGetStatus(
+            nvcall!(NvAPI_GPU_PerfLimitsGetInfo(
                 self.0,
                 buf.as_mut_ptr() as *mut _
             ))?;
         }
-
-        let n = read_u32(&buf, PERF_LIMITS_OFF_COUNT) as usize;
-        let mut out = Vec::with_capacity(n);
-        for k in 0..n {
-            let base = PERF_LIMITS_ENTRY0_BASE + k * PERF_LIMITS_ENTRY_STRIDE;
-            if base + PERF_LIMITS_OFF_LOCKED + 1 > buf.len() {
-                break;
-            }
-            let entry = PerfFreqCapEntry {
-                type_marker: read_u32(&buf, base + PERF_LIMITS_OFF_TYPE),
-                freq_khz: read_u32(&buf, base + PERF_LIMITS_OFF_FREQ),
-                locked: buf[base + PERF_LIMITS_OFF_LOCKED] != 0,
-            };
-            // Skip empty slots: the driver returns a large count (the struct's
-            // full capacity) but only a few entries are active caps. Mirror
-            // ref tool 2's isPStateLocked, which only acts on entries where the
-            // locked flag / type / freq are non-zero.
-            if entry.locked || entry.type_marker != 0 || entry.freq_khz != 0 {
-                out.push(entry);
-            }
+        if read_u32(&buf, 0) != PERF_LIMITS_INFO_MAGIC {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfLimitsGetInfo,
+                crate::Status::IncompatibleStructVersion,
+            ));
         }
-        Ok(out)
+        Ok(parse_perf_limits_info(&buf))
     }
 
     /// Raw dump of the private pstates-2.0 delta table (GetPstates20Private
@@ -7213,33 +9196,92 @@ impl PhysicalGpu {
     /// (+ extended-entry tail).
     pub fn pstates20_private_raw(&self, stamp: u32) -> crate::NvapiResult<Vec<u8>> {
         trace!("gpu.pstates20_private_raw(stamp={stamp})");
-        const GET_SIZE: usize = 32528;
-        let mut buf = vec![0u8; GET_SIZE];
-        buf[..4].copy_from_slice(&stamp.to_ne_bytes());
-        unsafe {
-            nvcall!(NvAPI_GPU_GetPstates20Private(
-                self.0,
-                buf.as_mut_ptr() as *mut _
-            ))?;
+        const GET_SIZE: usize = PSTATE20_PRIVATE_TABLE_SIZE;
+        // Base stamp 81044 (0x13C94) first; GB10 also accepts the extended
+        // 146840 (0x23D98) tier. Keep the requested stamp first, then fall
+        // back to the other accepted tier on -9 / echo mismatch, and ALWAYS
+        // validate the driver's echoed stamp dword at +0.
+        if !is_pstates20_private_stamp(stamp) {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPstates20Private,
+                Status::InvalidArgument,
+            ));
         }
-        Ok(buf)
+        let candidates: [u32; 2] = if stamp == PSTATE20_PRIVATE_STAMP_BASE {
+            [PSTATE20_PRIVATE_STAMP_BASE, PSTATE20_PRIVATE_STAMP_EXTENDED]
+        } else {
+            [PSTATE20_PRIVATE_STAMP_EXTENDED, PSTATE20_PRIVATE_STAMP_BASE]
+        };
+        let mut last_err: Option<crate::NvapiError> = None;
+        for candidate in candidates {
+            let mut buf = vec![0u8; GET_SIZE];
+            buf[..4].copy_from_slice(&candidate.to_ne_bytes());
+            let st = unsafe {
+                sys::api::NvAPI_GPU_GetPstates20Private(self.0, buf.as_mut_ptr() as *mut _)
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_GetPstates20Private, st) {
+                Ok(()) => {
+                    let echo = read_u32(&buf, 0);
+                    if echo == candidate {
+                        return Ok(buf);
+                    }
+                    warn!(
+                        "pstates20_private_raw: requested stamp {candidate} but driver echoed {echo:#x}"
+                    );
+                    last_err = Some(crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_GetPstates20Private,
+                        Status::IncompatibleStructVersion,
+                    ));
+                }
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    trace!(
+                        "pstates20_private_raw: stamp {candidate} rejected (-9), trying next tier"
+                    );
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPstates20Private,
+                Status::IncompatibleStructVersion,
+            )
+        }))
     }
 
     /// Write a raw private pstates-2.0 delta table (SetPstates20Private NDA
-    /// 0x4C0B519A, escape 0x0700016A). `table` is a USER-layout buffer as
-    /// produced by [`Gpu::pstates20_private_raw`] (32528 B GET buffer works —
-    /// the SET reads only the fields it needs; stamp at +0 must be 81044 or
-    /// 146840). NO user-side validation happens inside this API: whatever
-    /// deltas are in the buffer go to the kernel as-is.
+    /// 0x4C0B519A, escape 0x0700016A). `table` is the USER-layout buffer as
+    /// produced by [`Gpu::pstates20_private_raw`] and MUST carry the full
+    /// [`PSTATE20_PRIVATE_TABLE_SIZE`] (32528 B) layout the driver reads;
+    /// shorter slices are rejected before any raw pointer is handed to the
+    /// driver. Validates the stamp and, on a -9 for the base 81044 tier,
+    /// retries once with the same payload restamped to the 146840 extended
+    /// tier. Otherwise whatever deltas are in the buffer go to the kernel
+    /// as-is.
     pub fn set_pstates20_private_raw(&self, table: &[u8]) -> crate::NvapiResult<()> {
         trace!("gpu.set_pstates20_private_raw(len={})", table.len());
-        unsafe {
-            nvcall!(NvAPI_GPU_SetPstates20Private(
-                self.0,
-                table.as_ptr() as *const _
-            ))?;
+        let stamp = validate_pstates20_private_table(table)?;
+        let st =
+            unsafe { sys::api::NvAPI_GPU_SetPstates20Private(self.0, table.as_ptr() as *const _) };
+        match crate::status_result(sys::Api::NvAPI_GPU_SetPstates20Private, st) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.status == Status::IncompatibleStructVersion
+                    && stamp == PSTATE20_PRIVATE_STAMP_BASE =>
+            {
+                trace!(
+                    "set_pstates20_private_raw: stamp 81044 rejected (-9), retrying with 146840"
+                );
+                let mut retry = table.to_vec();
+                retry[..4].copy_from_slice(&PSTATE20_PRIVATE_STAMP_EXTENDED.to_ne_bytes());
+                let st2 = unsafe {
+                    sys::api::NvAPI_GPU_SetPstates20Private(self.0, retry.as_ptr() as *const _)
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_SetPstates20Private, st2)
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     /// Read the entry count from the medium PerfLimitsGetInfo struct (NDA
@@ -7277,11 +9319,14 @@ impl PhysicalGpu {
 
     /// Rated-TDP readback trio (RE'd R610.74). Returns
     /// `(control_mode, info_capabilities, status)`:
-    /// - control: the 12B SET-struct view — reads mode @+4, fills current
-    ///   mode @+8 (0xED2BEA09, sub-cmd 0x207E004E)
+    /// - control: the 12B SET-struct view — input selector dword @+4, current
+    ///   mode filled @+8 (0xED2BEA09, sub-cmd 0x207E004E); `control_mode` is
+    ///   the post-GET current mode from +8.
     /// - info: one capability byte (0x87BD35EF, 0x10008)
-    /// - status: 36B rich view (0xFCBDF642, 0x10024) — raw dwords; decode
-    ///   TBD (fill order +4/+8u8/+12, five mode dwords +16..+32).
+    /// - status: `[dword_04, byte_08, dword_0c, slot0, slot1, slot2, slot3,
+    ///   slot4, 0, 0]` where the five mode slots are exported in the
+    ///   DOCUMENTED driver fill order (+16,+32,+20,+24,+28), i.e. the logical
+    ///   `buf+0x48` array order — not the memory-sequential Rust field order.
     pub fn rated_tdp_readback(&self) -> crate::NvapiResult<(u32, u8, [u32; 10])> {
         trace!("gpu.rated_tdp_readback()");
         use crate::sys::nvapi::VersionedStructField;
@@ -7303,15 +9348,16 @@ impl PhysicalGpu {
         let st = unsafe { sys::api::NvAPI_GPU_PerfRatedTdpGetStatus(self.0, &mut status) };
         crate::status_result(sys::Api::NvAPI_GPU_PerfRatedTdpGetStatus, st)?;
 
+        let slots = rated_tdp_status_documented_slots(&status);
         let raw = [
             status.dword_04,
             status.byte_08 as u32,
             status.dword_0c,
-            status.mode_0,
-            status.mode_1,
-            status.mode_2,
-            status.mode_3,
-            status.mode_4,
+            slots[0],
+            slots[1],
+            slots[2],
+            slots[3],
+            slots[4],
             0,
             0,
         ];
@@ -7598,58 +9644,91 @@ impl PhysicalGpu {
         crate::status_result(sys::Api::NvAPI_GPU_SetForcePstate, st)
     }
 
-    /// Kepler-era pstate floor/ceiling clamps GET (private
-    /// GetPstateClientLimits). Returns the per-pstate min/max limits
-    /// currently in force (empty when unrestricted).
-    pub fn pstate_client_limits(&self) -> crate::NvapiResult<Vec<PstateClientLimit>> {
-        trace!("gpu.pstate_client_limits()");
-        use crate::sys::nvapi::VersionedStructField;
-        use pstate::undocumented::NV_GPU_PSTATE_CLIENT_LIMITS;
-        let mut raw = unsafe { std::mem::zeroed::<NV_GPU_PSTATE_CLIENT_LIMITS>() };
-        *raw.nvapi_version_mut() = NvVersion::with_struct::<NV_GPU_PSTATE_CLIENT_LIMITS>(1);
+    /// Extended forced-P-State write (NDA 0xE7B1198D). Handler 0x1ac00
+    /// consumes a FOURTH argument `flags` (w3): bit0 is ORed into the request
+    /// block at +72. The base [`Self::set_force_pstate`] thunk supplies
+    /// w3 = 0, so `flags = 0` is equivalent to the base call.
+    pub fn set_force_pstate_ex(
+        &self,
+        pstate: u32,
+        set_type: u32,
+        flags: u32,
+    ) -> crate::NvapiResult<()> {
+        trace!(
+            "gpu.set_force_pstate_ex(pstate={}, set_type={}, flags={flags:#x})",
+            pstate, set_type
+        );
         let st = unsafe {
-            sys::api::undocumented::NvAPI_GPU_GetPstateClientLimits(self.0, ptr::from_mut(&mut raw))
+            sys::api::undocumented::NvAPI_GPU_SetForcePstateEx(self.0, pstate, set_type, flags)
         };
-        crate::status_result(sys::Api::NvAPI_GPU_GetPstateClientLimits, st)?;
-        let n = (raw.numLimits as usize).min(pstate::NVAPI_MAX_GPU_PSTATE20_PSTATES);
-        Ok((0..n)
-            .map(|i| {
-                let l = &raw.limits[i];
-                PstateClientLimit {
-                    pstate_id: l.pstateId.repr() as u32,
-                    min_level: l.minLevel,
-                    max_level: l.maxLevel,
-                }
-            })
-            .collect())
+        crate::status_result(sys::Api::NvAPI_GPU_SetForcePstateEx, st)
     }
 
-    /// Kepler-era pstate floor/ceiling clamp SET (NDA 0xFDFC7D49, private —
-    /// nvidiaInspector's legacy OC family). This is the RELEASE path for a
-    /// force-locked pstate ([`set_force_pstate`]): pass an empty slice to
-    /// clear all limits, or clamp specific pstates to a min/max level range.
-    /// Note this is the older sibling of the already-wrapped modern
-    /// PerfClientLimits (0x39442CFB) family — prefer that one on Pascal+.
-    pub fn set_pstate_client_limits(&self, limits: &[PstateClientLimit]) -> crate::NvapiResult<()> {
-        trace!("gpu.set_pstate_client_limits(len={})", limits.len());
-        use crate::sys::nvapi::VersionedStructField;
-        use pstate::undocumented::NV_GPU_PSTATE_CLIENT_LIMITS;
-        if limits.len() > pstate::NVAPI_MAX_GPU_PSTATE20_PSTATES {
+    /// Kepler-era pstate floor/ceiling clamps GET (private
+    /// GetPstateClientLimits 0x88C82104). The Linux shim handler 0x1a2e0
+    /// takes THREE arguments: `(h, selector 1|2, u32* out)` — the historical
+    /// 2-arg struct declaration returned -5 INVALID_ARGUMENT. Returns the
+    /// raw driver u32 for `selector` (must be 1 or 2).
+    pub fn pstate_client_limit(&self, selector: u32) -> crate::NvapiResult<u32> {
+        trace!("gpu.pstate_client_limit(selector={selector})");
+        if !matches!(
+            selector,
+            pstate::undocumented::NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_FIRST
+                | pstate::undocumented::NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_SECOND
+        ) {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPstateClientLimits,
+                sys::Status::InvalidArgument,
+            ));
+        }
+        let mut out = 0u32;
+        let st = unsafe {
+            sys::api::undocumented::NvAPI_GPU_GetPstateClientLimits(
+                self.0,
+                selector,
+                ptr::from_mut(&mut out),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPstateClientLimits, st)?;
+        Ok(out)
+    }
+
+    /// Convenience GET of both selector values (1 and 2) from
+    /// GetPstateClientLimits. Returns `(selector_1, selector_2)`.
+    pub fn pstate_client_limits(&self) -> crate::NvapiResult<(u32, u32)> {
+        trace!("gpu.pstate_client_limits()");
+        let first = self.pstate_client_limit(
+            pstate::undocumented::NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_FIRST,
+        )?;
+        let second = self.pstate_client_limit(
+            pstate::undocumented::NVAPI_GPU_PSTATE_CLIENT_LIMIT_SELECTOR_SECOND,
+        )?;
+        Ok((first, second))
+    }
+
+    /// Kepler-era pstate clamp SET (NDA 0xFDFC7D49, private — nvidiaInspector
+    /// legacy OC family). Handler 0x1a3f0 takes THREE arguments:
+    /// `(h, selector {1,2,3}, pstate <= 15)`; selector 3 issues two RM
+    /// opcode-0x57 writes. This is the RELEASE path for a force-locked pstate
+    /// ([`set_force_pstate`]); prefer the modern PerfClientLimits
+    /// (0x39442CFB) family on Pascal+.
+    ///
+    /// BREAKING CHANGE: replaces the old 2-arg struct-pointer
+    /// `set_pstate_client_limits(&[PstateClientLimit])` API, which passed a
+    /// pointer where the selector belongs.
+    pub fn set_pstate_client_limit(&self, selector: u32, pstate: u32) -> crate::NvapiResult<()> {
+        trace!("gpu.set_pstate_client_limit(selector={selector}, pstate={pstate})");
+        if !(1..=pstate::undocumented::NVAPI_GPU_SET_PSTATE_CLIENT_LIMIT_SELECTOR_COUNT)
+            .contains(&selector)
+            || pstate > 15
+        {
             return Err(crate::NvapiError::new(
                 sys::Api::NvAPI_GPU_SetPstateClientLimits,
                 sys::Status::InvalidArgument,
             ));
         }
-        let mut raw = unsafe { std::mem::zeroed::<NV_GPU_PSTATE_CLIENT_LIMITS>() };
-        *raw.nvapi_version_mut() = NvVersion::with_struct::<NV_GPU_PSTATE_CLIENT_LIMITS>(1);
-        raw.numLimits = limits.len() as u32;
-        for (dst, src) in raw.limits.iter_mut().zip(limits) {
-            dst.pstateId = (src.pstate_id as i32).into();
-            dst.minLevel = src.min_level;
-            dst.maxLevel = src.max_level;
-        }
         let st = unsafe {
-            sys::api::undocumented::NvAPI_GPU_SetPstateClientLimits(self.0, ptr::from_ref(&raw))
+            sys::api::undocumented::NvAPI_GPU_SetPstateClientLimits(self.0, selector, pstate)
         };
         crate::status_result(sys::Api::NvAPI_GPU_SetPstateClientLimits, st)
     }
@@ -7778,7 +9857,13 @@ impl PhysicalGpu {
         // 0x67F31384 the range read uses).
         let _ = self.tgp_watt_range()?;
         let all = self.power_channel_policies()?;
-        if !all.iter().any(|p| p.index as usize == policy_index) {
+        let Some(target) = all.iter().find(|p| p.index as usize == policy_index) else {
+            return Err(crate::Error::ArgumentRange(Default::default()));
+        };
+        // F30: the active index 2 on GB10 is the unbounded sentinel row —
+        // refuse to write to it by default (and never treat a current rail
+        // as a TGP target). Callers must resolve a plausible board row.
+        if target.is_unbounded_sentinel() || target.is_current_like() {
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
         let milliwatts = if watts == u32::MAX {
@@ -7805,11 +9890,20 @@ impl PhysicalGpu {
                 e.status
             );
         }
-        let Some(mw) = self.tgp_watt_range()?.and_then(|r| r.default_mw) else {
+        // F31: use the TARGET row's own default, never the active range's
+        // default (which on GB10 is the 5001000 sentinel and used to be
+        // written into a caller-selected row). Refuse missing / sentinel /
+        // current rows without writing.
+        let _ = self.tgp_watt_range().ok();
+        let all = self.power_channel_policies()?;
+        let Some(target) = all.iter().find(|p| p.index as usize == policy_index) else {
             return Ok(None);
         };
-        let all = self.power_channel_policies()?;
-        if !all.iter().any(|p| p.index as usize == policy_index) {
+        if target.is_unbounded_sentinel() || target.is_current_like() {
+            return Ok(None);
+        }
+        let mw = target.default_raw;
+        if power_limit_raw_is_sentinel(mw) || !(5_000..=1_500_000).contains(&mw) {
             return Ok(None);
         }
         self.set_channel_raw_core(&all, policy_index, mw)?;
@@ -7842,15 +9936,96 @@ impl PhysicalGpu {
         <thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO as RawConversion>::Target,
     > {
         trace!("gpu.thermal_channel_info()");
-        let data = thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2 {
-            version: NvVersion::new(
-                size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2>(),
-                2,
-            ),
-            ..Default::default()
+        use crate::sys::api::NvAPI_GPU_ThermChannelGetInfo;
+        use thermal::undocumented::{
+            NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2,
+            NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_MAGIC, NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE,
+            NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC, NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
         };
-
-        unsafe { nvcall!(NvAPI_GPU_ThermChannelGetInfo@get{data}(self.0) => raw) }
+        // Accepted Info stamp ladder: V4 0x48FC0 (255 x 144 B records) ->
+        // V3 0x33650 (96 x 144 B) -> V2 0x20AB0 (32 x 84 B + LUT) ->
+        // V1 0x101CC (5 x 84 B). Each rung validates the echoed stamp.
+        enum Tier {
+            V4,
+            V3,
+            V2,
+            V1,
+        }
+        let tiers = [
+            (
+                Tier::V4,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
+            ),
+            (
+                Tier::V3,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE,
+            ),
+            (
+                Tier::V2,
+                0x20AB0,
+                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2>(),
+            ),
+            (Tier::V1, 0x101CC, 460),
+        ];
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_ThermChannelGetInfo,
+            Status::IncompatibleStructVersion,
+        );
+        for (tier, stamp, size) in tiers {
+            let mut buf = vec![0u8; size];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            let st = unsafe { NvAPI_GPU_ThermChannelGetInfo(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_ThermChannelGetInfo, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) != stamp {
+                        trace!("thermal_channel_info: stamp {stamp:#x} echoed mismatch");
+                        last = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_ThermChannelGetInfo,
+                            Status::IncompatibleStructVersion,
+                        );
+                        continue;
+                    }
+                    let decoded = match tier {
+                        Tier::V4 => crate::thermal::decode_therm_channel_info_v3_v4(&buf, true),
+                        Tier::V3 => crate::thermal::decode_therm_channel_info_v3_v4(&buf, false),
+                        Tier::V2 => {
+                            let mut raw = NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2::zeroed();
+                            let mut b = buf.as_slice();
+                            // SAFETY: both are plain-old-data 2736-byte structs.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (&mut raw as *mut NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2)
+                                        .cast::<u8>(),
+                                    size_of::<NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2>(),
+                                )
+                            };
+                            dst.copy_from_slice(b);
+                            let _ = &mut b;
+                            raw.convert_raw()
+                        }
+                        Tier::V1 => crate::thermal::decode_therm_channel_info_v1(&buf),
+                    };
+                    return decoded.map_err(crate::Error::from);
+                }
+                Err(e)
+                    if matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::DataNotFound
+                    ) =>
+                {
+                    trace!(
+                        "thermal_channel_info: stamp {stamp:#x} rejected ({e:?}); trying older tier"
+                    );
+                    last = e;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.into())
     }
 
     /// Live thermal-channel readings (the STATUS half of the ThermChannel
@@ -7865,16 +10040,120 @@ impl PhysicalGpu {
         <thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS as RawConversion>::Target,
     > {
         trace!("gpu.thermal_channel_status(0x{:x})", channel_mask);
-        let mut data = thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2 {
-            version: NvVersion::new(
-                size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2>(),
-                2,
-            ),
-            ..Default::default()
+        use crate::sys::api::NvAPI_GPU_ThermChannelGetStatus;
+        use thermal::undocumented::{
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_FULL_MASK,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_MAGIC,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_SIZE,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_MAGIC,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_SIZE,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC,
+            NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE,
         };
-        data.channel_mask = channel_mask;
-
-        unsafe { nvcall!(NvAPI_GPU_ThermChannelGetStatus@get{data}(self.0) => raw) }
+        // Accepted Status ladder: V5 0x5F258 (124 x 500 B records, mask@+8
+        // seeded 0xFFFF) -> V3 0x334C8 (96 x 140 B, mask@+8 seeded 0xFFFF)
+        // -> V2 0x200A8 (168 B, mask@+4) -> V1 0x1003C (60 B, mask@+4).
+        // V3/V5 return -121 DATA_NOT_FOUND for any mask smaller than 0xFFFF,
+        // so always seed the full mask there and filter to the caller mask
+        // after decode.
+        enum Tier {
+            V5,
+            V3,
+            V2,
+            V1,
+        }
+        let tiers = [
+            (
+                Tier::V5,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE,
+                8usize,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_FULL_MASK,
+            ),
+            (
+                Tier::V3,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V3_SIZE,
+                8usize,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_FULL_MASK,
+            ),
+            (
+                Tier::V2,
+                0x200A8,
+                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2>(),
+                4usize,
+                channel_mask,
+            ),
+            (
+                Tier::V1,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V1_SIZE,
+                4usize,
+                channel_mask,
+            ),
+        ];
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_ThermChannelGetStatus,
+            Status::IncompatibleStructVersion,
+        );
+        for (tier, stamp, size, mask_off, seed_mask) in tiers {
+            let mut buf = vec![0u8; size];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            buf[mask_off..mask_off + 4].copy_from_slice(&seed_mask.to_ne_bytes());
+            let st = unsafe { NvAPI_GPU_ThermChannelGetStatus(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_ThermChannelGetStatus, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) != stamp {
+                        last = crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_ThermChannelGetStatus,
+                            Status::IncompatibleStructVersion,
+                        );
+                        continue;
+                    }
+                    let decoded = match tier {
+                        Tier::V5 => {
+                            crate::thermal::decode_therm_channel_status_v5(&buf, channel_mask)
+                        }
+                        Tier::V3 => {
+                            crate::thermal::decode_therm_channel_status_v3(&buf, channel_mask)
+                        }
+                        Tier::V2 => {
+                            let mut raw = NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2::zeroed();
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (&mut raw
+                                        as *mut NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2)
+                                        .cast::<u8>(),
+                                    size_of::<NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2>(),
+                                )
+                            };
+                            dst.copy_from_slice(&buf);
+                            raw.convert_raw()
+                        }
+                        Tier::V1 => {
+                            crate::thermal::decode_therm_channel_status_v1(&buf, channel_mask)
+                        }
+                    };
+                    return decoded.map_err(crate::Error::from);
+                }
+                Err(e)
+                    if matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::DataNotFound
+                    ) =>
+                {
+                    trace!(
+                        "thermal_channel_status: stamp {stamp:#x} rejected ({e:?}); trying older tier"
+                    );
+                    last = e;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.into())
     }
 
     /// Thermal-channel CONTROL state (undocumented `NvAPI_GPU_ThermChannelGetControl`,
@@ -7981,35 +10260,18 @@ impl PhysicalGpu {
                 slot as i64,
             )));
         }
-        const SZ: usize = 984;
-        const MAGIC: u32 = (2 << 16) | 984;
-        type TargetFn = unsafe extern "C" fn(
-            sys::handles::NvPhysicalGpuHandle,
-            *mut core::ffi::c_void,
-            usize,
-        ) -> sys::NvAPI_Status;
-        let resolve = |id: u32| -> crate::Result<TargetFn> {
-            match sys::nvapi_QueryInterface(id) {
-                Ok(p) if !p.is_null() => {
-                    Ok(unsafe { core::mem::transmute::<*mut core::ffi::c_void, TargetFn>(p) })
-                }
-                _ => Err(crate::Error::Nvapi(crate::NvapiError {
-                    nvid: sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
-                    status: crate::Status::NoImplementation,
-                    raw_status: None,
-                })),
-            }
-        };
-        let get_f = resolve(0xC4554575)?;
-        let set_f = resolve(0xE097144F)?;
-
-        let mut buf = vec![0u8; SZ];
-        buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        buf[4..8].copy_from_slice(&(1u32 << slot).to_le_bytes());
-        let st = unsafe { get_f(self.0, buf.as_mut_ptr().cast(), SZ) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, st)?;
-
+        if !celsius.is_finite() {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                slot as i64,
+            )));
+        }
+        let (stamp, mut buf) = self.thermal_target_get_buf(1u32 << slot)?;
         let base = 60 * slot + 60;
+        if base + 16 > buf.len() {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                slot as i64,
+            )));
+        }
         let q8 = (celsius * 256.0) as i32 as u32;
         let curve = [
             q8.wrapping_add(256),
@@ -8020,18 +10282,13 @@ impl PhysicalGpu {
         for (k, v) in curve.iter().enumerate() {
             buf[base + 4 * k..base + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
         }
-        let st_set = unsafe { set_f(self.0, buf.as_mut_ptr().cast(), SZ) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus, st_set)?;
+        self.thermal_target_set_buf(stamp, &buf)?;
 
         // retain verify: the written quad must come back verbatim
-        let mut rb = vec![0u8; SZ];
-        rb[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        rb[4..8].copy_from_slice(&(1u32 << slot).to_le_bytes());
-        let st_rb = unsafe { get_f(self.0, rb.as_mut_ptr().cast(), SZ) };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, st_rb)?;
+        let (_rb_stamp, rb) = self.thermal_target_get_buf(1u32 << slot)?;
         for (k, v) in curve.iter().enumerate() {
-            let got = u32::from_le_bytes(rb[base + 4 * k..base + 4 * k + 4].try_into().unwrap());
-            if got != *v {
+            let off = base + 4 * k;
+            if off + 4 > rb.len() || read_u32(&rb, off) != *v {
                 return Err(crate::Error::Nvapi(crate::NvapiError {
                     nvid: sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
                     status: crate::Status::Error,
@@ -8112,9 +10369,39 @@ impl PhysicalGpu {
         let st = unsafe {
             sys::api::NvAPI_GPU_ClientThermalPoliciesGetInfo(self.0, ptr::from_mut(&mut v2).cast())
         };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetInfo, st)
-            .map_err(crate::Error::from)?;
-        v2.convert_raw().map_err(Into::into)
+        match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetInfo, st) {
+            Ok(()) => return v2.convert_raw().map_err(Into::into),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                trace!("thermal_limit_info: V2 rejected (-9); trying V1 0x10058");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        // V1 fallback model (0x10058 = 88 B). Entry field layout is not
+        // live-decoded; a zero-count table is a valid empty result, while a
+        // populated V1 body is reported as unsupported rather than guessed.
+        let mut v1 = thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1::zeroed();
+        v1.version = NvVersion {
+            data: thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1_MAGIC,
+        };
+        let st = unsafe {
+            sys::api::NvAPI_GPU_ClientThermalPoliciesGetInfo(self.0, ptr::from_mut(&mut v1).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetInfo, st)?;
+        if v1.version.data != thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1_MAGIC {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalPoliciesGetInfo,
+                Status::IncompatibleStructVersion,
+            )));
+        }
+        if v1.count == 0 && v1.payload.data.iter().all(|&b| b == 0) {
+            Ok(Vec::new())
+        } else {
+            warn!("thermal_limit_info: V1 populated table layout unmodeled; reporting unsupported");
+            Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalPoliciesGetInfo,
+                Status::NotSupported,
+            )))
+        }
     }
 
     pub fn thermal_limit(
@@ -8146,9 +10433,42 @@ impl PhysicalGpu {
                 ptr::from_mut(&mut v2).cast(),
             )
         };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetStatus, st)
-            .map_err(crate::Error::from)?;
-        v2.convert_raw().map_err(Into::into)
+        match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetStatus, st) {
+            Ok(()) => return v2.convert_raw().map_err(Into::into),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                trace!("thermal_limit: V2 rejected (-9); trying V1 0x10028");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        // V1 fallback model (0x10028 = 40 B): only the header count is
+        // modeled; populated V1 entry bodies are reported unsupported.
+        let mut v1 = thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1::zeroed();
+        v1.version = NvVersion {
+            data: thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1_MAGIC,
+        };
+        let st = unsafe {
+            sys::api::NvAPI_GPU_ClientThermalPoliciesGetStatus(
+                self.0,
+                ptr::from_mut(&mut v1).cast(),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesGetStatus, st)?;
+        if v1.version.data != thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1_MAGIC
+        {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalPoliciesGetStatus,
+                Status::IncompatibleStructVersion,
+            )));
+        }
+        if v1.count == 0 && v1.payload.data.iter().all(|&b| b == 0) {
+            Ok(Vec::new())
+        } else {
+            warn!("thermal_limit: V1 populated status layout unmodeled; reporting unsupported");
+            Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalPoliciesGetStatus,
+                Status::NotSupported,
+            )))
+        }
     }
 
     /// Flip the documented STATUS family's `bRemoveTdpLimit` for every armed
@@ -8226,38 +10546,19 @@ impl PhysicalGpu {
     /// documented STATUS family arms nothing (RTX 50 desktop).
     pub fn thermal_target_remove_tdp_flags(&self) -> crate::Result<Vec<Option<bool>>> {
         trace!("gpu.thermal_target_remove_tdp_flags()");
-        const SZ: usize = 984;
-        const MAGIC: u32 = (2 << 16) | 984;
-        type TargetFn = unsafe extern "C" fn(
-            sys::handles::NvPhysicalGpuHandle,
-            *mut core::ffi::c_void,
-            usize,
-        ) -> sys::NvAPI_Status;
-        let get_f = match sys::nvapi_QueryInterface(0xC4554575) {
-            Ok(p) if !p.is_null() => unsafe {
-                core::mem::transmute::<*mut core::ffi::c_void, TargetFn>(p)
-            },
-            _ => {
-                return Err(crate::Error::Nvapi(crate::NvapiError {
-                    nvid: sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
-                    status: crate::Status::NoImplementation,
-                    raw_status: None,
-                }));
-            }
-        };
         let mut out = Vec::new();
         for slot in 0..16usize {
-            let mut buf = vec![0u8; SZ];
-            buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-            buf[4..8].copy_from_slice(&(1u32 << slot).to_le_bytes());
-            let st = unsafe { get_f(self.0, buf.as_mut_ptr().cast(), SZ) };
-            if st != 0 {
+            let Ok((_stamp, buf)) = self.thermal_target_get_buf(1u32 << slot) else {
+                out.push(None);
+                continue;
+            };
+            // entry dword14 = buffer dword (15*slot + 19) = bytes 60*slot+76..80
+            let off = (15 * slot + 19) * 4;
+            if off + 4 > buf.len() {
                 out.push(None);
                 continue;
             }
-            // entry dword14 = buffer dword (15*slot + 19) = bytes 60*slot+76..80
-            let off = (15 * slot + 19) * 4;
-            let d = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let d = read_u32(&buf, off);
             out.push(Some(d == 0));
         }
         Ok(out)
@@ -8493,8 +10794,37 @@ impl PhysicalGpu {
         let st = unsafe {
             sys::api::NvAPI_GPU_ClientThermalPoliciesSetStatus(self.0, ptr::from_ref(&v2).cast())
         };
-        crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesSetStatus, st)?;
-        Ok(())
+        match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesSetStatus, st) {
+            Ok(()) => Ok(()),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                // V1 SET (0x10028) has no modeled entry layout. An empty
+                // request can still be sent as a zero-count V1 header; a
+                // populated V1 write is reported unsupported rather than
+                // guessed.
+                if values.is_empty() {
+                    let v1 =
+                        thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1::zeroed();
+                    let mut v1 = v1;
+                    v1.version = NvVersion {
+                        data: thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1_MAGIC,
+                    };
+                    let st = unsafe {
+                        sys::api::NvAPI_GPU_ClientThermalPoliciesSetStatus(
+                            self.0,
+                            ptr::from_ref(&v1).cast(),
+                        )
+                    };
+                    crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesSetStatus, st)?;
+                    Ok(())
+                } else {
+                    Err(crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClientThermalPoliciesSetStatus,
+                        Status::NotSupported,
+                    ))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Read the current target-temperature wall (mobile "targettemp") for the
@@ -8507,17 +10837,115 @@ impl PhysicalGpu {
     /// `policy_index`: on RTX 4060 Laptop the wall ("GPU Target Temperature" in
     /// nvidia-smi) is **index 2** (reads 87C = nvidia-smi's value). idx 0/1/4
     /// are other thermal policies, idx 3/5/6/7 are invalid (return Error).
+    /// Thermal-target stamp ladder: V3|1020 0x303FC (1020 B) -> V3|984
+    /// 0x303D8 -> V2 0x203D8 (984 B) -> V1 0x103D8 (984 B). All four return
+    /// identical target/quad fields at the V2 offsets; the echoed stamp is
+    /// validated. Returns `(stamp, buffer)` so SET can reuse the same layout.
+    fn thermal_target_get_buf(&self, mask: u32) -> crate::Result<(u32, Vec<u8>)> {
+        use crate::sys::api::NvAPI_GPU_ClientThermalTargetGetStatus;
+        use thermal::undocumented::{
+            NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V1_MAGIC,
+            NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_984_MAGIC,
+            NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_MAGIC,
+            NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_SIZE,
+        };
+        let tiers = [
+            (
+                NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_MAGIC,
+                NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020_SIZE,
+            ),
+            (NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_984_MAGIC, 984usize),
+            (0x203D8, 984usize),
+            (NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V1_MAGIC, 984usize),
+        ];
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
+            Status::IncompatibleStructVersion,
+        );
+        for (stamp, size) in tiers {
+            let mut buf = vec![0u8; size];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            buf[4..8].copy_from_slice(&mask.to_ne_bytes());
+            let st =
+                unsafe { NvAPI_GPU_ClientThermalTargetGetStatus(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) == stamp {
+                        return Ok((stamp, buf));
+                    }
+                    last = crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
+                        Status::IncompatibleStructVersion,
+                    );
+                }
+                Err(e)
+                    if matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::DataNotFound
+                    ) =>
+                {
+                    trace!("thermal_target_get_buf: stamp {stamp:#x} rejected ({e:?})");
+                    last = e;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.into())
+    }
+
+    /// SET the target-temp buffer with the GET stamp; on -9/-104/-3 fall back
+    /// to the 984-B V2 stamp (values are identical).
+    fn thermal_target_set_buf(&self, stamp: u32, buf: &[u8]) -> crate::NvapiResult<()> {
+        use crate::sys::api::NvAPI_GPU_ClientThermalTargetSetStatus;
+        let st = unsafe { NvAPI_GPU_ClientThermalTargetSetStatus(self.0, buf.as_ptr().cast()) };
+        match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus, st) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if stamp != 0x203D8
+                    && matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::NoImplementation
+                    ) =>
+            {
+                trace!(
+                    "thermal_target_set_buf: stamp {stamp:#x} rejected ({e:?}); retrying V2 0x203D8"
+                );
+                let mut v2 = buf[..984.min(buf.len())].to_vec();
+                v2.resize(984, 0);
+                v2[..4].copy_from_slice(&0x203D8u32.to_ne_bytes());
+                let st =
+                    unsafe { NvAPI_GPU_ClientThermalTargetSetStatus(self.0, v2.as_ptr().cast()) };
+                crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus, st)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read a target-temp value (Q8) from the 984-B V2 prefix of a ladder
+    /// buffer for slot `idx` (buffer byte offset 28 + 60*idx).
+    fn thermal_target_temp_from_buf(buf: &[u8], idx: usize) -> Option<f32> {
+        if idx >= thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX {
+            return None;
+        }
+        let off = 28usize.checked_add(60usize.checked_mul(idx)?)?;
+        if off + 4 > buf.len() {
+            return None;
+        }
+        let q8 = read_u32(buf, off) as i32;
+        Some(q8 as f32 / 256.0)
+    }
+
     pub fn target_temperature(&self, policy_index: usize) -> crate::Result<Option<f32>> {
         trace!("gpu.target_temperature({})", policy_index);
-        let mut data = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        data.version = ver;
-        data.mask = 1u32 << policy_index;
-        unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalTargetGetStatus(self.0, &mut data);
-            crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, status)?;
+        if policy_index >= thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX {
+            return Ok(None);
         }
-        Ok(data.target_temp_c(policy_index))
+        let (_stamp, buf) = self.thermal_target_get_buf(1u32 << policy_index)?;
+        Ok(Self::thermal_target_temp_from_buf(&buf, policy_index))
     }
 
     /// Scan every target-temp policy slot (idx 0..ENTRIES_MAX) and return the
@@ -8544,48 +10972,159 @@ impl PhysicalGpu {
         Ok(out)
     }
 
-    /// Query the private ClientThermalPolicies GetInfo (0x2F69F8E5) once and
-    /// return the policy index the ref tool itself uses for target-temp control:
-    /// GPS index if the VBIOS exposes one, else the acoustics index (desktop
-    /// fallback = NVML AcousticCurr), else None. This is the authoritative
-    /// per-GPU discovery that replaces hardcoding idx 2. RE'd from the ref-tool CLI
-    /// GPUHandle::queryTargetTemperature (sub_14002C410).
+    /// Private ClientThermalPolicies GetInfo raw ladder:
+    /// V4 0x43D74 (15732 B) -> V3 0x33D58 (15704 B) -> V2 0x2038C (908 B).
+    /// Returns `(stamp, buffer)` with the echoed stamp validated.
+    fn private_thermal_policy_info_raw(&self) -> crate::Result<(u32, Vec<u8>)> {
+        use crate::sys::api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo;
+        use thermal::undocumented::{
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_SIZE,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_MAGIC,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_SIZE,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SIZE,
+        };
+        let tiers = [
+            (
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SIZE,
+            ),
+            (
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_MAGIC,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_SIZE,
+            ),
+            (
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_SIZE,
+            ),
+        ];
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo,
+            Status::IncompatibleStructVersion,
+        );
+        for (stamp, size) in tiers {
+            let mut buf = vec![0u8; size];
+            buf[..4].copy_from_slice(&stamp.to_ne_bytes());
+            let st = unsafe {
+                NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo(self.0, buf.as_mut_ptr().cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo, st)
+            {
+                Ok(()) => {
+                    if read_u32(&buf, 0) == stamp {
+                        return Ok((stamp, buf));
+                    }
+                    last = crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo,
+                        Status::IncompatibleStructVersion,
+                    );
+                }
+                Err(e)
+                    if matches!(
+                        e.status,
+                        Status::IncompatibleStructVersion
+                            | Status::NotSupported
+                            | Status::DataNotFound
+                    ) =>
+                {
+                    trace!("private_thermal_policy_info_raw: stamp {stamp:#x} rejected ({e:?})");
+                    last = e;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.into())
+    }
+
+    /// Decode packed GPS/acoustic indices at +8. Bytes >= 16 are invalid
+    /// (0xFF marker; GB10 packs 0x00FFFFFF so both reject).
+    fn private_thermal_policy_index(buf: &[u8]) -> Option<usize> {
+        let packed = read_u32(buf, 8);
+        let gps = packed as u8;
+        let acoustic = (packed >> 8) as u8;
+        let max = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX as u8;
+        [gps, acoustic]
+            .into_iter()
+            .find(|&b| b < max)
+            .map(|b| b as usize)
+    }
+
+    /// Decode one target-temp entry's (min, default, max) Q8 range from a
+    /// ladder buffer. V4 shifts all post-+0x0c fields +0x1c; V2 only entry 0
+    /// is modeled (live range at +0x54/+0x58/+0x5c).
+    fn private_thermal_target_range(buf: &[u8], stamp: u32, idx: u8) -> Option<(f32, f32, f32)> {
+        use thermal::undocumented::{
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC,
+            NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC,
+        };
+        let read_q8 = |byte_off: usize| -> Option<f32> {
+            let bytes = buf.get(byte_off..byte_off + 4)?;
+            Some(u32::from_le_bytes(bytes.try_into().ok()?) as i32 as f32 / 256.0)
+        };
+        if stamp == NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC {
+            if idx != 0 {
+                return None;
+            }
+            return Some((read_q8(0x54)?, read_q8(0x58)?, read_q8(0x5c)?));
+        }
+        let shift = if stamp == NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC {
+            0x1c
+        } else {
+            0
+        };
+        let base_byte = 0x3a0usize
+            .checked_add(231usize.checked_mul(4)?.checked_mul(idx as usize)?)?
+            .checked_add(shift)?;
+        Some((
+            read_q8(base_byte)?,
+            read_q8(base_byte + 4)?,
+            read_q8(base_byte + 8)?,
+        ))
+    }
+
+    /// Query the private ClientThermalPolicies GetInfo (0x2F69F8E5) across
+    /// the V4/V3/V2 ladder and return the policy index the ref tool itself
+    /// uses for target-temp control: GPS index if the VBIOS exposes one,
+    /// else the acoustics index, else None. If the driver reports both
+    /// packed indices invalid (0x00FFFFFF on GB10), fall back to the sole
+    /// live-exposed target slot (slot 0 on GB10) instead of letting callers
+    /// default to the unexposed slot 2 (F81).
     pub fn target_temp_policy_index(&self) -> crate::Result<Option<usize>> {
         trace!("gpu.target_temp_policy_index()");
-        let mut info =
-            thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        info.version = ver;
-        unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo(self.0, &mut info);
-            crate::status_result(
-                sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo,
-                status,
-            )?;
+        let (_stamp, buf) = self.private_thermal_policy_info_raw()?;
+        if let Some(idx) = Self::private_thermal_policy_index(&buf) {
+            // Only trust the packed discovery index if that slot is actually
+            // exposed by a live GET (F81: avoid returning an unexposed slot
+            // that callers would write blindly).
+            if self.target_temperature(idx).ok().flatten().is_some() {
+                return Ok(Some(idx));
+            }
+            warn!(
+                "target_temp_policy_index: packed index {idx} is not exposed; scanning live slots"
+            );
         }
-        Ok(info.target_temp_policy_index().map(|b| b as usize))
+        let exposed = self.target_temperature_policies()?;
+        Ok(exposed.first().map(|(i, _)| *i))
     }
 
     /// VBIOS min/default/max target temp (celsius) for one policy slot, from
-    /// the private GetInfo. Mirrors dword[231*idx + 232/233/234] (Q8 /256).
-    /// `Ok(None)` if GetInfo fails or the index is out of the table.
+    /// the private GetInfo ladder (V4 shifts V3's offsets +0x1c; V2 models
+    /// entry 0 at 0x54/0x58/0x5c). `Ok(None)` if the index is out of table.
     pub fn target_temperature_info(
         &self,
         policy_index: usize,
     ) -> crate::Result<Option<(f32, f32, f32)>> {
         trace!("gpu.target_temperature_info({})", policy_index);
-        let mut info =
-            thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        info.version = ver;
-        unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo(self.0, &mut info);
-            crate::status_result(
-                sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo,
-                status,
-            )?;
+        if policy_index >= thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX {
+            return Ok(None);
         }
-        Ok(info.target_temp_range(policy_index as u8))
+        let (stamp, buf) = self.private_thermal_policy_info_raw()?;
+        Ok(Self::private_thermal_target_range(
+            &buf,
+            stamp,
+            policy_index as u8,
+        ))
     }
 
     /// Combined view of every target-temp policy slot the driver exposes:
@@ -8598,18 +11137,7 @@ impl PhysicalGpu {
     ) -> crate::Result<Vec<TargetTempPolicyEntry>> {
         trace!("gpu.target_temperature_policies_with_info()");
         // One GetInfo call covers all slots' ranges.
-        let mut info =
-            thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        info.version = ver;
-        let info_ok = unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo(self.0, &mut info);
-            crate::status_result(
-                sys::Api::NvAPI_GPU_ClientThermalPoliciesPrivateGetInfo,
-                status,
-            )
-            .is_ok()
-        };
+        let info = self.private_thermal_policy_info_raw().ok();
         let max = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX;
         let mut out = Vec::new();
         for idx in 0..max {
@@ -8617,11 +11145,9 @@ impl PhysicalGpu {
                 Ok(Some(c)) => c,
                 _ => continue, // driver doesn't expose this slot
             };
-            let range = if info_ok {
-                info.target_temp_range(idx as u8)
-            } else {
-                None
-            };
+            let range = info.as_ref().and_then(|(stamp, buf)| {
+                Self::private_thermal_target_range(buf, *stamp, idx as u8)
+            });
             out.push(TargetTempPolicyEntry {
                 policy_index: idx,
                 current,
@@ -8642,15 +11168,26 @@ impl PhysicalGpu {
         mask: u32,
     ) -> crate::Result<thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS> {
         trace!("gpu.target_temperature_raw(mask=0x{:X})", mask);
-        let mut data = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        data.version = ver;
-        data.mask = mask;
-        unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalTargetGetStatus(self.0, &mut data);
-            crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, status)?;
-        }
+        let (stamp, buf) = self.thermal_target_get_buf(mask)?;
+        let mut data = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS::zeroed();
+        let n = 984.min(buf.len());
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut data as *mut thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS)
+                    .cast::<u8>(),
+                size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS>(),
+            )
+        };
+        dst[..n].copy_from_slice(&buf[..n]);
+        data.version = NvVersion { data: stamp };
         Ok(data)
+    }
+
+    /// Diagnostic raw target GET returning `(echoed_stamp, full_buffer)` —
+    /// includes the V3|1020 tail that the typed 984-B view cannot carry.
+    pub fn target_temperature_raw_stamped(&self, mask: u32) -> crate::Result<(u32, Vec<u8>)> {
+        trace!("gpu.target_temperature_raw_stamped(mask=0x{:X})", mask);
+        self.thermal_target_get_buf(mask)
     }
 
     /// Set the target-temperature wall (mobile "targettemp") to `celsius` for the
@@ -8681,21 +11218,71 @@ impl PhysicalGpu {
             "gpu.set_target_temperature({} C, idx {})",
             celsius, policy_index
         );
-        // GET-prime: fill the buffer with current policy state (opaque fields
-        // must be preserved across the RMW — do NOT zero after this).
-        let mut data = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS::default();
-        let ver = <thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS as sys::nvapi::StructVersion>::NVAPI_VERSION;
-        data.version = ver;
-        data.mask = 1u32 << policy_index;
-        unsafe {
-            let status = sys::api::NvAPI_GPU_ClientThermalTargetGetStatus(self.0, &mut data);
-            crate::status_result(sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus, status)?;
+        let max_idx = thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_ENTRIES_MAX;
+        if policy_index >= max_idx {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
+                Status::InvalidArgument,
+            ));
         }
-        // Patch the target temp (Q8) for this entry; set_target_temp_c also
-        // sets the mask bit (already set, but harmless).
-        data.set_target_temp_c(policy_index, celsius);
-        // SET: apply the patched buffer.
-        unsafe { nvcall!(NvAPI_GPU_ClientThermalTargetSetStatus(self.0, &data)) }
+        if !celsius.is_finite() {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
+                Status::InvalidArgument,
+            ));
+        }
+        // Clamp/validate against the VBIOS-reported [min,max] window when the
+        // private GetInfo is available (F81: previously unbounded).
+        if let Ok(Some((min, _default, max))) = self.target_temperature_info(policy_index) {
+            if max > 0.0 && (celsius < min || celsius > max) {
+                warn!(
+                    "set_target_temperature: {celsius} C outside VBIOS window [{min}, {max}] for slot {policy_index}"
+                );
+                return Err(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
+                    Status::InvalidArgument,
+                ));
+            }
+        }
+        // GET-prime with the ladder; preserve opaque fields/tail across RMW.
+        let (stamp, mut buf) = self
+            .thermal_target_get_buf(1u32 << policy_index)
+            .map_err(|e| match e {
+                crate::Error::Nvapi(ne) => ne,
+                _ => crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
+                    Status::InvalidArgument,
+                ),
+            })?;
+        let off = 28usize + 60 * policy_index;
+        if off + 4 > buf.len() {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
+                Status::InvalidArgument,
+            ));
+        }
+        let q8 = (celsius * 256.0) as i32;
+        buf[off..off + 4].copy_from_slice(&q8.to_le_bytes());
+        buf[4..8].copy_from_slice(&(1u32 << policy_index).to_ne_bytes());
+        self.thermal_target_set_buf(stamp, &buf)?;
+        // Readback verify the written Q8 field.
+        let (_rb_stamp, rb) =
+            self.thermal_target_get_buf(1u32 << policy_index)
+                .map_err(|e| match e {
+                    crate::Error::Nvapi(ne) => ne,
+                    _ => crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_ClientThermalTargetGetStatus,
+                        Status::Error,
+                    ),
+                })?;
+        let retained = read_u32(&rb, off) as i32;
+        if retained != q8 {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientThermalTargetSetStatus,
+                Status::Error,
+            ));
+        }
+        Ok(())
     }
 
     /// Admin-free pstate lock via `NvAPI_GPU_SetPerfLevel` (0x75dd3e6a,
@@ -8791,13 +11378,33 @@ impl PhysicalGpu {
     pub fn pmgr_voltage_arbiter(&self) -> crate::NvapiResult<[u32; 11]> {
         trace!("gpu.pmgr_voltage_arbiter()");
         use crate::sys::nvapi::VersionedStructField;
-        use power::undocumented::NV_PMGR_VOLTAGE_ARBITER_VALUES;
+        use power::undocumented::{
+            NV_PMGR_VOLTAGE_ARBITER_VALUES, NV_PMGR_VOLTAGE_ARBITER_VALUES_V1,
+        };
         let mut values = unsafe { std::mem::zeroed::<NV_PMGR_VOLTAGE_ARBITER_VALUES>() };
         *values.nvapi_version_mut() = NvVersion::with_version(0x20030);
         let st =
             unsafe { sys::api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues(self.0, &mut values) };
-        crate::status_result(sys::Api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues, st)?;
-        Ok(values.values)
+        match crate::status_result(sys::Api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues, st) {
+            Ok(()) => Ok(values.values),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                trace!("pmgr_voltage_arbiter: V2 0x20030 rejected (-9); retrying V1 0x10024");
+                let mut v1 = unsafe { std::mem::zeroed::<NV_PMGR_VOLTAGE_ARBITER_VALUES_V1>() };
+                *v1.nvapi_version_mut() = NvVersion::with_version(0x10024);
+                let st = unsafe {
+                    sys::api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues(
+                        self.0,
+                        (&mut v1 as *mut NV_PMGR_VOLTAGE_ARBITER_VALUES_V1)
+                            .cast::<NV_PMGR_VOLTAGE_ARBITER_VALUES>(),
+                    )
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues, st)?;
+                let mut out = [0u32; 11];
+                out[..8].copy_from_slice(&v1.values);
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// PMGR voltage-request arbiter SET — `NvAPI_GPU_SetPMGRVoltage
@@ -8806,14 +11413,36 @@ impl PhysicalGpu {
     pub fn set_pmgr_voltage_arbiter(&self, values: &[u32; 11]) -> crate::NvapiResult<()> {
         trace!("gpu.set_pmgr_voltage_arbiter({:?})", &values[..3]);
         use crate::sys::nvapi::VersionedStructField;
-        use power::undocumented::NV_PMGR_VOLTAGE_ARBITER_VALUES;
+        use power::undocumented::{
+            NV_PMGR_VOLTAGE_ARBITER_VALUES, NV_PMGR_VOLTAGE_ARBITER_VALUES_V1,
+        };
         let mut buf = unsafe { std::mem::zeroed::<NV_PMGR_VOLTAGE_ARBITER_VALUES>() };
         *buf.nvapi_version_mut() = NvVersion::with_version(0x20030);
         buf.values = *values;
         let st = unsafe {
             sys::api::NvAPI_GPU_SetPMGRVoltageRequestArbiterValues(self.0, &buf as *const _)
         };
-        crate::status_result(sys::Api::NvAPI_GPU_SetPMGRVoltageRequestArbiterValues, st)
+        match crate::status_result(sys::Api::NvAPI_GPU_SetPMGRVoltageRequestArbiterValues, st) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.status == Status::IncompatibleStructVersion
+                    && values[8..].iter().all(|&v| v == 0) =>
+            {
+                trace!("set_pmgr_voltage_arbiter: V2 rejected (-9); retrying V1 0x10024");
+                let mut v1 = unsafe { std::mem::zeroed::<NV_PMGR_VOLTAGE_ARBITER_VALUES_V1>() };
+                *v1.nvapi_version_mut() = NvVersion::with_version(0x10024);
+                v1.values.copy_from_slice(&values[..8]);
+                let st = unsafe {
+                    sys::api::NvAPI_GPU_SetPMGRVoltageRequestArbiterValues(
+                        self.0,
+                        (&v1 as *const NV_PMGR_VOLTAGE_ARBITER_VALUES_V1)
+                            .cast::<NV_PMGR_VOLTAGE_ARBITER_VALUES>(),
+                    )
+                };
+                crate::status_result(sys::Api::NvAPI_GPU_SetPMGRVoltageRequestArbiterValues, st)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Read the NVCP power-mode (均衡/高性能 = Balanced/Max) capability:
@@ -9035,10 +11664,21 @@ impl PhysicalGpu {
         };
         match v2 {
             Ok(raw) => {
+                let raw_bytes = raw.data.to_vec();
+                let supported = !fan_policy_v2_payload_is_empty(&raw_bytes);
+                if !supported {
+                    trace!(
+                        "fan_policy_info: V2 0x2004C block is all-zero (fanless/SoC GPU); degrading to unsupported"
+                    );
+                }
                 return Ok(FanPolicyInfo {
                     stamp: cooler::undocumented::NV_GPU_CLIENT_FAN_POLICIES_INFO::MAGIC,
-                    raw: raw.data.to_vec(),
+                    raw: raw_bytes,
                     entries: Vec::new(),
+                    supported,
+                    reason: (!supported).then_some(
+                        "driver returned an all-zero V2 fan-policy block (fanless/SoC GPU)",
+                    ),
                 });
             }
             Err(e) if e.status == crate::Status::IncompatibleStructVersion => {
@@ -9056,6 +11696,7 @@ impl PhysicalGpu {
         };
         crate::status_result(sys::Api::NvAPI_GPU_ClientFanPoliciesGetInfo, st)?;
         let count = v1.count.min(4) as usize;
+        let supported = count > 0;
         Ok(FanPolicyInfo {
             stamp: cooler::undocumented::NV_GPU_CLIENT_FAN_POLICIES_INFO_LEGACY_V1::MAGIC,
             raw: Vec::new(),
@@ -9067,6 +11708,8 @@ impl PhysicalGpu {
                     flags: e.flags,
                 })
                 .collect(),
+            supported,
+            reason: (!supported).then_some("legacy V1 fan-policy block reports zero policies"),
         })
     }
 
@@ -9118,6 +11761,14 @@ impl PhysicalGpu {
             {
                 match self.fan_curves_small() {
                     Ok(curves) => Ok(curves),
+                    Err(small_err)
+                        if fan_curves_degrade_to_empty(big_err.status, small_err.status) =>
+                    {
+                        trace!(
+                            "gpu.fan_curves: both curve tables report absent ({big_err} / {small_err}); fanless GPU degrades to an empty curve list"
+                        );
+                        Ok(Vec::new())
+                    }
                     Err(small_err) => {
                         trace!(
                             "gpu.fan_curves: 0x2004C fallback failed too ({small_err}); surfacing the primary 0x200DC error verbatim"
@@ -9412,6 +12063,98 @@ impl PhysicalGpu {
         unsafe { nvcall!(NvAPI_GPU_ClientFanArbitersSetControl(self.0, &ctrl)) }
     }
 
+    /// GET the private FanCooler control buffer with the V2 0x210AC (4268 B)
+    /// -> V1 0x10A2C (2604 B) stamp ladder. Echoes the requested stamp.
+    fn fan_cooler_get_control_buf(&self, mask: u32) -> crate::NvapiResult<(u32, Vec<u8>)> {
+        use crate::sys::api::NvAPI_GPU_FanCoolerGetControl;
+        use cooler::undocumented::{
+            NV_GPU_FAN_COOLER_CONTROL_MAGIC, NV_GPU_FAN_COOLER_CONTROL_SIZE,
+            NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC, NV_GPU_FAN_COOLER_CONTROL_V1_SIZE,
+        };
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_FanCoolerGetControl,
+            Status::IncompatibleStructVersion,
+        );
+        for (stamp, size) in [
+            (
+                NV_GPU_FAN_COOLER_CONTROL_MAGIC,
+                NV_GPU_FAN_COOLER_CONTROL_SIZE,
+            ),
+            (
+                NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC,
+                NV_GPU_FAN_COOLER_CONTROL_V1_SIZE,
+            ),
+        ] {
+            let mut buf = vec![0u8; size];
+            buf[0..4].copy_from_slice(&stamp.to_ne_bytes());
+            buf[4..8].copy_from_slice(&mask.to_ne_bytes());
+            let st = unsafe { NvAPI_GPU_FanCoolerGetControl(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_FanCoolerGetControl, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) == stamp {
+                        return Ok((stamp, buf));
+                    }
+                    last = crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_FanCoolerGetControl,
+                        Status::IncompatibleStructVersion,
+                    );
+                }
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    last = e;
+                    trace!("fan_cooler_get_control_buf: stamp {stamp:#x} rejected (-9)");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    /// GET the private FanCooler status buffer with the V2 0x210A8 (4264 B)
+    /// -> V1 0x108A8 (2216 B) stamp ladder.
+    fn fan_cooler_get_status_buf(&self, mask: u32) -> crate::NvapiResult<(u32, Vec<u8>)> {
+        use crate::sys::api::NvAPI_GPU_FanCoolerGetStatus;
+        use cooler::undocumented::{
+            NV_GPU_FAN_COOLER_STATUS_MAGIC, NV_GPU_FAN_COOLER_STATUS_SIZE,
+            NV_GPU_FAN_COOLER_STATUS_V1_MAGIC, NV_GPU_FAN_COOLER_STATUS_V1_SIZE,
+        };
+        let mut last = crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_FanCoolerGetStatus,
+            Status::IncompatibleStructVersion,
+        );
+        for (stamp, size) in [
+            (
+                NV_GPU_FAN_COOLER_STATUS_MAGIC,
+                NV_GPU_FAN_COOLER_STATUS_SIZE,
+            ),
+            (
+                NV_GPU_FAN_COOLER_STATUS_V1_MAGIC,
+                NV_GPU_FAN_COOLER_STATUS_V1_SIZE,
+            ),
+        ] {
+            let mut buf = vec![0u8; size];
+            buf[0..4].copy_from_slice(&stamp.to_ne_bytes());
+            buf[4..8].copy_from_slice(&mask.to_ne_bytes());
+            let st = unsafe { NvAPI_GPU_FanCoolerGetStatus(self.0, buf.as_mut_ptr().cast()) };
+            match crate::status_result(sys::Api::NvAPI_GPU_FanCoolerGetStatus, st) {
+                Ok(()) => {
+                    if read_u32(&buf, 0) == stamp {
+                        return Ok((stamp, buf));
+                    }
+                    last = crate::NvapiError::new(
+                        sys::Api::NvAPI_GPU_FanCoolerGetStatus,
+                        Status::IncompatibleStructVersion,
+                    );
+                }
+                Err(e) if e.status == Status::IncompatibleStructVersion => {
+                    last = e;
+                    trace!("fan_cooler_get_status_buf: stamp {stamp:#x} rejected (-9)");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
     /// Query per-cooler info via the private FanCoolerGetInfo (NDA 0x65CE5BFC,
     /// struct magic 0x108A8 — driver-verified on 391.35–610.88; the historic
     /// 0x10888 here was stale). Returns one entry per cooler with its type
@@ -9420,76 +12163,67 @@ impl PhysicalGpu {
     /// public `GetCoolerSettings` (which only returns level/defaultPolicy).
     pub fn cooler_info_private(&self) -> crate::NvapiResult<Vec<PrivateCoolerInfo>> {
         trace!("gpu.cooler_info_private()");
+        use crate::sys::api::NvAPI_GPU_FanCoolerGetInfo;
         use cooler::undocumented::{
-            NV_GPU_FAN_COOLER_CONTROL_MAGIC, NV_GPU_FAN_COOLER_CONTROL_SIZE,
             NV_GPU_FAN_COOLER_ENTRY_STRIDE, NV_GPU_FAN_COOLER_INFO_MAGIC,
             NV_GPU_FAN_COOLER_INFO_SIZE, NV_GPU_FAN_COOLER_OFF_MAX_RPM,
             NV_GPU_FAN_COOLER_OFF_MIN_RPM, NV_GPU_FAN_COOLER_OFF_ST_CURRENT,
             NV_GPU_FAN_COOLER_OFF_ST_PWM, NV_GPU_FAN_COOLER_OFF_TYPE,
-            NV_GPU_FAN_COOLER_STATUS_MAGIC, NV_GPU_FAN_COOLER_STATUS_SIZE,
         };
-        let mut buf = vec![0u8; NV_GPU_FAN_COOLER_INFO_SIZE];
-        buf[..4].copy_from_slice(&NV_GPU_FAN_COOLER_INFO_MAGIC.to_ne_bytes());
-        unsafe {
-            nvcall!(NvAPI_GPU_FanCoolerGetInfo(
-                self.0,
-                buf.as_mut_ptr() as *mut _
-            ))?;
+        let mut info = vec![0u8; NV_GPU_FAN_COOLER_INFO_SIZE];
+        info[..4].copy_from_slice(&NV_GPU_FAN_COOLER_INFO_MAGIC.to_ne_bytes());
+        let st = unsafe { NvAPI_GPU_FanCoolerGetInfo(self.0, info.as_mut_ptr().cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_FanCoolerGetInfo, st)?;
+        if read_u32(&info, 0) != NV_GPU_FAN_COOLER_INFO_MAGIC {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_FanCoolerGetInfo,
+                Status::IncompatibleStructVersion,
+            ));
         }
-        // info+0x04 is a 32-bit presence MASK, not a count (ref tool 2)
+        // info+0x04 is a 32-bit presence MASK, not a count (ref tool 2
         // pollFanSpeed iterates set bits — a 2-fan GPU can report 3 bits).
-        let mask = read_u32(&buf, 0x04);
+        let mask = read_u32(&info, 0x04);
+        // Fanless -104 phase (F-06): a zero presence mask means no coolers;
+        // return empty BEFORE touching GetControl/GetStatus (which return
+        // -104 NOT_SUPPORTED on fanless GB10).
+        if mask == 0 {
+            return Ok(Vec::new());
+        }
 
-        // Control struct: type + min/max per cooler (dword[33*k + N]).
-        let mut ctrl = vec![0u8; NV_GPU_FAN_COOLER_CONTROL_SIZE];
-        ctrl[..4].copy_from_slice(&NV_GPU_FAN_COOLER_CONTROL_MAGIC.to_ne_bytes());
-        write_u32(&mut ctrl, 0x04, mask);
-        let ctrl_res = unsafe {
-            nvcall!(NvAPI_GPU_FanCoolerGetControl(
-                self.0,
-                ctrl.as_mut_ptr() as *mut _
-            ))
-        };
-        if let Err(e) = ctrl_res {
-            // GetInfo succeeded (init gate + stamps pass) but the per-cooler
-            // control read failed with a generic Error: legacy kernels
-            // (e.g. R391 on Fermi) don't implement the fan-cooler RM escape
-            // at all. The driver exposes no coolers through this NDA path —
-            // report an empty list (this API's job is to say which coolers
-            // exist), mirroring how the public cooler path soft-fails to
-            // empty in `settings()`. Surface anything that is NOT the
-            // escape-unimplemented signature unchanged.
-            if e.status == crate::Status::Error {
+        // Control struct: type + min/max per cooler. V2 0x210AC -> V1 0x10A2C.
+        let (_ctrl_stamp, ctrl) = match self.fan_cooler_get_control_buf(mask) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.status,
+                    Status::Error | Status::NotSupported | Status::NoImplementation
+                ) =>
+            {
                 return Ok(Vec::new());
             }
-            return Err(e);
-        }
-
-        // Status struct: current speed + current PWM per cooler.
-        let mut st = vec![0u8; NV_GPU_FAN_COOLER_STATUS_SIZE];
-        st[..4].copy_from_slice(&NV_GPU_FAN_COOLER_STATUS_MAGIC.to_ne_bytes());
-        write_u32(&mut st, 0x04, mask);
-        unsafe {
-            nvcall!(NvAPI_GPU_FanCoolerGetStatus(
-                self.0,
-                st.as_mut_ptr() as *mut _
-            ))?;
-        }
+            Err(e) => return Err(e),
+        };
+        // Status struct: current speed + current PWM per cooler. V2 -> V1.
+        let (_st_stamp, status) = self.fan_cooler_get_status_buf(mask)?;
 
         let mut out = Vec::new();
         for k in 0..32u32 {
             if mask & (1 << k) == 0 {
                 continue;
             }
-            let cb = k as usize * NV_GPU_FAN_COOLER_ENTRY_STRIDE;
-            let sb = k as usize * NV_GPU_FAN_COOLER_ENTRY_STRIDE;
-            let current_pwm = read_u32(&st, sb + NV_GPU_FAN_COOLER_OFF_ST_PWM);
+            let base = k as usize * NV_GPU_FAN_COOLER_ENTRY_STRIDE;
+            let max_off = base + NV_GPU_FAN_COOLER_OFF_MAX_RPM + 4;
+            let st_off = base + NV_GPU_FAN_COOLER_OFF_ST_PWM + 4;
+            if max_off > ctrl.len() || st_off > status.len() {
+                continue;
+            }
+            let current_pwm = read_u32(&status, base + NV_GPU_FAN_COOLER_OFF_ST_PWM);
             out.push(PrivateCoolerInfo {
                 index: k,
-                cooler_type: read_u32(&ctrl, cb + NV_GPU_FAN_COOLER_OFF_TYPE),
-                min: read_u32(&ctrl, cb + NV_GPU_FAN_COOLER_OFF_MIN_RPM),
-                max: read_u32(&ctrl, cb + NV_GPU_FAN_COOLER_OFF_MAX_RPM),
-                current: read_u32(&st, sb + NV_GPU_FAN_COOLER_OFF_ST_CURRENT),
+                cooler_type: read_u32(&ctrl, base + NV_GPU_FAN_COOLER_OFF_TYPE),
+                min: read_u32(&ctrl, base + NV_GPU_FAN_COOLER_OFF_MIN_RPM),
+                max: read_u32(&ctrl, base + NV_GPU_FAN_COOLER_OFF_MAX_RPM),
+                current: read_u32(&status, base + NV_GPU_FAN_COOLER_OFF_ST_CURRENT),
                 current_pwm_percent: (current_pwm / 655).min(100),
             });
         }
@@ -9615,27 +12349,20 @@ impl PhysicalGpu {
                 ));
             }
         }
+        use crate::sys::api::{NvAPI_GPU_FanCoolerGetInfo, NvAPI_GPU_FanCoolerSetControl};
         use cooler::undocumented::{
-            NV_GPU_FAN_COOLER_CONTROL_MAGIC, NV_GPU_FAN_COOLER_CONTROL_SIZE,
-            NV_GPU_FAN_COOLER_ENTRY_STRIDE, NV_GPU_FAN_COOLER_ENTRY0_BASE,
-            NV_GPU_FAN_COOLER_INFO_MAGIC, NV_GPU_FAN_COOLER_INFO_SIZE,
-            NV_GPU_FAN_COOLER_OFF_ENABLE, NV_GPU_FAN_COOLER_OFF_LEVEL,
+            NV_GPU_FAN_COOLER_CONTROL_MAGIC, NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC,
+            NV_GPU_FAN_COOLER_CONTROL_V1_SIZE, NV_GPU_FAN_COOLER_ENTRY_STRIDE,
+            NV_GPU_FAN_COOLER_ENTRY0_BASE, NV_GPU_FAN_COOLER_INFO_MAGIC,
+            NV_GPU_FAN_COOLER_INFO_SIZE, NV_GPU_FAN_COOLER_OFF_ENABLE, NV_GPU_FAN_COOLER_OFF_LEVEL,
             NV_GPU_FAN_COOLER_OFF_MAX_RPM, NV_GPU_FAN_COOLER_OFF_MIN_RPM,
             NV_GPU_FAN_COOLER_OFF_TYPE,
         };
-        let mut buf = vec![0u8; NV_GPU_FAN_COOLER_CONTROL_SIZE];
-        buf[..4].copy_from_slice(&NV_GPU_FAN_COOLER_CONTROL_MAGIC.to_ne_bytes());
-        // FanCoolerGetInfo fills the count; mirror ref tool 2 by querying info
-        // first to set count, then GET control.
         let mask = {
             let mut info = vec![0u8; NV_GPU_FAN_COOLER_INFO_SIZE];
             info[..4].copy_from_slice(&NV_GPU_FAN_COOLER_INFO_MAGIC.to_ne_bytes());
-            unsafe {
-                nvcall!(NvAPI_GPU_FanCoolerGetInfo(
-                    self.0,
-                    info.as_mut_ptr() as *mut _
-                ))?;
-            }
+            let st = unsafe { NvAPI_GPU_FanCoolerGetInfo(self.0, info.as_mut_ptr().cast()) };
+            crate::status_result(sys::Api::NvAPI_GPU_FanCoolerGetInfo, st)?;
             let mask = read_u32(&info, 0x04);
             // Guard: the requested cooler must actually exist (presence
             // mask from info, NOT a count — see pollFanSpeed).
@@ -9649,13 +12376,11 @@ impl PhysicalGpu {
             }
             mask
         };
-        write_u32(&mut buf, 0x04, mask);
-        unsafe {
-            nvcall!(NvAPI_GPU_FanCoolerGetControl(
-                self.0,
-                buf.as_mut_ptr() as *mut _
-            ))?;
+        // Fanless phase: no present coolers -> nothing to target/patch.
+        if mask == 0 {
+            return Ok(Vec::new());
         }
+        let (ctrl_stamp, mut buf) = self.fan_cooler_get_control_buf(mask)?;
         // Targets: the requested cooler, or every present cooler.
         let targets: Vec<u32> = match cooler_index {
             Some(i) => vec![i],
@@ -9664,6 +12389,12 @@ impl PhysicalGpu {
         let mut out = Vec::with_capacity(targets.len());
         for k in targets {
             let base = NV_GPU_FAN_COOLER_ENTRY0_BASE + k as usize * NV_GPU_FAN_COOLER_ENTRY_STRIDE;
+            if base + NV_GPU_FAN_COOLER_OFF_LEVEL + 4 > buf.len() {
+                return Err(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_FanCoolerSetControl,
+                    sys::Status::InvalidArgument,
+                ));
+            }
             let slot = FanCoolerSlot {
                 index: k,
                 cooler_type: read_u32(&buf, base + NV_GPU_FAN_COOLER_OFF_TYPE),
@@ -9684,13 +12415,24 @@ impl PhysicalGpu {
             }
             out.push(build(slot, level));
         }
-        unsafe {
-            nvcall!(NvAPI_GPU_FanCoolerSetControl(
-                self.0,
-                buf.as_ptr() as *const _
-            ))?;
+        // SET with the same stamp the GET used; on -9 retry the V1 stamp with
+        // the buffer resized to the V1 capacity.
+        let res = unsafe { NvAPI_GPU_FanCoolerSetControl(self.0, buf.as_ptr().cast()) };
+        match crate::status_result(sys::Api::NvAPI_GPU_FanCoolerSetControl, res) {
+            Ok(()) => Ok(out),
+            Err(e)
+                if ctrl_stamp == NV_GPU_FAN_COOLER_CONTROL_MAGIC
+                    && e.status == Status::IncompatibleStructVersion =>
+            {
+                let mut v1 = buf.clone();
+                v1.resize(NV_GPU_FAN_COOLER_CONTROL_V1_SIZE, 0);
+                v1[..4].copy_from_slice(&NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC.to_ne_bytes());
+                let res = unsafe { NvAPI_GPU_FanCoolerSetControl(self.0, v1.as_ptr().cast()) };
+                crate::status_result(sys::Api::NvAPI_GPU_FanCoolerSetControl, res)?;
+                Ok(out)
+            }
+            Err(e) => Err(e),
         }
-        Ok(out)
     }
 
     pub fn getcooler_settings(
@@ -9698,14 +12440,94 @@ impl PhysicalGpu {
         index: Option<u32>,
     ) -> crate::Result<Vec<crate::thermal::Cooler>> {
         trace!("gpu.getcooler_settings({:?})", index);
-
-        let index = match index {
-            Some(index) => index,
-            None if <cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS as sys::nvapi::StructVersion>::NVAPI_VERSION.version() < 4 =>
-                cooler::undocumented::NVAPI_COOLER_TARGET_ALL.repr() as _,
-            None => 0,
+        use crate::sys::api::NvAPI_GPU_GetCoolerSettings;
+        use cooler::undocumented::{
+            NV_GPU_GETCOOLER_SETTINGS_V1_MAGIC, NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V1,
+            NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V2, NV_GPU_GETCOOLER_SETTINGS_V3_MAGIC,
+            NV_GPU_GETCOOLER_SETTINGS_V4_MAGIC, NVAPI_COOLER_TARGET_ALL,
         };
-        unsafe { nvcall!(NvAPI_GPU_GetCoolerSettings@get(self.0, index) => raw) }
+        // Accepted stamp ladder (handler 0x25e90): V4 0x40558 (1368 B) -> V3
+        // 0x30508 (1288 B) -> V2 0x203C8/0x103C8 (968 B) -> V1 0x10098 (152 B).
+        // Each rung validates the echoed version dword and decodes via its own
+        // RawConversion; fall back only on IncompatibleStructVersion so a
+        // fanless -104 returns immediately instead of mass-probing tiers.
+        macro_rules! attempt {
+            ($ty:ty, $stamp:expr, $is_v4:expr) => {{
+                let mut raw = <$ty>::zeroed();
+                raw.version = NvVersion { data: $stamp };
+                let idx = index.unwrap_or(if $is_v4 {
+                    0
+                } else {
+                    NVAPI_COOLER_TARGET_ALL.repr() as u32
+                });
+                let st = unsafe {
+                    NvAPI_GPU_GetCoolerSettings(self.0, idx, ptr::from_mut(&mut raw).cast())
+                };
+                match crate::status_result(sys::Api::NvAPI_GPU_GetCoolerSettings, st) {
+                    Ok(()) => {
+                        if raw.version.data != $stamp {
+                            Err(crate::Error::Nvapi(crate::NvapiError::new(
+                                sys::Api::NvAPI_GPU_GetCoolerSettings,
+                                Status::IncompatibleStructVersion,
+                            )))
+                        } else {
+                            raw.convert_raw().map_err(crate::Error::from)
+                        }
+                    }
+                    Err(e) => Err(crate::Error::from(e)),
+                }
+            }};
+        }
+        let mut last = crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_GetCoolerSettings,
+            Status::IncompatibleStructVersion,
+        ));
+        enum Tier {
+            V4,
+            V3,
+            V2,
+            V1,
+        }
+        let tiers = [
+            (Tier::V4, NV_GPU_GETCOOLER_SETTINGS_V4_MAGIC),
+            (Tier::V3, NV_GPU_GETCOOLER_SETTINGS_V3_MAGIC),
+            (Tier::V2, NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V2),
+            (Tier::V2, NV_GPU_GETCOOLER_SETTINGS_V2_MAGIC_V1),
+            (Tier::V1, NV_GPU_GETCOOLER_SETTINGS_V1_MAGIC),
+        ];
+        for (tier, stamp) in tiers {
+            let res = match tier {
+                Tier::V4 => attempt!(
+                    cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V4,
+                    stamp,
+                    true
+                ),
+                Tier::V3 => attempt!(
+                    cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V3,
+                    stamp,
+                    false
+                ),
+                Tier::V2 => attempt!(
+                    cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V2,
+                    stamp,
+                    false
+                ),
+                Tier::V1 => attempt!(
+                    cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V1,
+                    stamp,
+                    false
+                ),
+            };
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e) if e.nvapi_status() == Some(Status::IncompatibleStructVersion) => {
+                    trace!("getcooler_settings: stamp {stamp:#x} rejected (-9); trying older tier");
+                    last = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     fn cooler_settings_(
@@ -9754,6 +12576,52 @@ impl PhysicalGpu {
             .collect()
     }
 
+    /// Set cooler levels through the public `NvAPI_GPU_SetCoolerLevels`
+    /// surface with the accepted stamp ladder: large 0x100A4 (20 entries,
+    /// 164 B) first, V1 0x1001C (3 entries, 28 B) on -9. Levels are validated
+    /// to 0..=100 before raw construction.
+    fn set_cooler_levels_raw(
+        &self,
+        index: u32,
+        values: &[crate::thermal::CoolerSettings],
+    ) -> crate::NvapiResult<()> {
+        use crate::sys::api::NvAPI_GPU_SetCoolerLevels;
+        use cooler::undocumented::{
+            NV_GPU_SETCOOLER_LEVEL_LARGE_MAGIC, NV_GPU_SETCOOLER_LEVEL_LARGE_V1,
+        };
+        if values.iter().any(|v| v.level.is_some_and(|p| p.0 > 100)) {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_SetCoolerLevels,
+                Status::InvalidArgument,
+            ));
+        }
+        // Large tier (0x100A4, 20 entries).
+        let mut large = NV_GPU_SETCOOLER_LEVEL_LARGE_V1::zeroed();
+        large.version = NvVersion {
+            data: NV_GPU_SETCOOLER_LEVEL_LARGE_MAGIC,
+        };
+        for (entry, level) in large.cooler.iter_mut().zip(values) {
+            entry.currentLevel = level.level.unwrap_or_default().0;
+            entry.currentPolicy = level.policy.value();
+        }
+        let st = unsafe { NvAPI_GPU_SetCoolerLevels(self.0, index, ptr::from_ref(&large).cast()) };
+        match crate::status_result(sys::Api::NvAPI_GPU_SetCoolerLevels, st) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.status == Status::IncompatibleStructVersion => {
+                trace!("set_cooler_levels: large stamp 0x100A4 rejected (-9); trying V1 0x1001C");
+            }
+            Err(e) => return Err(e),
+        }
+        // V1 fallback (0x1001C, 3 entries).
+        let mut v1 = cooler::undocumented::NV_GPU_SETCOOLER_LEVEL::default();
+        for (entry, level) in v1.cooler.iter_mut().zip(values) {
+            entry.currentLevel = level.level.unwrap_or_default().0;
+            entry.currentPolicy = level.policy.value();
+        }
+        let st = unsafe { NvAPI_GPU_SetCoolerLevels(self.0, index, ptr::from_ref(&v1).cast()) };
+        crate::status_result(sys::Api::NvAPI_GPU_SetCoolerLevels, st)
+    }
+
     #[deprecated]
     pub fn set_cooler_levels<I: IntoIterator<Item = crate::thermal::CoolerSettings>>(
         &self,
@@ -9761,20 +12629,11 @@ impl PhysicalGpu {
         values: I,
     ) -> crate::NvapiResult<()> {
         trace!("gpu.set_cooler_levels({:?})", index);
-        let mut data = cooler::undocumented::NV_GPU_SETCOOLER_LEVEL::default();
-        for (entry, level) in data.cooler.iter_mut().zip(values) {
-            trace!("gpu.set_cooler_level({:?})", level);
-            entry.currentLevel = level.level.unwrap_or_default().0;
-            entry.currentPolicy = level.policy.value();
-        }
-
-        unsafe {
-            nvcall!(NvAPI_GPU_SetCoolerLevels(
-                self.0,
-                index.unwrap_or(cooler::undocumented::NVAPI_COOLER_TARGET_ALL.repr() as _),
-                &data
-            ))
-        }
+        let values: Vec<_> = values.into_iter().collect();
+        self.set_cooler_levels_raw(
+            index.unwrap_or(cooler::undocumented::NVAPI_COOLER_TARGET_ALL.repr() as u32),
+            &values,
+        )
     }
 
     pub fn set_cooler<
@@ -9784,20 +12643,22 @@ impl PhysicalGpu {
         values: I,
     ) -> crate::NvapiResult<()> {
         trace!("gpu.set_cooler()");
-        let mut backup = cooler::undocumented::NV_GPU_SETCOOLER_LEVEL::default();
-        let mut data = cooler::undocumented::NV_GPU_CLIENT_FAN_COOLERS_CONTROL::default();
-
-        for (entry, (backup_entry, (id, settings))) in data
-            .coolers
-            .iter_mut()
-            .zip(backup.cooler.iter_mut().zip(values))
+        let values: Vec<(crate::thermal::FanCoolerId, crate::thermal::CoolerSettings)> =
+            values.into_iter().collect();
+        if values
+            .iter()
+            .any(|(_, s)| s.level.is_some_and(|p| p.0 > 100))
         {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_ClientFanCoolersSetControl,
+                Status::InvalidArgument,
+            ));
+        }
+        let mut data = cooler::undocumented::NV_GPU_CLIENT_FAN_COOLERS_CONTROL::default();
+        for (entry, (id, settings)) in data.coolers.iter_mut().zip(&values) {
             trace!("gpu.set_cooler({:?})", settings);
-            *entry = settings.to_raw(id);
+            *entry = settings.to_raw(*id);
             data.count += 1;
-
-            backup_entry.currentLevel = settings.level.unwrap_or_default().0;
-            backup_entry.currentPolicy = settings.policy.value();
         }
 
         let res = unsafe { nvcall!(NvAPI_GPU_ClientFanCoolersSetControl(self.0, &data)) };
@@ -9811,13 +12672,13 @@ impl PhysicalGpu {
             Err(crate::NvapiError {
                 status: Status::NotSupported | Status::NoImplementation,
                 ..
-            }) => unsafe {
-                nvcall!(NvAPI_GPU_SetCoolerLevels(
-                    self.0,
-                    cooler::undocumented::NVAPI_COOLER_TARGET_ALL.repr() as _,
-                    &backup
-                ))
-            },
+            }) => {
+                let levels: Vec<_> = values.iter().map(|(_, s)| *s).collect();
+                self.set_cooler_levels_raw(
+                    cooler::undocumented::NVAPI_COOLER_TARGET_ALL.repr() as u32,
+                    &levels,
+                )
+            }
             res => res,
         }
     }
@@ -10499,15 +13360,15 @@ impl PhysicalGpu {
             .record_full(record.bit)
             .ok_or(crate::Error::ArgumentRange(Default::default()))?;
         if retained != vals {
-            // restore the snapshot; the restore status is secondary to the
-            // mismatch report but must still be attempted
+            // restore the snapshot; a failed restore is propagated so the
+            // caller knows the GPU may still hold the partial write.
             let st = unsafe {
                 sys::api::NvAPI_GPU_ClockClkVoltControllersSetControl(
                     self.0,
                     ptr::from_ref(&snap).cast(),
                 )
             };
-            let _ = crate::status_result(sys::Api::NvAPI_GPU_ClockClkVoltControllersSetControl, st);
+            restore_set_status(sys::Api::NvAPI_GPU_ClockClkVoltControllersSetControl, st)?;
             return Err(crate::Error::ArgumentRange(Default::default()));
         }
         Ok(crate::clock::ClkVoltControllerControlEntry {
@@ -11253,6 +14114,10 @@ pub enum Architecture {
     AD100(sys::gpu::ArchitectureImplementationAD100),
     // Blackwell (GB) — RTX 50 consumer + B100/B200 server.
     GB200(sys::gpu::ArchitectureImplementationGB200),
+    /// Any other GB200 (0x1B0) implementation value not yet enumerated
+    /// (e.g. a future GB20x SKU). Kept in the Blackwell family so it never
+    /// falls into Unknown/pre-Ampere.
+    GB200Raw(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     Unknown {
         id: sys::gpu::NV_GPU_ARCHITECTURE_ID,
         implementation: sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID,
@@ -11315,7 +14180,12 @@ impl Architecture {
             sys::gpu::NV_GPU_ARCHITECTURE_TU100 => Architecture::TU100(implementation.try_into()?),
             sys::gpu::NV_GPU_ARCHITECTURE_GA100 => Architecture::GA100(implementation.try_into()?),
             sys::gpu::NV_GPU_ARCHITECTURE_AD100 => Architecture::AD100(implementation.try_into()?),
-            sys::gpu::NV_GPU_ARCHITECTURE_GB200 => Architecture::GB200(implementation.try_into()?),
+            sys::gpu::NV_GPU_ARCHITECTURE_GB200 => match implementation.try_into() {
+                Ok(impl_id) => Architecture::GB200(impl_id),
+                Err(_) => Architecture::GB200Raw(
+                    sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(implementation),
+                ),
+            },
             _ => return Err(Default::default()),
         })
     }
@@ -11342,7 +14212,7 @@ impl Architecture {
             Architecture::TU100(..) => ArchitectureId::TU100,
             Architecture::GA100(..) => ArchitectureId::GA100,
             Architecture::AD100(..) => ArchitectureId::AD100,
-            Architecture::GB200(..) => ArchitectureId::GB200,
+            Architecture::GB200(..) | Architecture::GB200Raw(..) => ArchitectureId::GB200,
             Architecture::Unknown { id, .. } => return id.try_into().map_err(|_| id),
         })
     }
@@ -11374,6 +14244,7 @@ impl Architecture {
             Architecture::GA100(i) => i.repr().into(),
             Architecture::AD100(i) => i.repr().into(),
             Architecture::GB200(i) => i.repr().into(),
+            Architecture::GB200Raw(i) => i,
             Architecture::Unknown { implementation, .. } => implementation,
         }
     }
@@ -11389,7 +14260,10 @@ impl Architecture {
     pub fn is_pre_ampere(&self) -> bool {
         !matches!(
             self,
-            Architecture::GA100(..) | Architecture::AD100(..) | Architecture::GB200(..)
+            Architecture::GA100(..)
+                | Architecture::AD100(..)
+                | Architecture::GB200(..)
+                | Architecture::GB200Raw(..)
         )
     }
 }
@@ -11415,6 +14289,9 @@ impl fmt::Display for Architecture {
             Architecture::GA100(i) => fmt::Display::fmt(i, f),
             Architecture::AD100(i) => fmt::Display::fmt(i, f),
             Architecture::GB200(i) => fmt::Display::fmt(i, f),
+            Architecture::GB200Raw(implementation) => {
+                write!(f, "{}:{}", ArchitectureId::GB200, implementation)
+            }
             Architecture::G78(implementation)
             | Architecture::GM000(implementation)
             | Architecture::GV110(implementation)
@@ -11502,18 +14379,104 @@ pub struct TargetTempPolicyEntry {
     pub max: Option<f32>,
 }
 
+/// Runtime ClkDomains record-type slot map: normal routed layout plus the
+/// undocumented `privateId == 0` alternative layout. Mirrors xOCD
+/// `clk_ctrl_entry_v2_semantics` (`sys::gpu::clock::undocumented`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClkDomainFieldSlots {
+    /// Record type byte at rec+0 (0x0F = modern Blackwell-family semantics).
+    pub record_type: u8,
+    /// VALUES[] slot of the signed kHz frequency offset under the normal
+    /// (`privateId != 0`) routed map; None only when freq lives pre-VALUES.
+    pub freq_slot: Option<usize>,
+    /// VALUES[] slot of the µV voltage demand under the normal routed map.
+    pub volt_slot: usize,
+    /// `privateId == 0` variant: freq slot (`Some(1)` for 0x0F, `None` for
+    /// legacy records whose freq is at rec+264 outside VALUES[]).
+    pub freq_slot_private_id_zero: Option<usize>,
+    /// `privateId == 0` variant: voltage slot (`Some(3)` for 0x0F, `Some(1)`
+    /// for legacy).
+    pub volt_slot_private_id_zero: Option<usize>,
+    /// Always false today — resolving privateId needs the 0x57B5A5DF
+    /// routing table, so callers must report the ambiguity explicitly.
+    pub private_id_zero_auto_detected: bool,
+}
+
+/// Sentinel stored in [`TgpWattRange::policy_index`] when no policy-table
+/// index is known (driver reported no active byte and no plausible row was
+/// found, or the small-stamp pattern-scan fallback decoded values without an
+/// index mapping). Callers must check [`TgpWattRange::policy_index_known`].
+pub const TGP_POLICY_INDEX_UNKNOWN: usize = usize::MAX;
+
+/// Provenance of a [`TgpWattRange::policy_index`] value.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TgpPolicyIndexSource {
+    /// Driver-reported active policy index (GetInfo header byte != 0xFF).
+    DriverActive,
+    /// First plausible non-sentinel policy-table row selected by scan.
+    ScannedPolicyRow,
+    /// Small-stamp (`0x612E4`) bounded pattern scan located a plausible
+    /// triplet but its policy-table row index is unmodeled; `raw_row_offset`
+    /// holds the buffer byte offset of that triplet.
+    UnindexedPatternScan,
+    /// No plausible row and no usable driver active index.
+    #[default]
+    Unavailable,
+}
+
 /// TGP-watts range (NDA 0x67F31384). All values are in **milliwatts**.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct TgpWattRange {
-    /// Active power-policy table entry index (default 2 when driver reports none).
+    /// Selected power-policy table entry index. Resolved from the driver's
+    /// active index when reported (preserved even when its row is not
+    /// plausible), else the first plausible non-sentinel board row (no
+    /// unconditional index-2 default). When no policy-table index is known
+    /// (no active byte and no plausible row, or the small-stamp pattern-scan
+    /// fallback), this is [`TGP_POLICY_INDEX_UNKNOWN`] and
+    /// `policy_index_known` is false.
     pub policy_index: usize,
-    /// Minimum TGP (mW), if the entry exposed it.
+    /// Whether `policy_index` names an actual policy-table entry index.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub policy_index_known: bool,
+    /// Provenance of `policy_index`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub policy_index_source: TgpPolicyIndexSource,
+    /// Byte offset of the decoded triplet in the raw GetInfo buffer for the
+    /// small-stamp (`0x612E4`) pattern-scan fallback; `None` for the
+    /// offset-modeled ver-15 table.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub raw_row_offset: Option<usize>,
+    /// Minimum TGP (mW), if the entry exposed a real floor. Documented
+    /// sentinels (0 — live GB10 row 11 — plus 1001000/5001000, and the
+    /// min==1 current-channel marker) are filtered to `None`, never 0.0 W.
     pub min_mw: Option<u32>,
-    /// Rated/default TGP (mW), if the entry exposed it.
+    /// Rated/default TGP (mW), if the entry exposed it (sentinels filtered out).
     pub default_mw: Option<u32>,
-    /// Maximum TGP (mW), if the entry exposed it.
+    /// Maximum TGP (mW), if the entry exposed a real ceiling. The
+    /// 5001000/1001000 unbounded sentinels and 0 map to `None`.
     pub max_mw: Option<u32>,
+    /// True when the filtered max is absent by design (the row carried an
+    /// unbounded sentinel or 0, or no plausible row existed): `max_mw` is
+    /// `None` and callers must render unbounded/unsupported rather than
+    /// fabricate a 5001 W ceiling. The default/min may still be real values
+    /// (GB10: default 140 W, min None).
+    pub unbounded: bool,
+}
+
+impl TgpWattRange {
+    /// True when this range is the documented unbounded sentinel, not a real
+    /// watt ceiling.
+    pub fn is_unbounded(&self) -> bool {
+        self.unbounded
+    }
+
+    /// True when `policy_index` names an actual policy-table entry (never
+    /// true for [`TGP_POLICY_INDEX_UNKNOWN`]).
+    pub fn has_known_policy_index(&self) -> bool {
+        self.policy_index_known && self.policy_index != TGP_POLICY_INDEX_UNKNOWN
+    }
 }
 
 /// Currently-requested TGP watts (NDA 0x8B3E7343, the GET half of the
@@ -11603,6 +14566,44 @@ pub struct PStateLevelsInfo {
     pub pstates: Vec<PStateClockRange>,
 }
 
+/// Accepted GetPstates20Private/SetPstates20Private stamp tiers: 81044
+/// (0x13C94, base) is tried first and 146840 (0x23D98, extended tail) is the
+/// fallback. The echoed stamp at +0 is validated against the sent value.
+pub const PSTATE20_PRIVATE_STAMP_BASE: u32 = 81044;
+pub const PSTATE20_PRIVATE_STAMP_EXTENDED: u32 = 146840;
+
+/// Full user-layout size of the Get/SetPstates20Private table (32528 B). The
+/// SET handler walks the same records as GET, so a shorter slice would let
+/// the driver read past the caller's buffer; [`validate_pstates20_private_table`]
+/// enforces this length before the raw pointer is passed.
+pub const PSTATE20_PRIVATE_TABLE_SIZE: usize = 32528;
+
+/// Validate a caller-supplied Pstates20Private table before the raw driver
+/// call: full documented layout length + accepted stamp at +0.
+pub fn validate_pstates20_private_table(table: &[u8]) -> crate::NvapiResult<u32> {
+    if table.len() < PSTATE20_PRIVATE_TABLE_SIZE {
+        return Err(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_SetPstates20Private,
+            Status::InvalidArgument,
+        ));
+    }
+    let stamp = read_u32(table, 0);
+    if !is_pstates20_private_stamp(stamp) {
+        return Err(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_SetPstates20Private,
+            Status::InvalidArgument,
+        ));
+    }
+    Ok(stamp)
+}
+
+pub fn is_pstates20_private_stamp(stamp: u32) -> bool {
+    matches!(
+        stamp,
+        PSTATE20_PRIVATE_STAMP_BASE | PSTATE20_PRIVATE_STAMP_EXTENDED
+    )
+}
+
 /// Native NVAPI P-State lock request (the the ref tool `-pstate:<index>` SETTER,
 /// PerfClientLimitsSetStatus 0x39442CFB). RE'd from the ref tool's setPState.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11641,6 +14642,54 @@ pub struct PerfFreqCapEntry {
     pub type_marker: u32,
     pub freq_khz: u32,
     pub locked: bool,
+    /// Enable dword at entry+0x30 (Windows-RE layout; 2=apply, 0=reset).
+    pub enable_raw: u32,
+    /// Linux-620 shim marker dword at entry+0x45c (live: 0x20 per entry
+    /// with the 0xF5 count seed; Windows fields are zero).
+    pub raw_marker_45c: u32,
+    /// True when the shim marker layout was detected instead of the
+    /// Windows-RE type/enable/freq/locked fields.
+    pub shim_layout: bool,
+}
+
+/// One capability/policy table row from `PerfLimitsGetInfo` (0x1300C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PerfLimitsInfoEntry {
+    /// Four raw header dwords (live entry0 [0,0,1,1], entry1 [1,1,2,22];
+    /// semantics not pinned — exposed raw rather than guessed).
+    pub fields: [u32; 4],
+    /// NUL-trimmed ASCII name (e.g. `UTIL_DOMAIN_GROUP0`, `NO_CLIENT`).
+    pub name: String,
+}
+
+/// Decoded `PerfLimitsGetInfo` capability/policy table (0x1300C).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PerfLimitsInfo {
+    pub count: u32,
+    pub entries: Vec<PerfLimitsInfoEntry>,
+}
+
+/// An all-zero V2 ClientFanPolicies GetInfo payload is the live GB10/fanless
+/// shape — the handler returned status 0 but filled nothing. Treat it as
+/// unsupported rather than a supported empty capability table.
+fn fan_policy_v2_payload_is_empty(payload: &[u8]) -> bool {
+    payload.iter().all(|&b| b == 0)
+}
+
+/// Whether both family capacity stamps answered "absent" (NotSupported /
+/// NoImplementation), which is how fanless SoCs report the curve table
+/// (-104 on both 0x200DC and 0x2004C). Only then is degrading to an empty
+/// curve list safe; generic errors keep propagating.
+fn fan_curves_degrade_to_empty(big: Status, small: Status) -> bool {
+    let absent = |s: Status| {
+        matches!(
+            s,
+            Status::NotSupported | Status::NoImplementation | Status::IncompatibleStructVersion
+        )
+    };
+    absent(big) && absent(small)
 }
 
 /// Fan-policy capabilities, normalized across the two GetInfo layouts:
@@ -11656,6 +14705,12 @@ pub struct FanPolicyInfo {
     /// V1 path: decoded per-policy entries (which policies exist, which is
     /// active, two capability flag bits each); V2: empty.
     pub entries: Vec<FanPolicyInfoEntry>,
+    /// False when the driver answered with an all-zero V2 block or a
+    /// zero-count V1 block (fanless/SoC GPU). Callers must render this as
+    /// unsupported plus `reason`, not as a supported empty table.
+    pub supported: bool,
+    /// Human-readable reason when `supported` is false.
+    pub reason: Option<&'static str>,
 }
 
 /// One policy entry of the legacy (`0x1003C`) FanPolicies GetInfo block.
@@ -11737,6 +14792,18 @@ pub(super) const PERF_LIMITS_OFF_TYPE: usize = 0x00; // rel to entry base
 pub(super) const PERF_LIMITS_OFF_ENABLE: usize = 0x30; // rel to entry base
 pub(super) const PERF_LIMITS_OFF_FREQ: usize = 0x58; // rel to entry base
 pub(super) const PERF_LIMITS_OFF_LOCKED: usize = 0x458; // rel to entry base (GET only; struct+0x484)
+/// Linux-620 shim GetStatus marker dword (live: every entry carries 0x20 at
+/// entry+0x45c = struct+0x488 for entry0; Windows-RE offsets are all zero).
+pub(super) const PERF_LIMITS_OFF_SHIM_MARKER: usize = 0x45C;
+/// Count seed the Linux shim requires for GetStatus (live: count=245=0xF5;
+/// a mismatched count returns -5 INVALID_ARGUMENT).
+pub(super) const PERF_LIMITS_SHIM_COUNT_SEED: u32 = 0xF5;
+/// GetInfo 0x1300C ASCII table geometry (live GB10): 12-byte header then
+/// `count` 48-byte records {4 raw u32 fields, 16-byte ASCII name, 16 pad}.
+pub(super) const PERF_LIMITS_INFO_ASCII_BASE: usize = 0x0C;
+pub(super) const PERF_LIMITS_INFO_ASCII_STRIDE: usize = 0x30;
+pub(super) const PERF_LIMITS_INFO_ASCII_NAME_OFF: usize = 0x10;
+pub(super) const PERF_LIMITS_INFO_ASCII_NAME_LEN: usize = 0x20;
 // SET type markers (entry0=max, entry1=min).
 pub(super) const PERF_LIMITS_TYPE_MAX: u32 = 0x58;
 pub(super) const PERF_LIMITS_TYPE_MIN: u32 = 0x5B;
@@ -11832,10 +14899,677 @@ pub struct FanCurve {
     pub points: Vec<FanCurvePoint>,
 }
 
+/// Apply public VFP point deltas through a snapshot-first state machine:
+/// patch a COPY of `snapshot`, SET it, read back, and on mismatch restore the
+/// UNPATCHED snapshot. A failed restore is propagated as
+/// [`crate::Error::RollbackFailed`] instead of being swallowed. Split out so
+/// rollback ordering/fault handling can be unit-tested without a driver.
+fn apply_vfp_table_checked(
+    snapshot: &clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL,
+    updates: &[(usize, Kilohertz2Delta)],
+    mut set: impl FnMut(
+        &clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL,
+    ) -> crate::Result<()>,
+    mut read: impl FnMut() -> crate::Result<
+        clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL,
+    >,
+) -> crate::Result<()> {
+    const MAX_PUBLIC_VFP_POINTS: usize = 255;
+    let mut data = *snapshot;
+    for &(i, delta) in updates {
+        trace!("gpu.set_vfp_table({:?}, {:?})", i, delta);
+        if i < MAX_PUBLIC_VFP_POINTS {
+            data.points[i].freqDeltaKHz = delta.0 / 2;
+            data.mask.set_bit(i);
+        }
+    }
+    set(&data)?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let verify = read()?;
+    let retained = updates.iter().all(|&(i, delta)| {
+        i < MAX_PUBLIC_VFP_POINTS && verify.points[i].freqDeltaKHz == delta.0 / 2
+    });
+    if retained {
+        return Ok(());
+    }
+    let mismatch = crate::Error::Nvapi(crate::NvapiError::new(
+        sys::Api::NvAPI_GPU_ClockClientClkVfPointsSetControl,
+        Status::NotSupported,
+    ));
+    match set(snapshot) {
+        Ok(()) => Err(mismatch),
+        Err(restore_err) => {
+            warn!("set_vfp_table: readback mismatch and rollback failed: {restore_err}");
+            Err(rollback_failed(restore_err))
+        }
+    }
+}
+
+/// Wrap a restore/rollback failure so callers can distinguish "write did not
+/// stick" from "GPU may still hold the partially-applied write".
+fn rollback_failed<E: Into<crate::Error>>(err: E) -> crate::Error {
+    crate::Error::RollbackFailed(Box::new(err.into()))
+}
+
+/// Run a restore SET and translate its status into a propagated
+/// [`crate::Error::RollbackFailed`].
+fn restore_set_status(nvid: sys::Api, status: sys::NvAPI_Status) -> crate::Result<()> {
+    crate::status_result(nvid, status).map_err(|e| rollback_failed(crate::Error::from(e)))
+}
+
+/// Export the five Rated-TDP status mode dwords in the documented driver
+/// fill order. The Rust struct fields are memory-sequential (+16,+20,+24,
+/// +28,+32) while the driver fills the `buf+0x48` array into +16,+32,+20,
+/// +24,+28, so logical array slots are `[mode_0, mode_4, mode_1, mode_2,
+/// mode_3]`.
+fn rated_tdp_status_documented_slots(
+    status: &clock::undocumented::NV_GPU_RATED_TDP_STATUS,
+) -> [u32; 5] {
+    [
+        status.mode_0, // +16 <- array[0]
+        status.mode_4, // +32 <- array[1]
+        status.mode_1, // +20 <- array[2]
+        status.mode_2, // +24 <- array[3]
+        status.mode_3, // +28 <- array[4]
+    ]
+}
+
+/// One decoded private ClkDomainsGetInfo record. `raw_type` is the driver
+/// type dword (e.g. 15/12), `route_id` is the xOCD routing identity at
+/// record+4 (unique per present domain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrivateClkDomainRecord {
+    bit: u32,
+    raw_type: u32,
+    route_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrivateClkDomainsInfo {
+    mask: u32,
+    records: Vec<PrivateClkDomainRecord>,
+}
+
+/// Conservative caller-buffer capacity for the two hidden ClkDomainsGetInfo
+/// tiers whose declared low-16 sizes are far too small for their writes.
+/// Covers the 0x506AC copy-out extent (0x106AC), the 0x70700 fixed-field
+/// extent (0x10458) and the handler's type-0x10 sub-record loop worst case
+/// (bit 31 + sub-mask bit 31: 31*0x830 + 68*31 + 396 + 4 = 0x1079C).
+const CLK_DOMAINS_PRIVATE_HIDDEN_TIER_CAPACITY: usize = 0x11000;
+
+/// Safe caller-buffer length for one private ClkDomainsGetInfo tier.
+///
+/// The modeled tiers' declared low-16 size exactly matches 32 bit-indexed
+/// record slots. The unmodeled hidden tiers accept stamps whose low-16 size
+/// field (0x06AC / 0x0700) is much smaller than what handler 0x37bf0 writes:
+/// - 0x506AC copies present bit-indexed 0x830-byte records to caller
+///   `0xac + bit*0x830`; a full mask reaches `0xac + 32*0x830 = 0x106AC`.
+/// - 0x70700 writes directly into the caller buffer at the same `0x830`
+///   stride; bit 31's fixed fields write up to
+///   `31*0x830 + 0x684 + 4 = 0x10458`, and its type-0x10 sub-record loop
+///   can reach `31*0x830 + 68*31 + 396 + 4 = 0x1079C`.
+///
+/// Use the conservative 0x11000 capacity for both rather than trusting the
+/// declared low-16 size.
+fn clk_domains_info_private_tier_buf_len(stamp: u32) -> Option<usize> {
+    Some(match stamp {
+        0x109D8 => 0x9D8,
+        0x21624 => 0x1624,
+        0x34128 => 0x4128,
+        0x486AC => 0x86AC,
+        0x506AC | 0x70700 => CLK_DOMAINS_PRIVATE_HIDDEN_TIER_CAPACITY,
+        _ => return None,
+    })
+}
+
+/// Decode a private ClkDomainsGetInfo response for the modeled capacity
+/// tiers. Layouts recovered from the Linux 620 shim handler 0x37bf0:
+///   stamp 0x109D8 (2520 B): record slots @0x58 stride 0x4c
+///   stamp 0x21624 (5668 B): record slots @0xa4 stride 0xac
+///   stamp 0x34128 (16680 B): record slots @0xa8 stride 0x204
+///   stamp 0x486ac (34476 B): record slots @0xac stride 0x430
+/// The handler advances its destination slot for every bit 0..32 regardless
+/// of the mask bit, so slots are bit-indexed (absent bits leave zero holes;
+/// present records are NOT compacted). Each present record starts with
+/// `{raw_type u32, route_id u32}` and the mask lives at +8. Higher tiers
+/// (0x506ac/0x70700) remain unmodeled and return None.
+fn decode_private_clk_domains_info(stamp: u32, buf: &[u8]) -> Option<PrivateClkDomainsInfo> {
+    if buf.len() < 0x20 || read_u32(buf, 0) != stamp {
+        return None;
+    }
+    let mask = read_u32(buf, 8);
+    if mask == 0 {
+        return None;
+    }
+    let (base, stride) = match stamp {
+        0x109D8 => (0x58usize, 0x4cusize),
+        0x21624 => (0xa4, 0xac),
+        0x34128 => (0xa8, 0x204),
+        0x486ac => (0xac, 0x430),
+        _ => return None,
+    };
+    let mut records = Vec::new();
+    let mut seen_route = [false; 256];
+    for bit in 0..32u32 {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let off = base.checked_add((bit as usize).checked_mul(stride)?)?;
+        if off + 8 > buf.len() {
+            return None;
+        }
+        let raw_type = read_u32(buf, off);
+        let route_id = read_u32(buf, off + 4);
+        if raw_type == 0 || route_id > 255 || seen_route[route_id as usize] {
+            return None;
+        }
+        seen_route[route_id as usize] = true;
+        records.push(PrivateClkDomainRecord {
+            bit,
+            raw_type,
+            route_id,
+        });
+    }
+    Some(PrivateClkDomainsInfo { mask, records })
+}
+
+/// Fetch one cached VFE tier, invoking the reader only on a cache miss.
+/// Keyed by capacity stamp; the cached value is cloned to the caller.
+fn fetch_cached_tier<T: Clone>(
+    cache: &mut BTreeMap<u32, T>,
+    stamp: u32,
+    fetch: impl FnOnce(u32) -> crate::Result<T>,
+) -> crate::Result<T> {
+    if let Some(hit) = cache.get(&stamp) {
+        return Ok(hit.clone());
+    }
+    let value = fetch(stamp)?;
+    cache.insert(stamp, value.clone());
+    Ok(value)
+}
+
+/// Parse one PerfVfeVar GetInfo response buffer. Both the calibrated 70344
+/// tier and the large 3118440 tier carry a 32-byte (256-bit) selection mask
+/// at +4; the old small-tier decoder read only 4 bytes and silently dropped
+/// every mask bit >= 32. The echoed stamp at +0 must match `stamp`.
+fn parse_vfe_var_info(stamp: u32, buf: &[u8]) -> crate::Result<crate::clock::VfeVarInfo> {
+    use clock::undocumented::vfe_var_info as layout;
+    if buf.len() < 4 {
+        return Err(crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeVarGetInfo,
+            Status::InvalidArgument,
+        )));
+    }
+    if read_u32(buf, 0) != stamp {
+        return Err(crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeVarGetInfo,
+            Status::IncompatibleStructVersion,
+        )));
+    }
+    let large = stamp == layout::LARGE_MAGIC;
+    let (mask_off, mask_len) = if large {
+        (layout::LARGE_MASK, layout::LARGE_MASK_LEN)
+    } else {
+        (layout::MASK, layout::MASK_LEN)
+    };
+    let mask_bits = vfe_mask_bits(buf, mask_off, mask_len);
+    if mask_bits.is_empty() {
+        return Err(crate::Error::Nvapi(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_PerfVfeVarGetInfo,
+            Status::DataNotFound,
+        )));
+    }
+    let mut entries = Vec::new();
+    for &bit in &mask_bits {
+        let (base, type_off, payload_off) = if large {
+            (
+                layout::LARGE_ENTRIES + layout::LARGE_STRIDE * bit as usize,
+                layout::LARGE_TYPE,
+                layout::LARGE_TYPE,
+            )
+        } else {
+            (
+                layout::ENTRIES + layout::STRIDE * bit as usize,
+                layout::TYPE,
+                layout::TYPE,
+            )
+        };
+        if base + payload_off + 4 > buf.len() {
+            continue;
+        }
+        let ty = read_u32(buf, base + type_off) as i32;
+        if ty == 0 {
+            continue;
+        }
+        let mut dwords = Vec::with_capacity(8);
+        for k in 0..8 {
+            let off = base + payload_off + 4 * k;
+            if off + 4 > buf.len() {
+                break;
+            }
+            dwords.push(read_u32(buf, off));
+        }
+        entries.push(crate::clock::VfeVarInfoEntry {
+            index: bit,
+            entry_type: ty,
+            dwords,
+        });
+    }
+    Ok(crate::clock::VfeVarInfo {
+        stamp,
+        entries_decoded: true,
+        mask_bits,
+        entries,
+    })
+}
+
+/// Decode a 1024-byte/32-byte selection mask starting at `mask_off` into set
+/// bit indices. `mask_len` is in bytes (must be a multiple of 4).
+fn vfe_mask_bits(buf: &[u8], mask_off: usize, mask_len: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for dw in 0..mask_len / 4 {
+        let off = mask_off + 4 * dw;
+        if off + 4 > buf.len() {
+            break;
+        }
+        let w = read_u32(buf, off);
+        if w == 0 {
+            continue;
+        }
+        for b in 0..32u32 {
+            if w & (1u32 << b) != 0 {
+                out.push(dw as u32 * 32 + b);
+            }
+        }
+    }
+    out
+}
+
+/// Inverse of [`vfe_mask_bits`] into a fixed 1024-byte mask buffer (exact
+/// bits, never expanded to u32::MAX).
+fn vfe_mask_bytes_from_bits(bits: &[u32]) -> [u8; 1024] {
+    let mut out = [0u8; 1024];
+    for &bit in bits {
+        let dw = (bit / 32) as usize;
+        if dw < 256 {
+            let cur = u32::from_le_bytes(out[4 * dw..4 * dw + 4].try_into().unwrap());
+            let next = cur | (1u32 << (bit % 32));
+            out[4 * dw..4 * dw + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// Little-endian u32 write at a byte offset (heap-backed NVAPI struct helper).
 #[inline]
 fn write_u32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+}
+
+/// Descending buffer-capacity ladder for `NvAPI_GPU_GetVbiosImage`. Largest
+/// first so a driver that accepts 4 MiB returns the full image; intermediate
+/// rungs cover the kernel handler's per-version size cap (GA106 rejected
+/// 4 MiB while RM's full extraction was 563,200 B; Blackwell's legacy+E0
+/// chain is ~1.1 MB). The historical 1,024,000 rung stays for old shims.
+const VBIOS_IMAGE_CAP_LADDER: &[usize] = &[
+    4 * 1024 * 1024,
+    3 * 1024 * 1024,
+    5 * 512 * 1024,
+    2 * 1024 * 1024,
+    2_048_000,
+    3 * 512 * 1024,
+    5 * 256 * 1024,
+    1_048_576,
+    1_024_000,
+    3 * 256 * 1024,
+    2 * 256 * 1024,
+    256 * 1024,
+    64 * 1024,
+];
+
+/// Structural validation report for a validated VBIOS image.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VbiosImageValidation {
+    /// PCI vendor ID from the NVIDIA legacy PCIR image (0x10de).
+    pub legacy_vendor: u16,
+    /// PCI device ID from the NVIDIA legacy PCIR image.
+    pub legacy_device: u16,
+    /// Legacy image start offset in the returned bytes (always 0 on success).
+    pub legacy_offset: usize,
+    /// Number of contiguous chain images (legacy + EFI + NPDS data images).
+    pub chain_len: usize,
+    /// PCIR images in the chain (legacy + EFI).
+    pub pci_image_count: usize,
+    /// NPDS data images in the chain (0xE0/0x70).
+    pub npds_image_count: usize,
+    /// Every chain image has additive checksum 0.
+    pub checksums_ok: bool,
+    /// The chain ends on an image carrying the last-image flag.
+    pub complete: bool,
+}
+
+/// Validated VBIOS image read: bytes + rung metadata + chain validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosImage {
+    /// The validated image bytes (truncated to the driver-reported length).
+    pub bytes: Vec<u8>,
+    /// Actual image length reported by the driver (`bytes.len()`).
+    pub image_len: usize,
+    /// Buffer capacity of the ladder rung that returned the image.
+    pub cap: usize,
+    /// First/highest capacity requested by the ladder.
+    pub requested_cap: usize,
+    /// True when a larger rung failed with `INSUFFICIENT_BUFFER` before the
+    /// accepted `cap` (driver-side size cap detected).
+    pub driver_capped: bool,
+    /// Chain/identity/checksum validation report.
+    pub validation: VbiosImageValidation,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScannedVbiosImage {
+    start: usize,
+    end: usize,
+    npds: bool,
+    vendor: u16,
+    device: u16,
+    image_type: u8,
+    last: bool,
+}
+
+fn vbios_u16(data: &[u8], off: usize) -> Option<u16> {
+    data.get(off..off + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// Scan 512-byte-aligned PCIR (`55 AA`) and NPDS (`VN`) image headers with
+/// the same bounds/overlap rules as core's `vbios::image_chain::scan_images`.
+fn scan_vbios_images(data: &[u8]) -> Result<Vec<ScannedVbiosImage>, String> {
+    if data.len() < 0x1A {
+        return Err(format!(
+            "image is too small for an expansion-ROM header ({} bytes)",
+            data.len()
+        ));
+    }
+    let mut images = Vec::new();
+    for start in (0..=data.len() - 0x1A).step_by(512) {
+        let npds = match &data[start..start + 2] {
+            [0x55, 0xAA] => false,
+            [b'V', b'N'] => true,
+            _ => continue,
+        };
+        let magic: &[u8; 4] = if npds { b"NPDS" } else { b"PCIR" };
+        let Some(hdr_rel) = vbios_u16(data, start + 0x18) else {
+            continue;
+        };
+        let Some(header) = start.checked_add(hdr_rel as usize) else {
+            return Err(format!("image header offset overflow at {start:#x}"));
+        };
+        // A payload byte pair that merely looks like a signature is not an
+        // image: the pointer at +0x18 must land on the matching magic.
+        if data.get(header..header + 4) != Some(magic.as_slice()) {
+            continue;
+        }
+        if header < start + 0x1A || header + 0x18 > data.len() {
+            return Err(format!("invalid image header bounds at {start:#x}"));
+        }
+        let header_size = vbios_u16(data, header + 0x0A).unwrap_or(0);
+        let blocks = vbios_u16(data, header + 0x10).unwrap_or(0);
+        let size = (blocks as usize).saturating_mul(512);
+        let end = start.saturating_add(size);
+        if header_size < 0x18
+            || size == 0
+            || end > data.len()
+            || header + header_size as usize > end
+        {
+            return Err(format!(
+                "truncated/invalid {} image at {start:#x}: declared {size} bytes (buffer {} bytes), header size {header_size:#x}",
+                if npds { "NPDS" } else { "PCIR" },
+                data.len()
+            ));
+        }
+        let vendor = vbios_u16(data, header + 4).unwrap_or(0);
+        let device = vbios_u16(data, header + 6).unwrap_or(0);
+        let image_type = data[header + 0x14];
+        let last = data[header + 0x15] & 0x80 != 0;
+        images.push(ScannedVbiosImage {
+            start,
+            end,
+            npds,
+            vendor,
+            device,
+            image_type,
+            last,
+        });
+    }
+    images.sort_by_key(|i| i.start);
+    for pair in images.windows(2) {
+        if pair[0].end > pair[1].start {
+            return Err(format!(
+                "overlapping VBIOS images at {:#x} (ends {:#x}) and {:#x}",
+                pair[0].start, pair[0].end, pair[1].start
+            ));
+        }
+    }
+    Ok(images)
+}
+
+/// Validate an expansion-ROM image chain: one NVIDIA legacy image at offset 0,
+/// contiguous PCIR/EFI/NPDS chain with matching identity, last-image flag on
+/// the final image, and additive checksum 0 on every chain image.
+fn validate_vbios_image_bytes(
+    data: &[u8],
+    expected_pci: Option<(u16, u16)>,
+) -> Result<VbiosImageValidation, String> {
+    let images = scan_vbios_images(data)?;
+    let legacy_images: Vec<ScannedVbiosImage> = images
+        .iter()
+        .copied()
+        .filter(|im| !im.npds && im.image_type == 0 && im.vendor == 0x10DE)
+        .collect();
+    if legacy_images.len() != 1 {
+        return Err(format!(
+            "expected exactly one NVIDIA (10de) legacy PCIR image, found {}",
+            legacy_images.len()
+        ));
+    }
+    let legacy = legacy_images[0];
+    if legacy.start != 0 {
+        return Err(format!(
+            "NVIDIA legacy image starts at {:#x}, expected offset 0",
+            legacy.start
+        ));
+    }
+    if legacy.device == 0 {
+        return Err("NVIDIA legacy image carries PCI device ID 0000".to_string());
+    }
+    if let Some((ev, ed)) = expected_pci {
+        if ev != 0 && legacy.vendor != ev {
+            return Err(format!(
+                "legacy image PCI ID {:04x}:{:04x} does not match expected {:04x}:{:04x}",
+                legacy.vendor, legacy.device, ev, ed
+            ));
+        }
+        if ed != 0 && legacy.device != ed {
+            return Err(format!(
+                "legacy image PCI ID {:04x}:{:04x} does not match GPU {:04x}:{:04x}",
+                legacy.vendor, legacy.device, ev, ed
+            ));
+        }
+    }
+
+    let mut chain: Vec<ScannedVbiosImage> = vec![legacy];
+    loop {
+        let cur = *chain.last().expect("chain seeded");
+        let Some(next) = images.iter().copied().find(|im| im.start == cur.end) else {
+            break;
+        };
+        if chain.len() >= images.len() {
+            return Err(format!("VBIOS image chain cycle at {:#x}", next.start));
+        }
+        let identity_ok = if next.npds {
+            if !matches!(next.image_type, 0xE0 | 0x70) {
+                return Err(format!(
+                    "unexpected NPDS image type {:#04x} at {:#x}",
+                    next.image_type, next.start
+                ));
+            }
+            next.vendor == 0x10DE
+                && (next.device == 0 || (next.device & 0xFF80) == (legacy.device & 0xFF80))
+        } else {
+            if next.image_type != 3 {
+                return Err(format!(
+                    "unexpected PCIR code type {} at {:#x} after legacy image",
+                    next.image_type, next.start
+                ));
+            }
+            match (next.vendor, next.device) {
+                (0, _) => true,
+                (0x10DE, 0) => true,
+                (0x10DE, d) => d == legacy.device || (d & 0xFF80) == (legacy.device & 0xFF80),
+                _ => false,
+            }
+        };
+        if !identity_ok {
+            return Err(format!(
+                "image at {:#x} PCI identity {:04x}:{:04x} disagrees with legacy {:04x}:{:04x}",
+                next.start, next.vendor, next.device, legacy.vendor, legacy.device
+            ));
+        }
+        chain.push(next);
+    }
+    let last = chain.last().expect("chain seeded");
+    if !last.last {
+        return Err(format!(
+            "VBIOS image chain is incomplete/truncated: last image at {:#x} lacks last-image flag (chain length {}, data {} bytes)",
+            last.start,
+            chain.len(),
+            data.len()
+        ));
+    }
+    let mut bad_checks = Vec::new();
+    for im in &chain {
+        let sum = data[im.start..im.end]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if sum != 0 {
+            bad_checks.push(format!("{:#x} (sum {sum:#04x})", im.start));
+        }
+    }
+    if !bad_checks.is_empty() {
+        return Err(format!(
+            "VBIOS chain additive checksum invalid for image(s) {}",
+            bad_checks.join(", ")
+        ));
+    }
+    Ok(VbiosImageValidation {
+        legacy_vendor: legacy.vendor,
+        legacy_device: legacy.device,
+        legacy_offset: legacy.start,
+        chain_len: chain.len(),
+        pci_image_count: chain.iter().filter(|im| !im.npds).count(),
+        npds_image_count: chain.iter().filter(|im| im.npds).count(),
+        checksums_ok: true,
+        complete: true,
+    })
+}
+
+/// Normalize one plausible TGP info-table row into the public range.
+///
+/// Sentinel filtering is uniform: `min_mw` drops the documented sentinel
+/// values (notably GB10's `min=0` row and the 1001/5001 markers) instead of
+/// rendering them as `0.0 W`; `max_mw` drops 5001000/1001000/0 and reports
+/// `unbounded = true` whenever the max is absent by design. The default is
+/// already validated non-sentinel by the row selector.
+fn tgp_watt_range_from_row(policy_index: usize, mn: u32, def: u32, mx: u32) -> TgpWattRange {
+    let clean_min = (!power_limit_raw_is_sentinel(mn) && mn != 1).then_some(mn);
+    let clean_max = (!power_limit_raw_is_sentinel(mx)).then_some(mx);
+    TgpWattRange {
+        policy_index,
+        policy_index_known: true,
+        policy_index_source: TgpPolicyIndexSource::ScannedPolicyRow,
+        raw_row_offset: None,
+        min_mw: clean_min,
+        default_mw: Some(def),
+        max_mw: clean_max,
+        unbounded: clean_max.is_none(),
+    }
+}
+
+/// Result when GetInfo succeeded but no policy row looked plausible: never
+/// invent an index. Preserve a usable driver-active index; otherwise mark the
+/// index unknown explicitly.
+fn tgp_watt_range_no_plausible_row(active: Option<usize>) -> TgpWattRange {
+    match active {
+        Some(i) => TgpWattRange {
+            policy_index: i,
+            policy_index_known: true,
+            policy_index_source: TgpPolicyIndexSource::DriverActive,
+            raw_row_offset: None,
+            min_mw: None,
+            default_mw: None,
+            max_mw: None,
+            unbounded: true,
+        },
+        None => TgpWattRange {
+            policy_index: TGP_POLICY_INDEX_UNKNOWN,
+            policy_index_known: false,
+            policy_index_source: TgpPolicyIndexSource::Unavailable,
+            raw_row_offset: None,
+            min_mw: None,
+            default_mw: None,
+            max_mw: None,
+            unbounded: true,
+        },
+    }
+}
+
+/// Result from the small-stamp (`0x612E4`) bounded pattern scan: the triplet
+/// values are plausible, but the row's policy-table index mapping is
+/// unmodeled. Report `policy_index` as unknown and identify the row by its
+/// raw buffer byte offset instead of hardcoding index 2.
+fn tgp_watt_range_from_pattern_scan(row_offset: usize, mn: u32, def: u32, mx: u32) -> TgpWattRange {
+    let clean_min = (!power_limit_raw_is_sentinel(mn) && mn != 1).then_some(mn);
+    let clean_max = (!power_limit_raw_is_sentinel(mx)).then_some(mx);
+    TgpWattRange {
+        policy_index: TGP_POLICY_INDEX_UNKNOWN,
+        policy_index_known: false,
+        policy_index_source: TgpPolicyIndexSource::UnindexedPatternScan,
+        raw_row_offset: Some(row_offset),
+        min_mw: clean_min,
+        default_mw: Some(def),
+        max_mw: clean_max,
+        unbounded: clean_max.is_none(),
+    }
+}
+
+/// Drop documented power sentinels from the D-Notifier table. An unpopulated
+/// D2..D5 slot reads 0 (live GB10), and 1001000/5001000 are the same
+/// unbounded markers the TGP range filters; expose all of them as "no cap
+/// reported" (`None`) rather than `0 W`/`5001 W`.
+fn clean_dnotify_power_mw(raw: Option<u32>) -> Option<u32> {
+    raw.filter(|mw| !power_limit_raw_is_sentinel(*mw))
+}
+
+/// Parse and validate a raw PerfVfeVar SET_CONTROL block header.
+///
+/// Requires the full fixed struct size (so no header read can index past the
+/// slice and the FFI call passes the driver's expected 68300-byte object),
+/// the live-verified magic at +0, and returns the mask (+4) plus count (+8,
+/// clamped to MAX_ENTRIES).
+fn validate_vfe_var_control_raw_block(block: &[u8]) -> crate::Result<(u32, u32)> {
+    use clock::undocumented::vfe_var_control as layout;
+    if block.len() != layout::SIZE {
+        return Err(crate::Error::ArgumentRange(Default::default()));
+    }
+    if read_u32(block, 0) != layout::MAGIC {
+        return Err(crate::Error::ArgumentRange(Default::default()));
+    }
+    let mask = read_u32(block, layout::MASK);
+    let count = read_u32(block, layout::COUNT).min(layout::MAX_ENTRIES as u32);
+    Ok((mask, count))
 }
 
 /// Little-endian u32 read at a byte offset (heap-backed NVAPI struct helper).
@@ -11844,6 +15578,91 @@ fn read_u32(buf: &[u8], off: usize) -> u32 {
     let mut b = [0u8; 4];
     b.copy_from_slice(&buf[off..off + 4]);
     u32::from_ne_bytes(b)
+}
+
+/// Parse a PerfLimits GetStatus buffer (magic 0x6642C, 287788 B). Windows-RE
+/// fields are type/enable/freq/locked at entry+0/+0x30/+0x58/+0x458; the
+/// Linux-620 shim populates only entry+0x45c (live 0x20) — detect that
+/// layout and expose the raw marker alongside the parsed fields.
+pub(super) fn parse_perf_limits_status(buf: &[u8]) -> Vec<PerfFreqCapEntry> {
+    if buf.len() < PERF_LIMITS_ENTRY0_BASE {
+        return Vec::new();
+    }
+    let n = (read_u32(buf, PERF_LIMITS_OFF_COUNT) as usize)
+        .min((buf.len().saturating_sub(PERF_LIMITS_ENTRY0_BASE)) / PERF_LIMITS_ENTRY_STRIDE);
+    let mut raw_entries = Vec::with_capacity(n);
+    let mut shim_markers = 0usize;
+    let mut windows_fields = 0usize;
+    for k in 0..n {
+        let base = PERF_LIMITS_ENTRY0_BASE + k * PERF_LIMITS_ENTRY_STRIDE;
+        if base + PERF_LIMITS_OFF_SHIM_MARKER + 4 > buf.len() {
+            break;
+        }
+        let type_marker = read_u32(buf, base + PERF_LIMITS_OFF_TYPE);
+        let enable_raw = read_u32(buf, base + PERF_LIMITS_OFF_ENABLE);
+        let freq_khz = read_u32(buf, base + PERF_LIMITS_OFF_FREQ);
+        let locked_byte = buf[base + PERF_LIMITS_OFF_LOCKED];
+        let marker = read_u32(buf, base + PERF_LIMITS_OFF_SHIM_MARKER);
+        if marker != 0 {
+            shim_markers += 1;
+        }
+        if type_marker != 0 || enable_raw != 0 || freq_khz != 0 || locked_byte != 0 {
+            windows_fields += 1;
+        }
+        raw_entries.push((type_marker, enable_raw, freq_khz, locked_byte, marker));
+    }
+    let shim_layout = shim_markers > 0 && windows_fields == 0;
+    let mut out = Vec::with_capacity(n);
+    for (type_marker, enable_raw, freq_khz, locked_byte, marker) in raw_entries {
+        let entry = PerfFreqCapEntry {
+            type_marker,
+            freq_khz,
+            locked: locked_byte != 0,
+            enable_raw,
+            raw_marker_45c: marker,
+            shim_layout,
+        };
+        if entry.locked
+            || entry.type_marker != 0
+            || entry.freq_khz != 0
+            || entry.enable_raw != 0
+            || entry.raw_marker_45c != 0
+        {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Parse the PerfLimitsGetInfo (0x1300C) capability/policy table: count@+8
+/// and 48-byte records at +0x0C (4 raw u32 fields + 16-byte ASCII name + pad).
+pub(super) fn parse_perf_limits_info(buf: &[u8]) -> PerfLimitsInfo {
+    let count = if buf.len() >= PERF_LIMITS_INFO_OFF_COUNT + 4 {
+        read_u32(buf, PERF_LIMITS_INFO_OFF_COUNT)
+    } else {
+        0
+    };
+    let max = buf.len().saturating_sub(PERF_LIMITS_INFO_ASCII_BASE) / PERF_LIMITS_INFO_ASCII_STRIDE;
+    let mut entries = Vec::with_capacity(count as usize);
+    for k in 0..(count as usize).min(max) {
+        let base = PERF_LIMITS_INFO_ASCII_BASE + k * PERF_LIMITS_INFO_ASCII_STRIDE;
+        if base + PERF_LIMITS_INFO_ASCII_STRIDE > buf.len() {
+            break;
+        }
+        let mut fields = [0u32; 4];
+        for (j, f) in fields.iter_mut().enumerate() {
+            *f = read_u32(buf, base + 4 * j);
+        }
+        let name_bytes = &buf[base + PERF_LIMITS_INFO_ASCII_NAME_OFF
+            ..base + PERF_LIMITS_INFO_ASCII_NAME_OFF + PERF_LIMITS_INFO_ASCII_NAME_LEN];
+        let end = name_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_bytes.len());
+        let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+        entries.push(PerfLimitsInfoEntry { fields, name });
+    }
+    PerfLimitsInfo { count, entries }
 }
 
 /// Build the PerfLimits SetStatus buffer (magic 0x6642C, 0x4642C B) for a
@@ -11892,6 +15711,111 @@ fn build_perf_freq_cap_buffer(cap: PerfFreqCap) -> Vec<u8> {
         min_khz,
     );
     buf
+}
+
+/// Plausible V/F default frequency range in MHz (0 and >10 GHz are decode
+/// garbage/unavailable on every observed part).
+fn vf_freq_plausible_mhz(mhz: u32) -> bool {
+    (1..=10_000).contains(&mhz)
+}
+
+fn public_vfp_entry_default_mhz(entry: &crate::clock::VfpEntry<crate::Kilohertz>) -> Option<u32> {
+    // VfpEntry frequency is in KHz for the public VFP curve; convert to
+    // MHz before plausibility/matching.
+    let def = entry.default.frequency.0 / 1000;
+    if vf_freq_plausible_mhz(def) {
+        Some(def)
+    } else {
+        let cur = entry.current.frequency.0 / 1000;
+        vf_freq_plausible_mhz(cur).then_some(cur)
+    }
+}
+
+/// Blackwell/GB sparse-record safe default derivation (struct-version audit
+/// [13]/F66). GB10 leaves +0x68 zero in every 488-byte record while +0x24 is
+/// populated (208..2619 MHz, matching the public VFP default 127/127). We:
+///   1. Keep a plausible driver +0x68 value unchanged.
+///   2. Else match the public VFP curve per segment/point (Gpc curve →
+///      Graphics, Mem bins → Memory) by index, ordinal or unique voltage.
+///   3. Else adopt the populated +0x24 term as the static/default frequency
+///      only when it is nonzero and plausible (the sparse Blackwell layout's
+///      standard FREQ_DEFAULT_MHZ slot).
+///   4. Else leave 0 = explicitly unavailable. Never fabricate.
+fn derive_blackwell_vfp_defaults(
+    points: &mut [crate::clock::ClkVfPointPrivate],
+    segments: &[crate::clock::ClkVfSegment],
+    public: Option<&crate::clock::VfpCurve>,
+) {
+    use crate::clock::{ClkVfDomainHint, ClockDomain};
+    for seg in segments {
+        let public_domain = match seg.domain_hint {
+            ClkVfDomainHint::Gpc | ClkVfDomainHint::GpcPreOc | ClkVfDomainHint::GpcOc => {
+                Some(ClockDomain::Graphics)
+            }
+            ClkVfDomainHint::Mem => Some(ClockDomain::Memory),
+            _ => None,
+        };
+        let entries =
+            public_domain.and_then(|d| public.and_then(|c| c.points.get(&d).map(|v| v.as_slice())));
+        for p in points.iter_mut() {
+            if p.bank != seg.bank
+                || p.index < seg.start_index
+                || p.index > seg.end_index
+                || vf_freq_plausible_mhz(p.freq_default_mhz)
+            {
+                continue;
+            }
+            let mut matched = None;
+            if let Some(entries) = entries {
+                let voltage_compatible = |e: &crate::clock::VfpEntry<crate::Kilohertz>| {
+                    let pv = e.default.voltage.0;
+                    pv == 0 || p.voltage_uV == 0 || pv.abs_diff(p.voltage_uV) <= 1000
+                };
+                // Exact point index (GB10 private GPC 0..126 == public 0..126).
+                if let Some((_, e)) = entries.iter().find(|(i, _)| *i == p.index as usize) {
+                    if voltage_compatible(e) {
+                        matched = public_vfp_entry_default_mhz(e);
+                    }
+                }
+                // Ordinal within the segment (mem bins etc).
+                if matched.is_none() {
+                    let ord = (p.index - seg.start_index) as usize;
+                    if let Some((_, e)) = entries.get(ord) {
+                        if voltage_compatible(e) {
+                            matched = public_vfp_entry_default_mhz(e);
+                        }
+                    }
+                }
+                // Unique voltage match fallback.
+                if matched.is_none() && p.voltage_uV != 0 {
+                    let mut hit = None;
+                    let mut unique = true;
+                    for (_, e) in entries.iter() {
+                        if e.default.voltage.0 == p.voltage_uV {
+                            if hit.is_some() {
+                                unique = false;
+                                break;
+                            }
+                            hit = Some(e);
+                        }
+                    }
+                    if unique {
+                        if let Some(e) = hit {
+                            matched = public_vfp_entry_default_mhz(e);
+                        }
+                    }
+                }
+            }
+            if let Some(mhz) = matched {
+                p.freq_default_mhz = mhz;
+            } else if vf_freq_plausible_mhz(p.freq_current_mhz) {
+                p.freq_default_mhz = p.freq_current_mhz;
+            } else {
+                // Explicitly unavailable: leave 0.
+                p.freq_default_mhz = 0;
+            }
+        }
+    }
 }
 
 /// Segment the filled points into contiguous same-type runs — bank 0
@@ -12447,6 +16371,9 @@ mod perflimits_tests {
                 type_marker: read_u32(&buf, base + PERF_LIMITS_OFF_TYPE),
                 freq_khz: read_u32(&buf, base + PERF_LIMITS_OFF_FREQ),
                 locked: buf[base + PERF_LIMITS_OFF_LOCKED] != 0,
+                enable_raw: read_u32(&buf, base + PERF_LIMITS_OFF_ENABLE),
+                raw_marker_45c: read_u32(&buf, base + PERF_LIMITS_OFF_SHIM_MARKER),
+                shim_layout: false,
             });
         }
         assert_eq!(entries.len(), 2);
@@ -12761,6 +16688,1361 @@ mod pre_ampere_tests {
             assert!(
                 !arch.is_pre_ampere(),
                 "{arch} must classify Ampere-or-later"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod gb10_remediation_tests {
+    use super::*;
+    use crate::clock::{
+        ClkVfDomainHint, ClkVfPointPrivate, ClkVfSegment, ClkVfSegmentKind, ClockDomain,
+        VfPointType, VfpCurve, VfpEntry,
+    };
+    use crate::sys::gpu;
+
+    #[test]
+    fn gb10_identity_positive_signals() {
+        let gb10_pci = (0x2E12_10DEu32, 0x21EC_10DEu32);
+        assert_eq!(
+            classify_gb10_soc_identity(
+                Some("GB20B"),
+                Some("NVIDIA GB10"),
+                Some(gb10_pci),
+                Some(0x1B0),
+                Some(0x0B)
+            ),
+            Gb10SocIdentity::Soc
+        );
+        // Each individual positive signal is sufficient.
+        assert_eq!(
+            classify_gb10_soc_identity(Some("gb20b"), None, None, None, None),
+            Gb10SocIdentity::Soc
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(None, Some("NVIDIA GB10"), None, None, None),
+            Gb10SocIdentity::Soc
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, Some((0x2E12_10DE, 0)), None, None),
+            Gb10SocIdentity::Soc
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, Some((0, 0x21EC_10DE)), None, None),
+            Gb10SocIdentity::Soc
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, None, Some(0x1B0), Some(0x0B)),
+            Gb10SocIdentity::Soc
+        );
+        // Alternate (swapped-endian) encodings are accepted too.
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, Some((0x10DE_2E12, 0)), None, None),
+            Gb10SocIdentity::Soc
+        );
+    }
+
+    #[test]
+    fn gb10_identity_token_does_not_overmatch_gb100() {
+        assert!(full_name_is_gb10_token("NVIDIA GB10"));
+        assert!(full_name_is_gb10_token("nvidia gb10"));
+        assert!(!full_name_is_gb10_token("NVIDIA GB100"));
+        assert!(!full_name_is_gb10_token("NVIDIA GB102"));
+        // Token must match the full product token, not a prefix.
+        assert!(!full_name_is_gb10_token("GB10B"));
+        assert!(!full_name_is_gb10_token("GB10x"));
+    }
+
+    #[test]
+    fn gb10_identity_negatives_and_fail_closed_unknown() {
+        assert_eq!(
+            classify_gb10_soc_identity(
+                Some("GB202"),
+                Some("NVIDIA GeForce RTX 5090"),
+                Some((0x2B85_10DE, 0x0000_10DE)),
+                Some(0x1B0),
+                Some(0x02)
+            ),
+            Gb10SocIdentity::NotSoc
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(Some("AD107"), None, None, Some(0x190), Some(7)),
+            Gb10SocIdentity::NotSoc
+        );
+        // All queries failed / zeroed → Unknown (fail-closed in is_gb10_soc).
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, None, None, None),
+            Gb10SocIdentity::Unknown
+        );
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, Some((0, 0)), None, None),
+            Gb10SocIdentity::Unknown
+        );
+        // Unknown GB200 implementation (not GB202) stays Unknown, not NotSoc.
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, None, Some(0x1B0), Some(3)),
+            Gb10SocIdentity::Unknown
+        );
+    }
+
+    #[test]
+    fn register_poison_filter_rejects_badf_and_bad0() {
+        assert!(PhysicalGpu::register_value_is_poison(0x0000_0000_BADF_1100));
+        assert!(PhysicalGpu::register_value_is_poison(0x0000_0000_BAD0_1100));
+        assert!(!PhysicalGpu::register_value_is_poison(0x2E00));
+        assert!(!PhysicalGpu::register_value_is_poison(0x9024_D0));
+    }
+
+    #[test]
+    fn gb20b_arch_is_blackwell_not_unknown_or_pre_ampere() {
+        let arch = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GB200,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0x0B),
+        );
+        assert_eq!(
+            arch,
+            Architecture::GB200(gpu::ArchitectureImplementationGB200::GB20B)
+        );
+        assert!(!arch.is_pre_ampere());
+        assert!(arch.raw_implementation().repr() == 0x0B);
+        // Unenumerated GB200 implementations stay in the Blackwell family.
+        let raw = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GB200,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0x0C),
+        );
+        assert!(matches!(raw, Architecture::GB200Raw(_)));
+        assert!(!raw.is_pre_ampere());
+    }
+
+    #[test]
+    fn effective_clocks_v1_shim_v2_domain_overlay() {
+        let mut buf = vec![0u8; 260];
+        buf[..4].copy_from_slice(&0x10104u32.to_ne_bytes());
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // V2 8-byte domain records written at +4: domain i freq at +4+8i,
+        // flags at +8+8i (bit0 present).
+        put(&mut buf, 4 + 0, 2_561_000);
+        put(&mut buf, 8 + 0, 1);
+        put(&mut buf, 4 + 8, 2_264_000); // domain1 Xbar (not public)
+        put(&mut buf, 8 + 8, 1);
+        let out = crate::clock::effective_clocks_from_v1_bytes(&buf);
+        assert_eq!(
+            out.get(&ClockDomain::Graphics),
+            Some(&crate::Kilohertz(2_561_000))
+        );
+        assert_eq!(out.get(&ClockDomain::Memory), None);
+        assert_eq!(out.get(&ClockDomain::Processor), None);
+    }
+
+    #[test]
+    fn effective_clocks_v1_legacy_slots_still_decode() {
+        let mut buf = vec![0u8; 260];
+        buf[..4].copy_from_slice(&0x10104u32.to_ne_bytes());
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Legacy V1 clocks[]: clocks[i] at +4+4*i. Keep odd-index flags 0 so
+        // the V2-style overlay does not trigger.
+        put(&mut buf, 4 + 4 * 0, 135_000); // clocks[0] core
+        put(&mut buf, 4 + 4 * 8, 8_000_000); // clocks[8] memory
+        put(&mut buf, 4 + 4 * 14, 135_000); // clocks[14] shader
+        let out = crate::clock::effective_clocks_from_v1_bytes(&buf);
+        assert_eq!(
+            out.get(&ClockDomain::Graphics),
+            Some(&crate::Kilohertz(135_000))
+        );
+        assert_eq!(
+            out.get(&ClockDomain::Memory),
+            Some(&crate::Kilohertz(8_000_000))
+        );
+        assert_eq!(
+            out.get(&ClockDomain::Processor),
+            Some(&crate::Kilohertz(135_000))
+        );
+    }
+
+    #[test]
+    fn private_pstates_stamp_validation() {
+        assert!(is_pstates20_private_stamp(81_044));
+        assert!(is_pstates20_private_stamp(146_840));
+        assert!(!is_pstates20_private_stamp(0));
+        assert!(!is_pstates20_private_stamp(0x13C94 + 1));
+    }
+
+    fn test_vf_point(index: u16, volt: u32, def: u32, cur: u32) -> ClkVfPointPrivate {
+        ClkVfPointPrivate {
+            bank: 0,
+            index,
+            record_type: 13,
+            voltage_uV: volt,
+            freq_default_mhz: def,
+            freq_current_mhz: cur,
+            volt_current_uV: 0,
+            domain_freqs_mhz: [0; 4],
+            domain_volts_uV: [0; 4],
+            volt_offset_uV: 0,
+        }
+    }
+
+    fn public_point(freq_mhz: u32, volt_uv: u32) -> VfpEntry<crate::Kilohertz> {
+        let p = crate::clock::VfPoint {
+            frequency: crate::Kilohertz(freq_mhz * 1000),
+            voltage: crate::Microvolts(volt_uv),
+        };
+        VfpEntry {
+            point_type: VfPointType::Fixed,
+            current: p,
+            default: p,
+            overclocked: crate::clock::VfPoint {
+                frequency: crate::Kilohertz(0),
+                voltage: crate::Microvolts(0),
+            },
+        }
+    }
+
+    #[test]
+    fn blackwell_private_defaults_derive_from_public_then_024() {
+        let mut points = vec![
+            test_vf_point(0, 900_000, 0, 2_000),
+            test_vf_point(1, 950_000, 0, 2_050),
+            test_vf_point(2, 900_000, 0, 2_100), // second segment (Xbar-like)
+        ];
+        let segments = vec![
+            ClkVfSegment {
+                bank: 0,
+                record_type: 13,
+                kind: ClkVfSegmentKind::VfCurve,
+                domain_hint: ClkVfDomainHint::Gpc,
+                start_index: 0,
+                end_index: 1,
+                count: 2,
+                ..Default::default()
+            },
+            ClkVfSegment {
+                bank: 0,
+                record_type: 13,
+                kind: ClkVfSegmentKind::VfCurve,
+                domain_hint: ClkVfDomainHint::Xbar,
+                start_index: 2,
+                end_index: 2,
+                count: 1,
+                ..Default::default()
+            },
+        ];
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            ClockDomain::Graphics,
+            vec![
+                (0usize, public_point(1_900, 900_000)),
+                (1, public_point(1_950, 950_000)),
+            ],
+        );
+        let public = VfpCurve { points: map };
+        derive_blackwell_vfp_defaults(&mut points, &segments, Some(&public));
+        // GPC matched public defaults.
+        assert_eq!(points[0].freq_default_mhz, 1_900);
+        assert_eq!(points[1].freq_default_mhz, 1_950);
+        // Xbar has no public counterpart → falls back to the populated +0x24
+        // static term, never fabricated.
+        assert_eq!(points[2].freq_default_mhz, 2_100);
+
+        // No public curve: +0x24 fallback; zero current → unavailable (0).
+        let mut points = vec![
+            test_vf_point(0, 900_000, 0, 2_000),
+            test_vf_point(1, 950_000, 0, 0),
+        ];
+        derive_blackwell_vfp_defaults(&mut points, &segments[..1], None);
+        assert_eq!(points[0].freq_default_mhz, 2_000);
+        assert_eq!(points[1].freq_default_mhz, 0);
+    }
+
+    #[test]
+    fn vf_domain_hint_parser_exposes_sys_and_pwr_uproc() {
+        assert_eq!(
+            ClkVfDomainHint::parse_name("gpc"),
+            Some(ClkVfDomainHint::Gpc)
+        );
+        assert_eq!(
+            ClkVfDomainHint::parse_name("xbar"),
+            Some(ClkVfDomainHint::Xbar)
+        );
+        assert_eq!(
+            ClkVfDomainHint::parse_name("msd"),
+            Some(ClkVfDomainHint::Msd)
+        );
+        assert_eq!(
+            ClkVfDomainHint::parse_name("sys"),
+            Some(ClkVfDomainHint::Sys)
+        );
+        assert_eq!(
+            ClkVfDomainHint::parse_name("pwr_uproc"),
+            Some(ClkVfDomainHint::PwrUproc)
+        );
+        // Legacy "host" alias must not silently select MSD.
+        assert_eq!(ClkVfDomainHint::parse_name("host"), None);
+        assert_eq!(ClkVfDomainHint::Sys.as_str(), "sys");
+        assert_eq!(ClkVfDomainHint::PwrUproc.as_str(), "pwr_uproc");
+    }
+}
+
+#[cfg(test)]
+mod remediation_group2_tests {
+    use super::*;
+
+    #[test]
+    fn group2_struct_tier_sizes_match_documented_stamps() {
+        assert_eq!(
+            size_of::<cooler::undocumented::NV_GPU_GETCOOLER_SETTINGS_V2>(),
+            968
+        );
+        assert_eq!(
+            size_of::<cooler::undocumented::NV_GPU_SETCOOLER_LEVEL_LARGE_V1>(),
+            164
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V3>(),
+            13904
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V4>(),
+            36800
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V1>(),
+            60
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V3>(),
+            13512
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V5>(),
+            62040
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_INFO_V1>(),
+            88
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_STATUS_V1>(),
+            40
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4>(),
+            15732
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2>(),
+            908
+        );
+        assert_eq!(
+            size_of::<thermal::undocumented::NV_GPU_CLIENT_THERMAL_TARGET_STATUS_V3_1020>(),
+            1020
+        );
+        assert_eq!(
+            size_of::<power::undocumented::NV_GPU_VOLT_RAILS_INFO_V3>(),
+            6604
+        );
+        assert_eq!(
+            size_of::<power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V5>(),
+            50216
+        );
+        assert_eq!(
+            size_of::<power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_404>(),
+            404
+        );
+    }
+
+    #[test]
+    fn vfe_mask_copy_is_exact_not_expanded() {
+        // Exact bits must round-trip; old code expanded each used dword to
+        // 0xFFFFFFFF, adding invalid mask bits and making RM return 0x1F.
+        let bits = [0u32, 1, 5, 31, 32, 33, 399, 1398, 8191];
+        let bytes = vfe_mask_bytes_from_bits(&bits);
+        let got = vfe_mask_bits(&bytes, 0, 1024);
+        assert_eq!(got, bits);
+        // Only the exact dwords containing bits are nonzero.
+        assert_eq!(
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            0x8000_0023
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            0x0000_0003
+        );
+        // A single bit 1398 must NOT set all 32 bits of its dword.
+        let dword = 1398 / 32;
+        assert_eq!(
+            u32::from_le_bytes(bytes[4 * dword..4 * dword + 4].try_into().unwrap()),
+            1u32 << (1398 % 32)
+        );
+    }
+
+    #[test]
+    fn vfe_tier_pairing_invariants() {
+        use clock::undocumented::vfe_tiers;
+        let mut infos: Vec<u32> = vfe_tiers::EQU_TIERS.iter().map(|t| t.info_stamp).collect();
+        infos.sort_unstable();
+        assert_eq!(infos, vfe_tiers::EQU_INFO_STAMPS.to_vec());
+        for t in vfe_tiers::EQU_TIERS {
+            assert!(!t.control_stamps.is_empty());
+            for c in t.control_stamps {
+                assert!(vfe_tiers::EQU_CONTROL_STAMPS.contains(c));
+            }
+        }
+        // Documented pairings.
+        let pair = |info: u32| {
+            vfe_tiers::EQU_TIERS
+                .iter()
+                .find(|t| t.info_stamp == info)
+                .unwrap()
+                .control_stamps
+        };
+        assert_eq!(pair(885828)[0], 1410116);
+        assert_eq!(pair(83996)[0], 85016);
+        // Every accepted control stamp is reachable through some pair.
+        for c in vfe_tiers::EQU_CONTROL_STAMPS {
+            assert!(
+                vfe_tiers::EQU_TIERS
+                    .iter()
+                    .any(|t| t.control_stamps.contains(&c)),
+                "control stamp {c} unpaired"
+            );
+        }
+    }
+
+    #[test]
+    fn perf_limits_shim_marker_and_ascii_table_decode() {
+        // Shim layout: count 2, only entry+0x45c = 0x20 populated.
+        let mut buf = vec![0u8; PERF_LIMITS_SIZE];
+        write_u32(&mut buf, 0, PERF_LIMITS_MAGIC);
+        write_u32(&mut buf, PERF_LIMITS_OFF_COUNT, 2);
+        for k in 0..2 {
+            let base = PERF_LIMITS_ENTRY0_BASE + k * PERF_LIMITS_ENTRY_STRIDE;
+            write_u32(&mut buf, base + PERF_LIMITS_OFF_SHIM_MARKER, 0x20);
+        }
+        let parsed = parse_perf_limits_status(&buf);
+        assert_eq!(parsed.len(), 2);
+        assert!(
+            parsed
+                .iter()
+                .all(|e| e.shim_layout && e.raw_marker_45c == 0x20)
+        );
+        assert!(
+            parsed
+                .iter()
+                .all(|e| e.type_marker == 0 && e.freq_khz == 0 && !e.locked)
+        );
+
+        // Windows-RE layout still decodes normally.
+        let mut win = vec![0u8; PERF_LIMITS_SIZE];
+        write_u32(&mut win, 0, PERF_LIMITS_MAGIC);
+        write_u32(&mut win, PERF_LIMITS_OFF_COUNT, 2);
+        write_u32(
+            &mut win,
+            PERF_LIMITS_ENTRY0_BASE + PERF_LIMITS_OFF_TYPE,
+            0x5D,
+        );
+        write_u32(
+            &mut win,
+            PERF_LIMITS_ENTRY0_BASE + PERF_LIMITS_OFF_ENABLE,
+            2,
+        );
+        write_u32(
+            &mut win,
+            PERF_LIMITS_ENTRY0_BASE + PERF_LIMITS_OFF_FREQ,
+            300_000,
+        );
+        win[PERF_LIMITS_ENTRY0_BASE + PERF_LIMITS_OFF_LOCKED] = 1;
+        let parsed = parse_perf_limits_status(&win);
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].shim_layout);
+        assert_eq!(parsed[0].type_marker, 0x5D);
+        assert_eq!(parsed[0].freq_khz, 300_000);
+        assert!(parsed[0].locked);
+        assert_eq!(parsed[0].enable_raw, 2);
+
+        // GetInfo ASCII table: count=2 + 2 records at +0x0C stride 0x30.
+        let mut info = vec![0u8; PERF_LIMITS_INFO_SIZE];
+        write_u32(&mut info, 0, PERF_LIMITS_INFO_MAGIC);
+        write_u32(&mut info, PERF_LIMITS_INFO_OFF_COUNT, 2);
+        let rec = |buf: &mut [u8], k: usize, fields: [u32; 4], name: &str| {
+            let base = PERF_LIMITS_INFO_ASCII_BASE + k * PERF_LIMITS_INFO_ASCII_STRIDE;
+            for (j, f) in fields.iter().enumerate() {
+                write_u32(buf, base + 4 * j, *f);
+            }
+            let nb = name.as_bytes();
+            buf[base + PERF_LIMITS_INFO_ASCII_NAME_OFF
+                ..base + PERF_LIMITS_INFO_ASCII_NAME_OFF + nb.len()]
+                .copy_from_slice(nb);
+        };
+        rec(&mut info, 0, [0, 0, 1, 1], "UTIL_DOMAIN_GROUP0");
+        rec(&mut info, 1, [1, 1, 2, 22], "NO_CLIENT");
+        let parsed = parse_perf_limits_info(&info);
+        assert_eq!(parsed.count, 2);
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].name, "UTIL_DOMAIN_GROUP0");
+        assert_eq!(parsed.entries[0].fields, [0, 0, 1, 1]);
+        assert_eq!(parsed.entries[1].name, "NO_CLIENT");
+        assert_eq!(parsed.entries[1].fields, [1, 1, 2, 22]);
+    }
+
+    #[test]
+    fn private_thermal_v4_and_v2_offsets() {
+        use thermal::undocumented::*;
+        let q8 = |c: f32| (c * 256.0) as u32;
+        // V4 (15732 B): range idx0 at 0x3bc/0x3c0/0x3c4.
+        let mut v4 = vec![0u8; NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_SIZE];
+        v4[0..4]
+            .copy_from_slice(&NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC.to_le_bytes());
+        v4[8..12].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        v4[0x3bc..0x3c0].copy_from_slice(&q8(0.0).to_le_bytes());
+        v4[0x3c0..0x3c4].copy_from_slice(&q8(99.0).to_le_bytes());
+        v4[0x3c4..0x3c8].copy_from_slice(&q8(99.0).to_le_bytes());
+        assert_eq!(
+            PhysicalGpu::private_thermal_policy_index(&v4),
+            None,
+            "0x00FFFFFF packs both invalid indices"
+        );
+        assert_eq!(
+            PhysicalGpu::private_thermal_target_range(
+                &v4,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V4_MAGIC,
+                0
+            ),
+            Some((0.0, 99.0, 99.0))
+        );
+        // V3 (15704 B): range idx0 at 0x3a0/0x3a4/0x3a8.
+        let mut v3 = vec![0u8; NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_SIZE];
+        v3[0..4]
+            .copy_from_slice(&NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_MAGIC.to_le_bytes());
+        v3[0x3a4..0x3a8].copy_from_slice(&q8(87.0).to_le_bytes());
+        v3[0x3a8..0x3ac].copy_from_slice(&q8(95.0).to_le_bytes());
+        assert_eq!(
+            PhysicalGpu::private_thermal_target_range(
+                &v3,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V3_MAGIC,
+                0
+            ),
+            Some((0.0, 87.0, 95.0))
+        );
+        // V2 (908 B): only entry 0 range modeled at 0x54/0x58/0x5c.
+        let mut v2 = vec![0u8; NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_SIZE];
+        v2[0..4]
+            .copy_from_slice(&NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC.to_le_bytes());
+        v2[8..12].copy_from_slice(&0x00FF_FF02u32.to_le_bytes()); // GPS index 2
+        v2[0x58..0x5c].copy_from_slice(&q8(99.0).to_le_bytes());
+        v2[0x5c..0x60].copy_from_slice(&q8(99.0).to_le_bytes());
+        assert_eq!(PhysicalGpu::private_thermal_policy_index(&v2), Some(2));
+        assert_eq!(
+            PhysicalGpu::private_thermal_target_range(
+                &v2,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC,
+                0
+            ),
+            Some((0.0, 99.0, 99.0))
+        );
+        assert_eq!(
+            PhysicalGpu::private_thermal_target_range(
+                &v2,
+                NV_GPU_CLIENT_THERMAL_POLICIES_PRIVATE_INFO_V2_MAGIC,
+                1
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn volt_rails_status_v2_entry_offsets_match_live_blob() {
+        use power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V2;
+        let mut st = NV_GPU_VOLT_RAILS_STATUS_V2::default();
+        st.rail_mask = 1;
+        // Live GB10 blob: entry base 0xa0 (struct absolute), type 3,
+        // values [1020000,1025000,0,1200000,1025000,650000,0,650000,0],
+        // enum 0, extra at 0x10c = 1020000. Write through an absolute view.
+        let abs = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut st as *mut NV_GPU_VOLT_RAILS_STATUS_V2).cast::<u8>(),
+                size_of::<NV_GPU_VOLT_RAILS_STATUS_V2>(),
+            )
+        };
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(abs, 0, 0x21620);
+        put(abs, 4, 1);
+        put(abs, 0xa0, 3);
+        let vals = [
+            1020000u32, 1025000, 0, 1200000, 1025000, 650000, 0, 650000, 0,
+        ];
+        for (k, v) in vals.iter().enumerate() {
+            put(abs, 0xa4 + 4 * k, *v);
+        }
+        put(abs, 0x10c, 1020000);
+        let (typ, values, enum_byte, _tail) = st.entry(0).unwrap();
+        assert_eq!(typ, 3);
+        assert_eq!(values, vals);
+        assert_eq!(enum_byte, 0);
+        assert_eq!(st.entry_extra_0x6c(0), Some(1020000));
+    }
+
+    #[test]
+    fn volt_rails_info_v1_v2_v3_layouts_decode() {
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // V2: stride 192, mask 3, two rails.
+        let mut v2 = vec![0u8; 6220];
+        put(&mut v2, 0, 0x2184C);
+        put(&mut v2, 4, 3);
+        put(&mut v2, 0x4c, 3);
+        put(&mut v2, 0x50, 1);
+        put(&mut v2, 0x58, 815_000);
+        put(&mut v2, 0x7c, 815_000);
+        put(&mut v2, 0x4c + 192, 3);
+        put(&mut v2, 0x50 + 192, 3);
+        put(&mut v2, 0x58 + 192, 800_000);
+        put(&mut v2, 0x7c + 192, 800_000);
+        let info = VoltRailsInfoRaw {
+            layout: RailDescriptorLayout::V2Stride192,
+            buf: v2,
+            rail_mask: 3,
+        };
+        assert_eq!(info.rail_type(0), Some(3));
+        assert_eq!(info.rail_type(1), Some(3));
+        let raw0 = info.rail_entry_raw(0).unwrap();
+        let raw1 = info.rail_entry_raw(1).unwrap();
+        assert_eq!(raw0.len(), 48);
+        assert_eq!(raw0[19], 3);
+        assert_eq!(raw0[20], 1);
+        assert_eq!(raw0[22], 815_000);
+        assert_eq!(raw0[31], 815_000);
+        assert_eq!(raw1[20], 3);
+        assert_eq!(raw1[22], 800_000);
+        let d = RailDescriptor {
+            rail_bit: 0,
+            raw_u32: raw0,
+            layout: RailDescriptorLayout::V2Stride192,
+        };
+        assert_eq!(
+            (d.entry_type(), d.class(), d.uv_a(), d.uv_b()),
+            (3, 1, 815_000, 815_000)
+        );
+
+        // V3: stride 204 (entry1 base 0xcc, type at 0x118).
+        let mut v3 = vec![0u8; 6604];
+        put(&mut v3, 0, 0x319CC);
+        put(&mut v3, 4, 3);
+        put(&mut v3, 0x4c, 3);
+        put(&mut v3, 0x50, 1);
+        put(&mut v3, 0x58, 815_000);
+        put(&mut v3, 0x7c, 815_000);
+        put(&mut v3, 0x118, 3);
+        put(&mut v3, 0x11c, 3);
+        put(&mut v3, 0x124, 800_000);
+        put(&mut v3, 0x148, 800_000);
+        let info = VoltRailsInfoRaw {
+            layout: RailDescriptorLayout::V3Stride204,
+            buf: v3,
+            rail_mask: 3,
+        };
+        assert_eq!(info.base_for(1), Some(204));
+        assert_eq!(info.rail_type(1), Some(3));
+        let raw1 = info.rail_entry_raw(1).unwrap();
+        assert_eq!(raw1.len(), 51);
+        assert_eq!(raw1[20], 3);
+        assert_eq!(raw1[22], 800_000);
+        assert_eq!(raw1[31], 800_000);
+
+        // V1: dense 84-B stride; type/class +0x4c, uvA +0x54, uvB +0x70.
+        let mut v1 = vec![0u8; 2764];
+        put(&mut v1, 0, 0x10ACC);
+        put(&mut v1, 4, 3);
+        put(&mut v1, 0x4c, 1);
+        put(&mut v1, 0x54, 815_000);
+        put(&mut v1, 0x70, 815_000);
+        put(&mut v1, 0xa0, 3);
+        put(&mut v1, 0xa8, 800_000);
+        put(&mut v1, 0xc4, 800_000);
+        let info = VoltRailsInfoRaw {
+            layout: RailDescriptorLayout::V1Dense84,
+            buf: v1,
+            rail_mask: 3,
+        };
+        assert_eq!(info.base_for(0), Some(0));
+        assert_eq!(info.base_for(1), Some(84));
+        assert_eq!(info.rail_type(0), Some(1));
+        assert_eq!(info.rail_type(1), Some(3));
+        let raw0 = info.rail_entry_raw(0).unwrap();
+        let raw1 = info.rail_entry_raw(1).unwrap();
+        let d0 = RailDescriptor {
+            rail_bit: 0,
+            raw_u32: raw0,
+            layout: RailDescriptorLayout::V1Dense84,
+        };
+        let d1 = RailDescriptor {
+            rail_bit: 1,
+            raw_u32: raw1,
+            layout: RailDescriptorLayout::V1Dense84,
+        };
+        assert_eq!(
+            (d0.entry_type(), d0.class(), d0.uv_a(), d0.uv_b()),
+            (1, 1, 815_000, 815_000)
+        );
+        assert_eq!(
+            (d1.entry_type(), d1.class(), d1.uv_a(), d1.uv_b()),
+            (3, 3, 800_000, 800_000)
+        );
+    }
+}
+
+#[cfg(test)]
+mod fixer_regression_tests {
+    use super::*;
+    use crate::sys::gpu::clock as sys_clock;
+    use std::cell::Cell;
+
+    #[test]
+    fn set_vfp_table_rollback_restores_pre_patch_snapshot() {
+        let mut snapshot =
+            sys_clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL::default();
+        snapshot.points[0].freqDeltaKHz = 111;
+        snapshot.points[1].freqDeltaKHz = 222;
+        let updates = vec![(0usize, Kilohertz2Delta(400))];
+        let mut set_history = Vec::new();
+        let result = apply_vfp_table_checked(
+            &snapshot,
+            &updates,
+            |table| {
+                set_history.push(*table);
+                Ok(())
+            },
+            || Ok(snapshot),
+        );
+        assert!(matches!(
+            result,
+            Err(crate::Error::Nvapi(ref e)) if e.status == Status::NotSupported
+        ));
+        assert_eq!(set_history.len(), 2, "write + rollback");
+        assert_eq!(set_history[0].points[0].freqDeltaKHz, 200);
+        // Rollback must restore the UNPATCHED pre-write snapshot, not the
+        // patched block.
+        assert_eq!(set_history[1].points[0].freqDeltaKHz, 111);
+        assert_eq!(set_history[1].mask.mask, snapshot.mask.mask);
+    }
+
+    #[test]
+    fn set_vfp_table_rollback_failure_is_propagated() {
+        let mut snapshot =
+            sys_clock::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL::default();
+        snapshot.points[0].freqDeltaKHz = 111;
+        let updates = vec![(0usize, Kilohertz2Delta(400))];
+        let mut calls = 0usize;
+        let result = apply_vfp_table_checked(
+            &snapshot,
+            &updates,
+            |_table| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(())
+                } else {
+                    Err(crate::Error::ArgumentRange(Default::default()))
+                }
+            },
+            || Ok(snapshot),
+        );
+        assert!(
+            matches!(result, Err(crate::Error::RollbackFailed(_))),
+            "restore failure must not be swallowed, got {result:?}"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn vfe_var_info_small_tier_decodes_multiple_mask_dwords() {
+        use clock::undocumented::vfe_var_info as layout;
+        let mut buf = vec![0u8; layout::SIZE];
+        write_u32(&mut buf, 0, layout::MAGIC);
+        let bits = [0u32, 31, 32, 40, 70, 254];
+        for &bit in &bits {
+            let dw = (bit / 32) as usize;
+            let off = layout::MASK + 4 * dw;
+            let cur = read_u32(&buf, off);
+            write_u32(&mut buf, off, cur | (1u32 << (bit % 32)));
+            let base = layout::ENTRIES + layout::STRIDE * bit as usize;
+            write_u32(&mut buf, base + layout::TYPE, 13);
+        }
+        let parsed = parse_vfe_var_info(layout::MAGIC, &buf).unwrap();
+        assert_eq!(parsed.mask_bits, bits);
+        let indices: Vec<u32> = parsed.entries.iter().map(|e| e.index).collect();
+        assert_eq!(indices, bits);
+        assert!(parsed.mask_bits.iter().any(|&b| b >= 32));
+    }
+
+    #[test]
+    fn volt_rails_v2_status_accepts_gb10_order_and_rejects_p100_permutation() {
+        use power::undocumented::NV_GPU_VOLT_RAILS_STATUS_V2;
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Live GB10 V2 entry: type 3, values 0..8, enum 0.
+        let mut ok = NV_GPU_VOLT_RAILS_STATUS_V2::default();
+        ok.rail_mask = 1;
+        let abs = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut ok as *mut NV_GPU_VOLT_RAILS_STATUS_V2).cast::<u8>(),
+                size_of::<NV_GPU_VOLT_RAILS_STATUS_V2>(),
+            )
+        };
+        put(abs, 0, 0x21620);
+        put(abs, 4, 1);
+        put(abs, 0xa0, 3);
+        let vals = [
+            1_020_000u32,
+            1_025_000,
+            0,
+            1_200_000,
+            1_025_000,
+            650_000,
+            0,
+            650_000,
+            0,
+        ];
+        for (k, v) in vals.iter().enumerate() {
+            put(abs, 0xa4 + 4 * k, *v);
+        }
+        let decoded = decode_volt_rails_status_v2(&ok, 1).expect("GB10 V2 order is valid");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].entry_type, 3);
+        assert_eq!(decoded[0].values[0], 1_020_000);
+        assert_eq!(decoded[0].values[5], 650_000);
+
+        // Live 582.41 P100 shape: V2 accepted but fields permuted; the type
+        // dword position reads a voltage and min-hold exceeds effective wall.
+        let mut bad = NV_GPU_VOLT_RAILS_STATUS_V2::default();
+        bad.rail_mask = 1;
+        let abs_bad = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut bad as *mut NV_GPU_VOLT_RAILS_STATUS_V2).cast::<u8>(),
+                size_of::<NV_GPU_VOLT_RAILS_STATUS_V2>(),
+            )
+        };
+        put(abs_bad, 0, 0x21620);
+        put(abs_bad, 4, 1);
+        put(abs_bad, 0xa0, 706_250);
+        for (k, v) in [0u32, 1_125_000, 1_068_750, 706_250, 0, 706_250, 0, 0, 0]
+            .iter()
+            .enumerate()
+        {
+            put(abs_bad, 0xa4 + 4 * k, *v);
+        }
+        assert!(decode_volt_rails_status_v2(&bad, 1).is_none());
+    }
+
+    #[test]
+    fn pstates20_v1_request_keeps_records_and_drops_voltage_tail() {
+        use crate::sys::gpu::pstate as sys_pstate;
+        assert_eq!(size_of::<sys_pstate::NV_GPU_PERF_PSTATES20_INFO_V1>(), 7316);
+        assert_eq!(size_of::<sys_pstate::NV_GPU_PERF_PSTATES20_INFO>(), 7416);
+        let mut info = unsafe { std::mem::zeroed::<sys_pstate::NV_GPU_PERF_PSTATES20_INFO>() };
+        info.bIsEditable = true.into();
+        info.numPstates = 1;
+        info.numClocks = 2;
+        info.numBaseVoltages = 0;
+        info.pstates[0].pstateId = sys_pstate::NV_GPU_PERF_PSTATE_ID::P0;
+        info.pstates[0].bIsEditable = true.into();
+        info.pstates[0].clocks[0].domainId = ClockDomain::Graphics.into();
+        info.pstates[0].clocks[0].freqDelta_kHz.value = 12_345;
+        info.pstates[0].clocks[0].freqDelta_kHz.min = -100_000;
+        info.pstates[0].clocks[0].freqDelta_kHz.max = 200_000;
+        info.pstates[0].clocks[1].domainId = ClockDomain::Video.into();
+        info.pstates[0].clocks[1].freqDelta_kHz.value = -5_000;
+        let v1 = PhysicalGpu::pstates20_v1_request(&info);
+        assert_eq!(v1.version.data, (1u32 << 16) | 7316);
+        assert_eq!(v1.numPstates, 1);
+        assert_eq!(v1.numClocks, 2);
+        assert_eq!(v1.numBaseVoltages, 0);
+        assert_eq!(v1.pstates[0].clocks[0].freqDelta_kHz.value, 12_345);
+        assert_eq!(v1.pstates[0].clocks[1].freqDelta_kHz.value, -5_000);
+    }
+
+    #[test]
+    fn pstates20_private_table_requires_full_layout_length() {
+        assert!(validate_pstates20_private_table(&[]).is_err());
+        assert!(validate_pstates20_private_table(&[0u8; 4]).is_err());
+        assert!(
+            validate_pstates20_private_table(&vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE - 1]).is_err()
+        );
+        let mut table = vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE];
+        write_u32(&mut table, 0, PSTATE20_PRIVATE_STAMP_BASE);
+        assert_eq!(
+            validate_pstates20_private_table(&table).unwrap(),
+            PSTATE20_PRIVATE_STAMP_BASE
+        );
+        write_u32(&mut table, 0, 12345);
+        assert!(validate_pstates20_private_table(&table).is_err());
+        let mut extended = vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE];
+        write_u32(&mut extended, 0, PSTATE20_PRIVATE_STAMP_EXTENDED);
+        assert_eq!(
+            validate_pstates20_private_table(&extended).unwrap(),
+            PSTATE20_PRIVATE_STAMP_EXTENDED
+        );
+    }
+
+    #[test]
+    fn fanless_fan_policy_and_curve_degradation_rules() {
+        assert!(fan_policy_v2_payload_is_empty(&[0u8; 72]));
+        let mut nonempty = [0u8; 72];
+        nonempty[71] = 1;
+        assert!(!fan_policy_v2_payload_is_empty(&nonempty));
+        assert!(fan_curves_degrade_to_empty(
+            Status::NotSupported,
+            Status::NotSupported
+        ));
+        assert!(fan_curves_degrade_to_empty(
+            Status::NotSupported,
+            Status::IncompatibleStructVersion
+        ));
+        assert!(!fan_curves_degrade_to_empty(
+            Status::Error,
+            Status::NotSupported
+        ));
+        assert!(!fan_curves_degrade_to_empty(
+            Status::NotSupported,
+            Status::Error
+        ));
+    }
+
+    #[test]
+    fn rated_tdp_status_exports_documented_slot_order() {
+        use crate::sys::gpu::clock::undocumented::NV_GPU_RATED_TDP_STATUS;
+        let mut st = unsafe { std::mem::zeroed::<NV_GPU_RATED_TDP_STATUS>() };
+        // Memory-sequential fields +16..+32 carry array elements stored in
+        // order +16,+32,+20,+24,+28.
+        st.mode_0 = 10; // array[0] @+16
+        st.mode_1 = 30; // array[2] @+20
+        st.mode_2 = 40; // array[3] @+24
+        st.mode_3 = 50; // array[4] @+28
+        st.mode_4 = 20; // array[1] @+32
+        assert_eq!(rated_tdp_status_documented_slots(&st), [10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn vfe_equ_info_tier_cache_fetches_each_stamp_once() {
+        let mut cache = BTreeMap::new();
+        let calls = Cell::new(0u32);
+        let fetch = |stamp: u32| {
+            calls.set(calls.get() + 1);
+            Ok::<u32, crate::Error>(stamp * 10)
+        };
+        assert_eq!(
+            fetch_cached_tier(&mut cache, 885_828, fetch).unwrap(),
+            8_858_280
+        );
+        assert_eq!(
+            fetch_cached_tier(&mut cache, 885_828, fetch).unwrap(),
+            8_858_280
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            fetch_cached_tier(&mut cache, 83_996, fetch).unwrap(),
+            839_960
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    fn vbios_test_push_image(
+        buf: &mut Vec<u8>,
+        sig: [u8; 2],
+        vendor: u16,
+        device: u16,
+        image_type: u8,
+        last: bool,
+    ) {
+        assert!(buf.len().is_multiple_of(512));
+        let start = buf.len();
+        let size = 512usize;
+        buf.resize(start + size, 0xFF);
+        let header = start + 0x40;
+        buf[start..start + 2].copy_from_slice(&sig);
+        buf[start + 0x18..start + 0x1A].copy_from_slice(&0x40u16.to_le_bytes());
+        buf[header..header + 4].copy_from_slice(if sig == [0x55, 0xAA] {
+            b"PCIR".as_slice()
+        } else {
+            b"NPDS".as_slice()
+        });
+        buf[header + 4..header + 6].copy_from_slice(&vendor.to_le_bytes());
+        buf[header + 6..header + 8].copy_from_slice(&device.to_le_bytes());
+        buf[header + 0x0A..header + 0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        buf[header + 0x10..header + 0x12].copy_from_slice(&1u16.to_le_bytes());
+        buf[header + 0x14] = image_type;
+        buf[header + 0x15] = if last { 0x80 } else { 0 };
+        let sum = buf[start..start + size - 1]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[start + size - 1] = sum.wrapping_neg();
+    }
+
+    fn vbios_test_chain() -> Vec<u8> {
+        let mut img = Vec::new();
+        vbios_test_push_image(&mut img, [0x55, 0xAA], 0x10DE, 0x2504, 0, false);
+        vbios_test_push_image(&mut img, [0x55, 0xAA], 0, 0, 3, false);
+        vbios_test_push_image(&mut img, [b'V', b'N'], 0x10DE, 0x2500, 0xE0, false);
+        vbios_test_push_image(&mut img, [b'V', b'N'], 0x10DE, 0x2504, 0xE0, true);
+        img
+    }
+
+    #[test]
+    fn vbios_image_cap_ladder_is_descending_and_intermediate() {
+        assert!(VBIOS_IMAGE_CAP_LADDER.len() >= 8);
+        assert_eq!(VBIOS_IMAGE_CAP_LADDER[0], 4 * 1024 * 1024);
+        assert!(VBIOS_IMAGE_CAP_LADDER.contains(&1_024_000));
+        assert!(
+            VBIOS_IMAGE_CAP_LADDER
+                .windows(2)
+                .all(|w| w[0] > w[1] && w[1] > 0),
+            "caps must be strictly descending"
+        );
+        // Intermediate rungs between the old [4 MiB, 1,024,000] pair cover
+        // 1.5/2/2.5/3 MiB driver caps.
+        for mib in [3usize, 2] {
+            assert!(VBIOS_IMAGE_CAP_LADDER.contains(&(mib * 1024 * 1024)));
+        }
+        assert!(VBIOS_IMAGE_CAP_LADDER.contains(&2_048_000));
+    }
+
+    #[test]
+    fn vbios_validation_accepts_complete_nvidia_chain() {
+        let img = vbios_test_chain();
+        let v = validate_vbios_image_bytes(&img, Some((0x10DE, 0x2504))).unwrap();
+        assert_eq!(v.legacy_vendor, 0x10DE);
+        assert_eq!(v.legacy_device, 0x2504);
+        assert_eq!(v.legacy_offset, 0);
+        assert_eq!(v.chain_len, 4);
+        assert_eq!(v.pci_image_count, 2);
+        assert_eq!(v.npds_image_count, 2);
+        assert!(v.checksums_ok);
+        assert!(v.complete);
+        // Without an expected pair the vendor/device identity still validates.
+        assert!(validate_vbios_image_bytes(&img, None).is_ok());
+    }
+
+    #[test]
+    fn vbios_validation_rejects_truncated_corrupt_and_mismatched_images() {
+        let img = vbios_test_chain();
+        // Expected GPU PCI ID mismatch.
+        let err = validate_vbios_image_bytes(&img, Some((0x10DE, 0x2684))).unwrap_err();
+        assert!(err.contains("does not match GPU"), "{err}");
+
+        // Truncation at a 512-byte image boundary: dropping the last NPDS
+        // leaves the chain without a last-image flag.
+        let truncated = img[..img.len() - 512].to_vec();
+        let err = validate_vbios_image_bytes(&truncated, None).unwrap_err();
+        assert!(err.contains("incomplete/truncated"), "{err}");
+
+        // Truncation inside an image trips the declared-length check.
+        let cut = img[..img.len() - 100].to_vec();
+        let err = validate_vbios_image_bytes(&cut, None).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+
+        // Bad additive checksum on a chain image.
+        let mut bad_sum = img.clone();
+        let last = bad_sum.len() - 1;
+        bad_sum[last] = bad_sum[last].wrapping_add(1);
+        let err = validate_vbios_image_bytes(&bad_sum, None).unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+
+        // Identity disagreement on an NPDS image (checksum repaired so the
+        // identity gate is what fires).
+        let mut bad_id = img.clone();
+        let third = 1024 + 0x40; // NPDS data image start 0x400, header +0x40
+        bad_id[third + 6..third + 8].copy_from_slice(&0x2684u16.to_le_bytes());
+        let start = 1024usize;
+        let end = start + 512;
+        bad_id[end - 1] = 0;
+        let sum = bad_id[start..end - 1]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bad_id[end - 1] = sum.wrapping_neg();
+        let err = validate_vbios_image_bytes(&bad_id, None).unwrap_err();
+        assert!(err.contains("disagrees"), "{err}");
+    }
+
+    #[test]
+    fn tgp_watt_range_filters_gb10_min_max_sentinels_and_sets_unbounded() {
+        // GB10 board row: min=0 sentinel, default=140 W, max=5001000 sentinel.
+        let r = tgp_watt_range_from_row(11, 0, 140_000, 5_001_000);
+        assert_eq!(r.policy_index, 11);
+        assert!(r.policy_index_known);
+        assert_eq!(
+            r.policy_index_source,
+            TgpPolicyIndexSource::ScannedPolicyRow
+        );
+        assert_eq!(r.raw_row_offset, None);
+        assert_eq!(r.min_mw, None, "min=0 is a sentinel, never 0.0 W");
+        assert_eq!(r.default_mw, Some(140_000));
+        assert_eq!(r.max_mw, None);
+        assert!(r.unbounded, "absent max after sentinel filter is unbounded");
+        assert!(r.is_unbounded());
+        assert!(r.has_known_policy_index());
+
+        // Fully real row stays bounded.
+        let r = tgp_watt_range_from_row(2, 100_000, 140_000, 160_000);
+        assert_eq!(r.min_mw, Some(100_000));
+        assert_eq!(r.max_mw, Some(160_000));
+        assert!(!r.unbounded);
+
+        // 1001 sentinel markers filter on both ends; max=0 also unbounded.
+        let r = tgp_watt_range_from_row(3, 1_001_000, 140_000, 1_001_000);
+        assert_eq!(r.min_mw, None);
+        assert_eq!(r.max_mw, None);
+        assert!(r.unbounded);
+        let r = tgp_watt_range_from_row(4, 0, 140_000, 0);
+        assert_eq!(r.min_mw, None);
+        assert_eq!(r.max_mw, None);
+        assert!(r.unbounded);
+    }
+
+    #[test]
+    fn tgp_watt_range_unknown_policy_index_and_scan_identity_are_explicit() {
+        // No plausible row but the driver reported an active index: preserve
+        // it instead of replacing it with a legacy hardcoded 2.
+        let r = tgp_watt_range_no_plausible_row(Some(7));
+        assert_eq!(r.policy_index, 7);
+        assert!(r.policy_index_known);
+        assert_eq!(r.policy_index_source, TgpPolicyIndexSource::DriverActive);
+        assert_eq!(r.raw_row_offset, None);
+        assert_eq!((r.min_mw, r.default_mw, r.max_mw), (None, None, None));
+        assert!(r.unbounded);
+        assert!(r.has_known_policy_index());
+
+        // No active index either: clearly unknown, never fabricated as 2.
+        let r = tgp_watt_range_no_plausible_row(None);
+        assert_eq!(r.policy_index, TGP_POLICY_INDEX_UNKNOWN);
+        assert!(!r.policy_index_known);
+        assert_eq!(r.policy_index_source, TgpPolicyIndexSource::Unavailable);
+        assert_eq!(r.raw_row_offset, None);
+        assert_eq!((r.min_mw, r.default_mw, r.max_mw), (None, None, None));
+        assert!(r.unbounded);
+        assert!(!r.has_known_policy_index());
+
+        // Small-stamp pattern scan found values but no policy-table index:
+        // report unknown index + raw row byte offset identity.
+        let r = tgp_watt_range_from_pattern_scan(64, 100_000, 140_000, 160_000);
+        assert_eq!(r.policy_index, TGP_POLICY_INDEX_UNKNOWN);
+        assert!(!r.policy_index_known);
+        assert_eq!(
+            r.policy_index_source,
+            TgpPolicyIndexSource::UnindexedPatternScan
+        );
+        assert_eq!(r.raw_row_offset, Some(64));
+        assert_eq!(r.min_mw, Some(100_000));
+        assert_eq!(r.default_mw, Some(140_000));
+        assert_eq!(r.max_mw, Some(160_000));
+        assert!(!r.unbounded);
+        assert!(!r.has_known_policy_index());
+    }
+
+    #[test]
+    fn vfe_raw_control_rejects_short_or_wrong_header_without_panicking() {
+        use clock::undocumented::vfe_var_control as layout;
+        // 4..11-byte blocks used to panic in read_u32 after the gates;
+        // every non-full-size block is now a clean ArgumentRange error.
+        for len in [0usize, 4, 8, 11, 12, layout::ENTRIES, layout::SIZE - 1] {
+            let mut buf = vec![0u8; len];
+            if len >= 4 {
+                buf[..4].copy_from_slice(&layout::MAGIC.to_le_bytes());
+            }
+            assert!(
+                validate_vfe_var_control_raw_block(&buf).is_err(),
+                "len {len} must be rejected"
+            );
+        }
+        let mut oversized = vec![0u8; layout::SIZE + 1];
+        oversized[..4].copy_from_slice(&layout::MAGIC.to_le_bytes());
+        assert!(validate_vfe_var_control_raw_block(&oversized).is_err());
+
+        let mut buf = vec![0u8; layout::SIZE];
+        assert!(validate_vfe_var_control_raw_block(&buf).is_err());
+        buf[..4].copy_from_slice(&layout::MAGIC.to_le_bytes());
+        let (mask, count) = validate_vfe_var_control_raw_block(&buf).unwrap();
+        assert_eq!((mask, count), (0, 0));
+        buf[layout::MASK..layout::MASK + 4].copy_from_slice(&0x1F00u32.to_le_bytes());
+        buf[layout::COUNT..layout::COUNT + 4].copy_from_slice(&300u32.to_le_bytes());
+        let (mask, count) = validate_vfe_var_control_raw_block(&buf).unwrap();
+        assert_eq!(mask, 0x1F00);
+        assert_eq!(count, layout::MAX_ENTRIES as u32);
+    }
+
+    #[test]
+    fn dnotify_cap_filters_unpopulated_and_unbounded_sentinels() {
+        assert_eq!(clean_dnotify_power_mw(None), None);
+        assert_eq!(clean_dnotify_power_mw(Some(0)), None);
+        assert_eq!(clean_dnotify_power_mw(Some(1_001_000)), None);
+        assert_eq!(clean_dnotify_power_mw(Some(5_001_000)), None);
+        assert_eq!(clean_dnotify_power_mw(Some(55_000)), Some(55_000));
+    }
+
+    #[test]
+    fn private_clk_domains_info_decoder_reads_v1_route_records() {
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let mut buf = vec![0u8; 0x9d8];
+        put(&mut buf, 0, 0x109D8);
+        put(&mut buf, 8, 0x1f);
+        let types = [15u32, 15, 12, 15, 15];
+        let routes = [0u32, 1, 4, 21, 20];
+        for i in 0..5usize {
+            let base = 0x58 + i * 0x4c;
+            put(&mut buf, base, types[i]);
+            put(&mut buf, base + 4, routes[i]);
+        }
+        let decoded = decode_private_clk_domains_info(0x109D8, &buf).unwrap();
+        assert_eq!(decoded.mask, 0x1f);
+        assert_eq!(decoded.records.len(), 5);
+        assert_eq!(
+            decoded
+                .records
+                .iter()
+                .map(|r| r.route_id)
+                .collect::<Vec<_>>(),
+            routes
+        );
+        // Duplicate route IDs violate the routing-table invariant.
+        put(&mut buf, 0x58 + 0x4c + 4, 0);
+        assert!(decode_private_clk_domains_info(0x109D8, &buf).is_none());
+        // Unmodeled higher tier remains honest None.
+        assert!(decode_private_clk_domains_info(0x70700, &buf).is_none());
+    }
+
+    #[test]
+    fn private_clk_domains_tier_buffers_cover_handler_write_extents() {
+        use clock::undocumented::CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS;
+        // Every accepted tier must have an explicit safe geometry.
+        for stamp in CLK_DOMAINS_INFO_PRIVATE_ACCEPTED_STAMPS {
+            let len = clk_domains_info_private_tier_buf_len(stamp)
+                .unwrap_or_else(|| panic!("stamp {stamp:#x} has no buffer geometry"));
+            assert!(len >= (stamp & 0xFFFF) as usize);
+        }
+        // Modeled tiers: handler fills 32 bit-indexed slots; declared low-16
+        // size is exactly base + 32*stride.
+        for (stamp, base, stride) in [
+            (0x109D8u32, 0x58usize, 0x4cusize),
+            (0x21624, 0xa4, 0xac),
+            (0x34128, 0xa8, 0x204),
+            (0x486AC, 0xac, 0x430),
+        ] {
+            let len = clk_domains_info_private_tier_buf_len(stamp).unwrap();
+            assert_eq!(len, (stamp & 0xFFFF) as usize);
+            assert_eq!(len, base + 32 * stride, "tier {stamp:#x}");
+            assert!(base + 31 * stride + 8 <= len, "bit 31 record fits");
+        }
+        // Hidden 0x506AC copy-out: base 0xac + 32 bit-indexed 0x830 records.
+        let copy_out_extent = 0xac + 32 * 0x830usize;
+        assert_eq!(copy_out_extent, 0x106AC);
+        assert!(
+            clk_domains_info_private_tier_buf_len(0x506AC).unwrap() >= copy_out_extent,
+            "0x506AC full-mask copy-out must fit"
+        );
+        // Hidden 0x70700 direct-write path: bit-31 record base + fixed
+        // field max (0x684 + 4 bytes) and the type-0x10 sub-record loop
+        // worst case (68*31 + 396 + 4 bytes).
+        let fixed_extent = 31 * 0x830usize + 0x684 + 4;
+        assert_eq!(fixed_extent, 0x10458);
+        let subrecord_extent = 31 * 0x830usize + 68 * 31 + 396 + 4;
+        assert_eq!(subrecord_extent, 0x1079C);
+        assert!(
+            clk_domains_info_private_tier_buf_len(0x70700).unwrap() >= subrecord_extent,
+            "0x70700 bit-31 direct write must fit"
+        );
+        assert!(CLK_DOMAINS_PRIVATE_HIDDEN_TIER_CAPACITY >= subrecord_extent);
+        assert_eq!(clk_domains_info_private_tier_buf_len(0x12345), None);
+    }
+
+    #[test]
+    fn private_clk_domains_info_decoder_uses_bit_indexed_slots_all_tiers() {
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Sparse mask: bits 0, 2, 4 and 31 present (non-contiguous + top bit).
+        let mask = 0x8000_0015u32;
+        let bits = [0u32, 2, 4, 31];
+        let routes = [0u32, 21, 20, 4];
+        for (stamp, base, stride) in [
+            (0x109D8u32, 0x58usize, 0x4cusize),
+            (0x21624, 0xa4, 0xac),
+            (0x34128, 0xa8, 0x204),
+            (0x486AC, 0xac, 0x430),
+        ] {
+            let len = clk_domains_info_private_tier_buf_len(stamp).unwrap();
+            let mut buf = vec![0u8; len];
+            put(&mut buf, 0, stamp);
+            put(&mut buf, 8, mask);
+            for (slot, &bit) in bits.iter().enumerate() {
+                let off = base + bit as usize * stride;
+                put(&mut buf, off, 15);
+                put(&mut buf, off + 4, routes[slot]);
+            }
+            // Decoy at the old dense-compacted slot for bit 2 would be
+            // base+1*stride; its route duplicates 0 so reading it fails.
+            put(&mut buf, base + stride, 12);
+            put(&mut buf, base + stride + 4, 0);
+            let decoded = decode_private_clk_domains_info(stamp, &buf).unwrap();
+            assert_eq!(decoded.mask, mask, "tier {stamp:#x}");
+            assert_eq!(
+                decoded.records.iter().map(|r| r.bit).collect::<Vec<_>>(),
+                bits,
+                "tier {stamp:#x} must index slots by bit, not dense count"
+            );
+            assert_eq!(
+                decoded
+                    .records
+                    .iter()
+                    .map(|r| r.route_id)
+                    .collect::<Vec<_>>(),
+                routes,
+                "tier {stamp:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn vfp_control_unmodeled_helper_tiers_map_to_no_layout() {
+        use clock::undocumented::clk_vfp_control as cfg;
+        assert_eq!(
+            vfp_control_layout_for_stamp(cfg::MAGIC),
+            Some(VfpControlLayout::Modern)
+        );
+        assert_eq!(
+            vfp_control_layout_for_stamp(cfg::MAGIC_SNAPSHOT),
+            Some(VfpControlLayout::Legacy)
+        );
+        // Accepted-but-unmodeled helper tiers and the explicitly unsupported
+        // 0x16004 stamp must not be decoded with either modeled geometry.
+        for stamp in [0x62040u32, 0xB407C, 0x149484, cfg::MAGIC_LEGACY] {
+            assert_eq!(
+                vfp_control_layout_for_stamp(stamp),
+                None,
+                "stamp {stamp:#x} must be treated as unmodeled"
+            );
+        }
+        // Seeding follows the accepted control layout, not the GetInfo age:
+        // a modern-info driver that falls back to 0x14420 must still seed the
+        // legacy bitmap, and 0x474604 always gets the canonical masks.
+        for legacy_info in [false, true] {
+            assert!(!vfp_control_uses_legacy_seed(cfg::MAGIC, legacy_info));
+            assert!(vfp_control_uses_legacy_seed(
+                cfg::MAGIC_SNAPSHOT,
+                legacy_info
+            ));
+            // Unmodeled helper probe keeps the GetInfo-age hint.
+            assert_eq!(
+                vfp_control_uses_legacy_seed(0x62040, legacy_info),
+                legacy_info
             );
         }
     }

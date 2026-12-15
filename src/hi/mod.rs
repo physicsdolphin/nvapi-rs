@@ -3,9 +3,10 @@ pub use gpu::*;
 
 pub use crate::{
     ClkVfControlPointPrivate, ClkVfControlPrivate, ClkVfDomainClass, ClkVfDomainHint,
-    ClkVfPointPrivate, ClkVfPointsPrivate, ClkVfRawRecord, ClkVfSegmentKind, Error, NvapiError,
-    Result, Status, chipset_info, driver_version, error_message, initialize, interface_version,
-    sys, unload,
+    ClkVfPointPrivate, ClkVfPointsPrivate, ClkVfRawRecord, ClkVfSegmentKind,
+    DriverAndBranchVersionEx, Error, NvapiError, PerfClockControlStatus, PerfVfTablesInfo,
+    PowerConnectorStatus, Result, Status, chipset_info, driver_and_branch_version_ex,
+    driver_version, error_message, initialize, interface_version, sys, unload,
 };
 
 use std::result::Result as StdResult;

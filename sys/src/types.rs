@@ -124,6 +124,7 @@ pub type NvAPI_ShortString = NvString<NVAPI_SHORT_STRING_MAX>;
 pub struct NvString<const N: usize>(pub [c_char; N]);
 
 impl<const N: usize> NvString<N> {
+    #[allow(clippy::unnecessary_cast)] // c_char is u8 on aarch64, i8 on x86_64
     pub fn as_bytes(&self) -> &[u8; N] {
         let ptr = &self.0 as *const [c_char; N] as *const [u8; N];
         unsafe { &*ptr }
