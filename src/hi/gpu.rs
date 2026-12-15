@@ -37,6 +37,27 @@ use crate::{
     VfpInfo,
 };
 
+/// Absence-of-feature classification for the optional private ThermChannel
+/// pair. Its version ladders treat `IncompatibleStructVersion` and
+/// `DataNotFound` as per-stamp rejections and report the last one after
+/// exhausting every tier, so those (alongside the shared `allowable_result`
+/// statuses and unknown-status `ArgumentRange`) mean "this driver/GPU does
+/// not expose ThermChannel", not a transport fault.
+fn thermal_channel_absent(err: &crate::Error) -> bool {
+    match err {
+        crate::Error::Nvapi(e) => matches!(
+            e.status,
+            crate::Status::NotSupported
+                | crate::Status::NoImplementation
+                | crate::Status::NvidiaDeviceNotFound
+                | crate::Status::IncompatibleStructVersion
+                | crate::Status::DataNotFound
+        ),
+        crate::Error::ArgumentRange(_) => true,
+        _ => false,
+    }
+}
+
 pub struct Gpu {
     gpu: PhysicalGpu,
     vfp_info: OnceLock<VfpInfo>,
@@ -447,32 +468,33 @@ impl Gpu {
         // emitted first.
         // Best-effort only for absent-feature results: the private ThermChannel
         // pair is optional (pre-Pascal may not expose GetInfo, some driver
-        // branches reject a stamp with NotSupported/NoImplementation), so
-        // those statuses fall back to `thermal_settings` below with a warning.
-        // Unexpected faults (generic -1, permission/transport errors) still
-        // propagate instead of silently dropping every sensor reading.
-        let therm_info = match allowable_result(self.thermal_channel_info())? {
+        // branches reject all known stamps with NotSupported/NoImplementation/
+        // IncompatibleStructVersion/DataNotFound), so those statuses fall back
+        // to `thermal_settings` below with a warning. Unexpected faults
+        // (generic -1, permission/transport errors) still propagate instead of
+        // silently dropping every sensor reading.
+        let therm_info = match self.thermal_channel_info() {
             Ok(info) => Some(info),
-            Err(e) => {
+            Err(e) if thermal_channel_absent(&e) => {
                 log::warn!(
                     "ThermChannelGetInfo unavailable; falling back to thermal_settings: {e}"
                 );
                 None
             }
+            Err(e) => return Err(e),
         };
         let therm_status = match therm_info.as_ref() {
-            Some(i) if i.channel_mask != 0 => {
-                match allowable_result(self.thermal_channel_status(i.channel_mask))? {
-                    Ok(status) => Some(status),
-                    Err(e) => {
-                        log::warn!(
-                            "ThermChannelGetStatus unavailable for mask {:#x}; falling back to thermal_settings: {e}",
-                            i.channel_mask
-                        );
-                        None
-                    }
+            Some(i) if i.channel_mask != 0 => match self.thermal_channel_status(i.channel_mask) {
+                Ok(status) => Some(status),
+                Err(e) if thermal_channel_absent(&e) => {
+                    log::warn!(
+                        "ThermChannelGetStatus unavailable for mask {:#x}; falling back to thermal_settings: {e}",
+                        i.channel_mask
+                    );
+                    None
                 }
-            }
+                Err(e) => return Err(e),
+            },
             _ => None,
         };
 
@@ -2882,5 +2904,49 @@ impl VfPoint {
 
     pub fn is_editable(&self) -> bool {
         self.point_type == VfPointType::Prog
+    }
+}
+
+#[cfg(test)]
+mod thermal_fallback_tests {
+    use super::thermal_channel_absent;
+    use crate::{Error, NvapiError, Status, sys};
+
+    fn therm(status: Status) -> Error {
+        Error::Nvapi(NvapiError::new(
+            sys::Api::NvAPI_GPU_ThermChannelGetInfo,
+            status,
+        ))
+    }
+
+    #[test]
+    fn thermal_channel_absence_covers_ladder_exhaustion_and_shared_statuses() {
+        for status in [
+            Status::NotSupported,
+            Status::NoImplementation,
+            Status::NvidiaDeviceNotFound,
+            Status::IncompatibleStructVersion,
+            Status::DataNotFound,
+        ] {
+            assert!(
+                thermal_channel_absent(&therm(status)),
+                "{status:?} should fall back to thermal_settings"
+            );
+        }
+        assert!(thermal_channel_absent(&Error::ArgumentRange(
+            Default::default()
+        )));
+
+        // Real transport/permission/argument faults must still propagate.
+        for status in [
+            Status::Error,
+            Status::InvalidArgument,
+            Status::InvalidHandle,
+        ] {
+            assert!(
+                !thermal_channel_absent(&therm(status)),
+                "{status:?} should propagate"
+            );
+        }
     }
 }
