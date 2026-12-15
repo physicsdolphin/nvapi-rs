@@ -162,22 +162,252 @@ nvapi! {
     pub unsafe fn NvAPI_RestartDisplayDriver() -> NvAPI_Status;
 }
 
+/// V1 stamp accepted by both `NvAPI_SYS_GetPhysicalGPUs` and
+/// `NvAPI_SYS_GetLogicalGPUs` (`version = 1`, size `0x820` = 2080 B).
+pub const NV_SYS_PHYSICAL_GPUS_V1_STAMP: u32 = 0x0001_0820;
+/// Shared V1 stamp for the logical-GPU enumeration buffer.
+pub const NV_SYS_LOGICAL_GPUS_V1_STAMP: u32 = 0x0001_0820;
+
+nvstruct! {
+    /// One 0x20-byte entry in [`NV_SYS_PHYSICAL_GPUS_V1`].
+    ///
+    /// 621.40 helper `0x180376600` reads the handle qword at buffer +0x08
+    /// (entry +0x00) and state/status dword at buffer +0x10 (entry +0x08);
+    /// the remaining 0x14 bytes are not decoded.
+    pub struct NV_SYS_PHYSICAL_GPU_ENTRY {
+        pub hPhysicalGpu: NvPhysicalGpuHandle,
+        pub state: u32,
+        pub payload: Array<[u8; 0x14]>,
+    }
+}
+
+nvstruct! {
+    /// 0x820-byte versioned buffer consumed by `NvAPI_SYS_GetPhysicalGPUs`
+    /// (621.40 handler `0x180382180` / helper `0x180376600`).
+    ///
+    /// Layout: version at +0x00, up to `NVAPI_MAX_PHYSICAL_GPUS` (0x40)
+    /// entries of stride 0x20 starting at +0x08, and the returned count at
+    /// +0x808. The +0x04 gap and trailing +0x80C..+0x820 bytes are opaque.
+    pub struct NV_SYS_PHYSICAL_GPUS_V1 {
+        pub version: NvVersion,
+        pub header_padding: Array<[u8; 4]>,
+        pub entries: [NV_SYS_PHYSICAL_GPU_ENTRY; NVAPI_MAX_PHYSICAL_GPUS],
+        pub gpuCount: u32,
+        pub tail_padding: Array<[u8; 0x14]>,
+    }
+}
+
+nvstruct! {
+    /// One 0x20-byte entry in [`NV_SYS_LOGICAL_GPUS_V1`].
+    ///
+    /// 621.40 helper `0x1803762E0` reads the handle qword at buffer +0x08
+    /// (entry +0x00) and state dword at buffer +0x10 (entry +0x08); the
+    /// remaining 0x14 bytes are not decoded.
+    pub struct NV_SYS_LOGICAL_GPU_ENTRY {
+        pub hLogicalGpu: handles::NvLogicalGpuHandle,
+        pub state: u32,
+        pub payload: Array<[u8; 0x14]>,
+    }
+}
+
+nvstruct! {
+    /// 0x820-byte versioned buffer consumed by `NvAPI_SYS_GetLogicalGPUs`
+    /// (621.40 handler `0x180381050` / helper `0x1803762E0`).
+    ///
+    /// Layout: version at +0x00, up to `NVAPI_MAX_LOGICAL_GPUS` (0x40)
+    /// entries of stride 0x20 starting at +0x08, and the returned count at
+    /// +0x808. The +0x04 gap and trailing +0x80C..+0x820 bytes are opaque.
+    pub struct NV_SYS_LOGICAL_GPUS_V1 {
+        pub version: NvVersion,
+        pub header_padding: Array<[u8; 4]>,
+        pub entries: [NV_SYS_LOGICAL_GPU_ENTRY; NVAPI_MAX_LOGICAL_GPUS],
+        pub gpuCount: u32,
+        pub tail_padding: Array<[u8; 0x14]>,
+    }
+}
+
+nvversion! { @=NV_SYS_PHYSICAL_GPUS NV_SYS_PHYSICAL_GPUS_V1(1) = 0x820 }
+nvversion! { @=NV_SYS_LOGICAL_GPUS NV_SYS_LOGICAL_GPUS_V1(1) = 0x820 }
+
 nvapi! {
-    pub type SYS_GetPhysicalGPUsFn = extern "C" fn(nvGPUHandle: *mut [NvPhysicalGpuHandle; NVAPI_MAX_PHYSICAL_GPUS], pGpuCount: *mut u32) -> NvAPI_Status;
+    pub type SYS_GetPhysicalGPUsFn = extern "C" fn(pGpus: *mut NV_SYS_PHYSICAL_GPUS) -> NvAPI_Status;
 
     /// Undocumented (ID 0xD3B24D2D). Legacy-driver sibling of
-    /// [`NvAPI_EnumPhysicalGPUs`] with the same signature — the GPU Caps
-    /// Viewer ref tool plugin uses this pair as
-    /// its pre-R530 enumeration path when EnumPhysicalGPUs/
+    /// [`NvAPI_EnumPhysicalGPUs`] — the GPU Caps Viewer ref tool plugin uses
+    /// this pair as its pre-R530 enumeration path when EnumPhysicalGPUs/
     /// EnumTCCPhysicalGPUs fail. Bound for old-driver compatibility probing.
+    ///
+    /// # ABI CORRECTION / VERSION GATE (Windows 621.40 handler `0x180382180`)
+    ///
+    /// The wrapper previously declared a two-argument array+count ABI
+    /// (`*mut [NvPhysicalGpuHandle; 64], *mut u32`). Static disassembly of the
+    /// 621.40 handler and helper `0x180376600` proves `rdx` (the old count
+    /// pointer) is never read: the handler consumes ONE 0x820-byte versioned
+    /// buffer in `rcx` whose stamp at +0x00 must be `0x10820`
+    /// ([`NV_SYS_PHYSICAL_GPUS_V1_STAMP`]); the returned count is written to
+    /// +0x808 and up to 0x40 entries of stride 0x20 start at +0x08 (handle
+    /// qword at +0x08, state dword at +0x10, entry status 4). Any other stamp
+    /// returns `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. The wrapper now takes
+    /// that single [`NV_SYS_PHYSICAL_GPUS`] buffer pointer.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized and
+    /// `pGpus` points to a valid zeroed versioned buffer; no safe write
+    /// contract is provided.
     pub unsafe fn NvAPI_SYS_GetPhysicalGPUs;
 }
 
 nvapi! {
-    pub type SYS_GetLogicalGPUsFn = extern "C" fn(nvLogicalGPUHandle: *mut [crate::handles::NvLogicalGpuHandle; NVAPI_MAX_LOGICAL_GPUS], pGpuCount: *mut u32) -> NvAPI_Status;
+    pub type SYS_GetLogicalGPUsFn = extern "C" fn(pGpus: *mut NV_SYS_LOGICAL_GPUS) -> NvAPI_Status;
 
     /// Undocumented (ID 0xCCFFFC10) — logical-GPU counterpart of
     /// [`NvAPI_SYS_GetPhysicalGPUs`] (same legacy-driver fallback path used
     /// by the ref tool plugin).
+    ///
+    /// # ABI CORRECTION / VERSION GATE (Windows 621.40 handler `0x180381050`)
+    ///
+    /// The handler ignores `rdx` (the old `pGpuCount` argument) and consumes
+    /// ONE 0x820-byte versioned buffer in `rcx` (helper `0x1803762E0`): stamp
+    /// `0x10820` at +0x00 ([`NV_SYS_LOGICAL_GPUS_V1_STAMP`]), count written
+    /// at +0x808, and up to 0x40 entries of stride 0x20 starting at +0x08
+    /// (handle qword at +0x08, state dword at +0x10). Any other stamp returns
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. The wrapper now takes that
+    /// single [`NV_SYS_LOGICAL_GPUS`] buffer pointer.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized and
+    /// `pGpus` points to a valid zeroed versioned buffer; no safe write
+    /// contract is provided.
     pub unsafe fn NvAPI_SYS_GetLogicalGPUs;
+}
+
+/// V1 stamp for [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1`] (`version=1, size=0x84`).
+pub const NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP: u32 = 0x0001_0084;
+
+/// `NvAPI_SYS_GetDriverAndBranchVersionEx` V1 output struct (132 bytes).
+///
+/// Verified against the Linux 620.73.04 shim handler `0x7db00`: the stamp
+/// must equal [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP`]; the handler
+/// writes a 64-byte `NvAPI_ShortString` at +0x04 and another at +0x44.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1 {
+    /// Must be [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP`] (`0x0001_0084`).
+    pub version: NvVersion,
+    /// Driver version string (live 620.73.04: `620.73.04`).
+    pub driver_version: NvAPI_ShortString,
+    /// Driver build branch string (live 620.73.04: `r621_20`).
+    pub build_branch: NvAPI_ShortString,
+}
+
+impl Default for NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP),
+            driver_version: NvAPI_ShortString::default(),
+            build_branch: NvAPI_ShortString::default(),
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1>() == 0x84);
+
+nvapi! {
+    pub type SYS_GetDriverAndBranchVersionExFn = extern "C" fn(pVersion: *mut NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_SYS_GetDriverAndBranchVersionEx` (ID `0xbf75a81e`; family `SYS_`).
+    ///
+    /// Audit matrix: handler_va `0x7db00`; accepted_stamps `unknown (Linux-only)`; rm_cmd `handler 0x7db00`.
+    /// Matrix note: Linux-only; unwrapped; 610 doc handler 0x88C00
+    ///
+    /// ABI (Linux-only; 620.73.04 shim handler `0x7db00`; 610 doc `0x88c00`):
+    /// single pointer to a V1 struct whose stamp must be `0x0001_0084` (132 B).
+    /// The handler writes `driver_version` (64-byte NvAPI_ShortString) at +0x04
+    /// and `build_branch` at +0x44; static 620.73.04 values are `620.73.04` and
+    /// `r621_20`. Returns `NVAPI_INVALID_POINTER (-14)` for a NULL pointer and
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)` for any other stamp.
+    /// Safe read-only helper: `nvapi::driver_and_branch_version_ex`.
+    /// Resolves on Linux 620.73.04; absent from Windows tables (QI NULL).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
+    /// for the handler's expected versioned struct, and the handler accepts the
+    /// supplied stamp/layout. No safe write contract is provided.
+    pub unsafe fn NvAPI_SYS_GetDriverAndBranchVersionEx;
+}
+
+#[cfg(test)]
+mod sys_version_ex_layout_tests {
+    use super::*;
+
+    #[test]
+    fn sys_version_ex_layout_pins_132_bytes_and_stamp() {
+        assert_eq!(
+            core::mem::size_of::<NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1>(),
+            0x84
+        );
+        assert_eq!(NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP, 0x0001_0084);
+        let s = NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1::default();
+        assert_eq!(s.version.data, 0x0001_0084);
+    }
+}
+
+#[cfg(test)]
+mod gpu_enumeration_buffer_tests {
+    use super::*;
+    use crate::handles::NvLogicalGpuHandle;
+    use crate::nvapi::StructVersion;
+    use crate::status::NvAPI_Status;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn physical_gpu_buffer_matches_0x820_abi() {
+        assert_eq!(size_of::<NV_SYS_PHYSICAL_GPU_ENTRY>(), 0x20);
+        assert_eq!(offset_of!(NV_SYS_PHYSICAL_GPU_ENTRY, hPhysicalGpu), 0);
+        assert_eq!(offset_of!(NV_SYS_PHYSICAL_GPU_ENTRY, state), 0x08);
+
+        assert_eq!(size_of::<NV_SYS_PHYSICAL_GPUS_V1>(), 0x820);
+        assert_eq!(offset_of!(NV_SYS_PHYSICAL_GPUS_V1, version), 0x00);
+        assert_eq!(offset_of!(NV_SYS_PHYSICAL_GPUS_V1, entries), 0x08);
+        assert_eq!(offset_of!(NV_SYS_PHYSICAL_GPUS_V1, gpuCount), 0x808);
+        assert_eq!(size_of::<NV_SYS_PHYSICAL_GPUS>(), 0x820);
+
+        assert_eq!(NV_SYS_PHYSICAL_GPUS_V1_STAMP, 0x0001_0820);
+        assert_eq!(
+            <NV_SYS_PHYSICAL_GPUS_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0820
+        );
+        assert_eq!(NV_SYS_PHYSICAL_GPUS::default().version.data, 0x0001_0820);
+    }
+
+    #[test]
+    fn logical_gpu_buffer_matches_0x820_abi() {
+        assert_eq!(size_of::<NV_SYS_LOGICAL_GPU_ENTRY>(), 0x20);
+        assert_eq!(offset_of!(NV_SYS_LOGICAL_GPU_ENTRY, hLogicalGpu), 0);
+        assert_eq!(offset_of!(NV_SYS_LOGICAL_GPU_ENTRY, state), 0x08);
+
+        assert_eq!(size_of::<NV_SYS_LOGICAL_GPUS_V1>(), 0x820);
+        assert_eq!(offset_of!(NV_SYS_LOGICAL_GPUS_V1, version), 0x00);
+        assert_eq!(offset_of!(NV_SYS_LOGICAL_GPUS_V1, entries), 0x08);
+        assert_eq!(offset_of!(NV_SYS_LOGICAL_GPUS_V1, gpuCount), 0x808);
+        assert_eq!(size_of::<NV_SYS_LOGICAL_GPUS>(), 0x820);
+
+        assert_eq!(NV_SYS_LOGICAL_GPUS_V1_STAMP, 0x0001_0820);
+        assert_eq!(
+            <NV_SYS_LOGICAL_GPUS_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0820
+        );
+        assert_eq!(NV_SYS_LOGICAL_GPUS::default().version.data, 0x0001_0820);
+    }
+
+    #[test]
+    fn single_buffer_abi_signatures_compile() {
+        extern "C" fn physical_sig(_p: *mut NV_SYS_PHYSICAL_GPUS) -> NvAPI_Status {
+            0
+        }
+        extern "C" fn logical_sig(_p: *mut NV_SYS_LOGICAL_GPUS) -> NvAPI_Status {
+            0
+        }
+        let _: SYS_GetPhysicalGPUsFn = physical_sig;
+        let _: SYS_GetLogicalGPUsFn = logical_sig;
+        let _ = NvLogicalGpuHandle::default();
+    }
 }

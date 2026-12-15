@@ -1,3 +1,5 @@
+use crate::prelude_::*;
+
 /// Undocumented API
 pub mod undocumented {
     use crate::prelude_::*;
@@ -3266,5 +3268,352 @@ pub mod undocumented {
                 None
             );
         }
+    }
+}
+
+/// `NvAPI_GPU_VoltVoltPoliciesGetInfo` V1 stamp (version 1, size 0x114C).
+pub const NV_GPU_VOLT_POLICIES_INFO_V1_STAMP: u32 = 0x0001_114C;
+/// `NvAPI_GPU_VoltVoltPoliciesGetInfo` V1 buffer size.
+pub const NV_GPU_VOLT_POLICIES_INFO_V1_SIZE: usize = 0x114C;
+
+/// One policy descriptor entry in [`NV_GPU_VOLT_POLICIES_INFO_V1`]
+/// (0x88 = 136 bytes: encoded type + 132-byte opaque payload).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_INFO_V1_ENTRY {
+    pub type_code: u32,
+    pub payload: [u8; 132],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_INFO_V1_ENTRY {
+    fn default() -> Self {
+        Self {
+            type_code: 0,
+            payload: [0; 132],
+        }
+    }
+}
+
+/// `NvAPI_GPU_VoltVoltPoliciesGetInfo` V1 wire struct (0x114C bytes).
+/// Caller must zero the whole buffer and pre-fill `version` with
+/// [`NV_GPU_VOLT_POLICIES_INFO_V1_STAMP`]; `mask` is OR-accumulated by the
+/// handler, so a non-zero seed is not allowed.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_INFO_V1 {
+    pub version: u32,
+    pub mask: u32,
+    pub selected_index: u8,
+    pub _pad: [u8; 67],
+    pub entries: [NV_GPU_VOLT_POLICIES_INFO_V1_ENTRY; 32],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_VOLT_POLICIES_INFO_V1_STAMP,
+            mask: 0,
+            selected_index: 0,
+            _pad: [0; 67],
+            entries: [NV_GPU_VOLT_POLICIES_INFO_V1_ENTRY::default(); 32],
+        }
+    }
+}
+
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V1 stamp (version 1, size 0x1248).
+pub const NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP: u32 = 0x0001_1248;
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V1 buffer size.
+pub const NV_GPU_VOLT_POLICIES_STATUS_V1_SIZE: usize = 0x1248;
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V2 stamp (version 2, size 0x1B48).
+pub const NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP: u32 = 0x0002_1B48;
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V2 buffer size.
+pub const NV_GPU_VOLT_POLICIES_STATUS_V2_SIZE: usize = 0x1B48;
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V3 stamp (version 3, size 0x5248).
+pub const NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP: u32 = 0x0003_5248;
+/// `NvAPI_GPU_VoltVoltPoliciesGetStatus` V3 buffer size.
+pub const NV_GPU_VOLT_POLICIES_STATUS_V3_SIZE: usize = 0x5248;
+
+/// Shared 72-byte header for the `VoltVoltPoliciesGetStatus` wire layouts.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_HEADER {
+    pub version: u32,
+    /// Caller input filter mask (seed); the handler does not update it.
+    pub mask: u32,
+    pub _pad: [u8; 64],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_HEADER {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            mask: 0,
+            _pad: [0; 64],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V1 entry (stride 0x90 = 144 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V1_ENTRY {
+    pub type_code: u32,
+    pub payload: [u8; 0x8C],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V1_ENTRY {
+    fn default() -> Self {
+        Self {
+            type_code: 0,
+            payload: [0; 0x8C],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V2 entry (stride 0xD8 = 216 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V2_ENTRY {
+    pub type_code: u32,
+    pub payload: [u8; 0xD4],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V2_ENTRY {
+    fn default() -> Self {
+        Self {
+            type_code: 0,
+            payload: [0; 0xD4],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V3 entry (stride 0x290 = 656 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V3_ENTRY {
+    pub type_code: u32,
+    pub a: u32,
+    pub b: u32,
+    pub payload: [u8; 0x284],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V3_ENTRY {
+    fn default() -> Self {
+        Self {
+            type_code: 0,
+            a: 0,
+            b: 0,
+            payload: [0; 0x284],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V1 wire struct (0x1248 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V1 {
+    pub header: NV_GPU_VOLT_POLICIES_STATUS_HEADER,
+    pub entries: [NV_GPU_VOLT_POLICIES_STATUS_V1_ENTRY; 32],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V1 {
+    fn default() -> Self {
+        Self {
+            header: NV_GPU_VOLT_POLICIES_STATUS_HEADER {
+                version: NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP,
+                ..Default::default()
+            },
+            entries: [NV_GPU_VOLT_POLICIES_STATUS_V1_ENTRY::default(); 32],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V2 wire struct (0x1B48 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V2 {
+    pub header: NV_GPU_VOLT_POLICIES_STATUS_HEADER,
+    pub entries: [NV_GPU_VOLT_POLICIES_STATUS_V2_ENTRY; 32],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V2 {
+    fn default() -> Self {
+        Self {
+            header: NV_GPU_VOLT_POLICIES_STATUS_HEADER {
+                version: NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP,
+                ..Default::default()
+            },
+            entries: [NV_GPU_VOLT_POLICIES_STATUS_V2_ENTRY::default(); 32],
+        }
+    }
+}
+
+/// `VoltVoltPoliciesGetStatus` V3 wire struct (0x5248 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VOLT_POLICIES_STATUS_V3 {
+    pub header: NV_GPU_VOLT_POLICIES_STATUS_HEADER,
+    pub entries: [NV_GPU_VOLT_POLICIES_STATUS_V3_ENTRY; 32],
+}
+
+impl Default for NV_GPU_VOLT_POLICIES_STATUS_V3 {
+    fn default() -> Self {
+        Self {
+            header: NV_GPU_VOLT_POLICIES_STATUS_HEADER {
+                version: NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
+                ..Default::default()
+            },
+            entries: [NV_GPU_VOLT_POLICIES_STATUS_V3_ENTRY::default(); 32],
+        }
+    }
+}
+
+nvapi! {
+    pub type GPU_GetPowerConnectorStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pOut0: *mut u32, pOut1: *mut u32, pOut2: *mut u32) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPowerConnectorStatus` (ID `0xbf739fff`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x54a60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    ///
+    /// ABI (620.73.04 shim handler `0x54a60`): `(hPhysicalGpu, pOut0, pOut1, pOut2)`.
+    /// Each output pointer is optional (NULL skipped); no version stamp gate.
+    /// Live GB10 status 0 returned zeros for all three outputs (including single-
+    /// pointer calls); semantics are undecoded.
+    /// Safe read-only helper: `nvapi::PhysicalGpu::power_connector_status`
+    /// (`nvapi::hi::Gpu::power_connector_status`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
+    /// for the handler's expected versioned struct, and the handler accepts the
+    /// supplied stamp/layout. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPowerConnectorStatus;
+}
+
+nvapi! {
+    pub type GPU_VoltVoltPoliciesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_VOLT_POLICIES_INFO_V1) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesGetInfo` (ID `0xd57b3b`; family `Volt`).
+    ///
+    /// 621.40 QI handler `0x1801D2490` requires exact caller stamp `0x1114C`
+    /// at offset 0 (V1, 4428 B; mismatch returns `-9`); rm_cmd
+    /// `0x07000191 -> RM 0x2080B209`.
+    /// Live/RE protocol: 09-gap-fill-1 §4.1 live GB10 status 0.
+    ///
+    /// Typed ABI: `(hPhysicalGpu, pParams: *mut NV_GPU_VOLT_POLICIES_INFO_V1)`,
+    /// stamp `0x1114C` (4428 B): version + mask + selected_index + 32 entries
+    /// (stride `0x88`). The handler OR-accumulates `mask` and writes only
+    /// response-mask entries, leaving other bytes untouched; zero the entire
+    /// buffer and pre-fill the stamp. Read-only GET (single RM control).
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::volt_policies_info`
+    /// (`nvapi::hi::Gpu::volt_policies_info`). SetControl sibling remains
+    /// raw-only and deferred.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// `NV_GPU_VOLT_POLICIES_INFO_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesGetInfo;
+}
+
+nvapi! {
+    pub type GPU_VoltVoltPoliciesGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_VOLT_POLICIES_STATUS_HEADER) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesGetStatus` (ID `0x8d877b8f`; family `Volt`).
+    ///
+    /// 621.40 QI handler `0x1801D2A40` accepts the exact stamp ladder V1
+    /// `0x11248` (4680 B), V2 `0x21B48` (6984 B), V3 `0x35248` (21064 B) at
+    /// offset 0 (else `-9`); rm_cmd `0x07000191 -> RM 0x2080B210`.
+    /// Live/RE protocol: 09-gap-fill-1 §4.1 live GB10 requires mask seed 1
+    /// (`0x35248`). Windows 621.40 verifies all three layout stamps.
+    ///
+    /// Typed ABI: `(hPhysicalGpu, pParams: *mut NV_GPU_VOLT_POLICIES_STATUS_HEADER)`
+    /// — the shared 72-byte header at +0 of the existing typed tier structs
+    /// `NV_GPU_VOLT_POLICIES_STATUS_V1` / `_V2` / `_V3` (callers pass a pointer
+    /// to the chosen tier, normally after zeroing and pre-filling stamp + mask).
+    /// Header `+0x04` is an input filter mask (seed; typically from
+    /// GetInfo.mask); it is not updated. The V3 direct path uses the caller
+    /// buffer without clearing it and may partially fill entries on per-entry
+    /// errors (`-5` invalid raw type, `-174` array count overflow). V1/V2
+    /// down-convert from an internal V3 buffer over the requested mask, so
+    /// requested-but-absent bits appear as zero/type-0 entries and raw 7/8
+    /// arrays are dropped. Zero the entire buffer and pre-fill stamp + mask.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::volt_policies_status`
+    /// (`nvapi::hi::Gpu::volt_policies_status`). SetControl sibling remains
+    /// raw-only and deferred.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// `NV_GPU_VOLT_POLICIES_STATUS_V1` / `_V2` / `_V3`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesGetStatus;
+}
+
+// Compile-time layout pins for the Volt policy wire structs.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_INFO_V1_ENTRY>() == 0x88);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_INFO_V1>() == 0x114C);
+    assert!(offset_of!(NV_GPU_VOLT_POLICIES_INFO_V1, mask) == 0x04);
+    assert!(offset_of!(NV_GPU_VOLT_POLICIES_INFO_V1, selected_index) == 0x08);
+    assert!(offset_of!(NV_GPU_VOLT_POLICIES_INFO_V1, entries) == 0x4C);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_HEADER>() == 0x48);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V1_ENTRY>() == 0x90);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V2_ENTRY>() == 0xD8);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V3_ENTRY>() == 0x290);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V1>() == 0x1248);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V2>() == 0x1B48);
+    assert!(size_of::<NV_GPU_VOLT_POLICIES_STATUS_V3>() == 0x5248);
+    assert!(offset_of!(NV_GPU_VOLT_POLICIES_STATUS_V3, entries) == 0x48);
+};
+
+#[cfg(test)]
+mod volt_policies_wire_tests {
+    use super::*;
+
+    #[test]
+    fn volt_policies_wire_defaults_pin_exact_stamps() {
+        assert_eq!(
+            NV_GPU_VOLT_POLICIES_INFO_V1::default().version,
+            NV_GPU_VOLT_POLICIES_INFO_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VOLT_POLICIES_STATUS_V1::default().header.version,
+            NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VOLT_POLICIES_STATUS_V2::default().header.version,
+            NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VOLT_POLICIES_STATUS_V3::default().header.version,
+            NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP
+        );
+    }
+
+    #[test]
+    fn volt_policies_wrapper_signatures_are_typed() {
+        extern "C" fn info_dummy(
+            _h: NvPhysicalGpuHandle,
+            _p: *mut NV_GPU_VOLT_POLICIES_INFO_V1,
+        ) -> NvAPI_Status {
+            0
+        }
+        extern "C" fn status_dummy(
+            _h: NvPhysicalGpuHandle,
+            _p: *mut NV_GPU_VOLT_POLICIES_STATUS_HEADER,
+        ) -> NvAPI_Status {
+            0
+        }
+        let info: GPU_VoltVoltPoliciesGetInfoFn = info_dummy;
+        let status: GPU_VoltVoltPoliciesGetStatusFn = status_dummy;
+        let _: extern "C" fn(
+            NvPhysicalGpuHandle,
+            *mut NV_GPU_VOLT_POLICIES_INFO_V1,
+        ) -> NvAPI_Status = info;
+        let _: extern "C" fn(
+            NvPhysicalGpuHandle,
+            *mut NV_GPU_VOLT_POLICIES_STATUS_HEADER,
+        ) -> NvAPI_Status = status;
     }
 }

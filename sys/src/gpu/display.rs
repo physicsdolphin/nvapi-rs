@@ -78,7 +78,18 @@ nvstruct! {
     }
 }
 
+/// Accepted V1 stamp (`version = 1`, `size = 0x10`).
+pub const NV_GPU_DISPLAYIDS_V1_STAMP: u32 = 0x0001_0010;
+/// Accepted/default V3 stamp (`version = 3`, `size = 0x10`).
+pub const NV_GPU_DISPLAYIDS_V3_STAMP: u32 = 0x0003_0010;
+/// Accepted V999 compatibility stamp (`version = 0x3E7`, `size = 0x10`).
+///
+/// The 621.40 handlers accept this compatibility stamp identically to V1/V3
+/// with the same 16-byte layout (no layout branch on stamp).
+pub const NV_GPU_DISPLAYIDS_V999_STAMP: u32 = 0x03E7_0010;
+
 nvversion! { NV_GPU_DISPLAYIDS(1) }
+nvversion! { NV_GPU_DISPLAYIDS(999) }
 nvversion! { @NV_GPU_DISPLAYIDS(3) }
 
 nvapi! {
@@ -103,6 +114,15 @@ nvapi! {
     /// - `NVAPI_OK`: *pDisplayIds contains a set of GPU-output identifiers
     /// - `NVAPI_NVIDIA_DEVICE_NOT_FOUND`: no NVIDIA GPU driving a display was found
     /// - `NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE`: hPhysicalGpu was not a physical GPU handle
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x180190BE0`)
+    ///
+    /// The handler accepts `pDisplayIds->version` in `{0x10010, 0x30010,
+    /// 0x3E70010}` — V1 ([`NV_GPU_DISPLAYIDS_V1_STAMP`]), default V3
+    /// ([`NV_GPU_DISPLAYIDS_V3_STAMP`]) and the V999 compatibility stamp
+    /// ([`NV_GPU_DISPLAYIDS_V999_STAMP`]). All three share the same 16-byte
+    /// [`NV_GPU_DISPLAYIDS`] layout; any other stamp returns
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
     pub unsafe fn NvAPI_GPU_GetConnectedDisplayIds;
 }
 
@@ -115,6 +135,15 @@ nvapi! {
     /// # Returns
     ///
     /// - `NVAPI_INSUFFICIENT_BUFFER`: When the input buffer(pDisplayIds) is less than the actual number of display IDs
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x18018B360`)
+    ///
+    /// The handler accepts `pDisplayIds->version` in `{0x10010, 0x30010,
+    /// 0x3E70010}` — V1 ([`NV_GPU_DISPLAYIDS_V1_STAMP`]), default V3
+    /// ([`NV_GPU_DISPLAYIDS_V3_STAMP`]) and the V999 compatibility stamp
+    /// ([`NV_GPU_DISPLAYIDS_V999_STAMP`]). All three share the same 16-byte
+    /// [`NV_GPU_DISPLAYIDS`] layout; any other stamp returns
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
     pub unsafe fn NvAPI_GPU_GetAllDisplayIds;
 }
 
@@ -159,4 +188,43 @@ nvapi! {
 
     /// Sets the EDID data for the specified GPU handle and display output ID.
     pub unsafe fn NvAPI_GPU_SetEDID;
+}
+
+#[cfg(test)]
+mod displayids_stamp_tests {
+    use super::*;
+    use crate::nvapi::StructVersion;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn displayids_layout_is_unchanged_16_bytes() {
+        assert_eq!(size_of::<NV_GPU_DISPLAYIDS>(), 0x10);
+        assert_eq!(offset_of!(NV_GPU_DISPLAYIDS, version), 0x00);
+        assert_eq!(offset_of!(NV_GPU_DISPLAYIDS, connectorType), 0x04);
+        assert_eq!(offset_of!(NV_GPU_DISPLAYIDS, displayId), 0x08);
+        assert_eq!(offset_of!(NV_GPU_DISPLAYIDS, flags), 0x0C);
+    }
+
+    #[test]
+    fn displayids_accepts_v1_v3_and_v999_stamps() {
+        assert_eq!(NV_GPU_DISPLAYIDS_V1_STAMP, 0x0001_0010);
+        assert_eq!(NV_GPU_DISPLAYIDS_V3_STAMP, 0x0003_0010);
+        assert_eq!(NV_GPU_DISPLAYIDS_V999_STAMP, 0x03E7_0010);
+
+        assert_eq!(
+            <NV_GPU_DISPLAYIDS as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0010
+        );
+        assert_eq!(
+            <NV_GPU_DISPLAYIDS as StructVersion<3>>::NVAPI_VERSION.data,
+            0x0003_0010
+        );
+        assert_eq!(
+            <NV_GPU_DISPLAYIDS as StructVersion<999>>::NVAPI_VERSION.data,
+            0x03E7_0010
+        );
+
+        // Default stays on the preferred V3 stamp, not the compatibility tier.
+        assert_eq!(NV_GPU_DISPLAYIDS::default().version.data, 0x0003_0010);
+    }
 }

@@ -4,9 +4,13 @@ pub use gpu::*;
 pub use crate::{
     ClkVfControlPointPrivate, ClkVfControlPrivate, ClkVfDomainClass, ClkVfDomainHint,
     ClkVfPointPrivate, ClkVfPointsPrivate, ClkVfRawRecord, ClkVfSegmentKind,
-    DriverAndBranchVersionEx, Error, NvapiError, PerfClockControlStatus, PerfVfTablesInfo,
-    PowerConnectorStatus, Result, Status, chipset_info, driver_and_branch_version_ex,
-    driver_version, error_message, initialize, interface_version, sys, unload,
+    DriverAndBranchVersionEx, Error, NvapiError, PcieInfo, PcieLinkRecord, PcieLinkSwitchErrorInfo,
+    PcieLtrInfo, PcieTrailer, PerfClockControlStatus, PerfVfTablesInfo, PowerConnectorStatus,
+    Result, Status, VbiosOemInfo, VbiosSecurityInfo, VbiosSecurityInfoEx, VbiosSecurityInfoV2,
+    VbiosSecurityInfoV3, VoltPoliciesInfo, VoltPoliciesInfoEntry, VoltPoliciesSelected,
+    VoltPoliciesStatus, VoltPoliciesStatusEntry, VoltPolicyItem, chipset_info,
+    driver_and_branch_version_ex, driver_version, error_message, initialize, interface_version,
+    sys, unload,
 };
 
 use std::result::Result as StdResult;

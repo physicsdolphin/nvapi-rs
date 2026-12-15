@@ -76,14 +76,83 @@ impl NV_GSYNC_CAPABILITIES_V3 {
     }
 }
 
-nvversion! { NV_GSYNC_CAPABILITIES_V1(1) }
-nvversion! { NV_GSYNC_CAPABILITIES_V2(2) }
-nvversion! { @=NV_GSYNC_CAPABILITIES NV_GSYNC_CAPABILITIES_V3(3) }
+/// Legacy low-16 wildcard V1 stamp (`0x10` layout, 16 B). The 621.40
+/// handlers accept any high-16 version for this low-16 tier; this is the
+/// crate's canonical legacy V1 stamp (`0x10010`).
+pub const NV_GSYNC_CAPABILITIES_V1_STAMP: u32 = 0x0001_0010;
+/// Legacy low-16 wildcard V2 stamp (`0x14` layout, 20 B).
+pub const NV_GSYNC_CAPABILITIES_V2_STAMP: u32 = 0x0002_0014;
+/// Legacy low-16 wildcard V3 stamp (`0x1C` layout, 28 B).
+pub const NV_GSYNC_CAPABILITIES_V3_STAMP: u32 = 0x0003_001C;
+/// Exact native V1 stamp (`version = 1`, size `0x24` = 36 B).
+pub const NV_GSYNC_CAPABILITIES_NATIVE_V1_STAMP: u32 = 0x0001_0024;
+/// Exact native V2 stamp (`version = 2`, size `0x28` = 40 B).
+pub const NV_GSYNC_CAPABILITIES_NATIVE_V2_STAMP: u32 = 0x0002_0028;
+/// Exact native V3 stamp (`version = 3`, size `0x30` = 48 B).
+pub const NV_GSYNC_CAPABILITIES_NATIVE_V3_STAMP: u32 = 0x0003_0030;
+
+nvstruct! {
+    /// Native V1 capability layout (36 B, exact stamp
+    /// [`NV_GSYNC_CAPABILITIES_NATIVE_V1_STAMP`]).
+    ///
+    /// The 621.40 audit proves the version+size gate and total footprint via
+    /// helper `0x1803B0A10`; the remaining bytes are opaque (not decoded).
+    pub struct NV_GSYNC_CAPABILITIES_NATIVE_V1 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x20]>,
+    }
+}
+
+nvstruct! {
+    /// Native V2 capability layout (40 B, exact stamp
+    /// [`NV_GSYNC_CAPABILITIES_NATIVE_V2_STAMP`]); payload not decoded.
+    pub struct NV_GSYNC_CAPABILITIES_NATIVE_V2 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x24]>,
+    }
+}
+
+nvstruct! {
+    /// Native V3 capability layout (48 B, exact stamp
+    /// [`NV_GSYNC_CAPABILITIES_NATIVE_V3_STAMP`]); payload not decoded.
+    ///
+    /// This is the newest/native tier; [`NV_GSYNC_CAPABILITIES`] remains the
+    /// field-decoded legacy V3 alias (the handler accepts its low-16 wildcard
+    /// stamp `0x1C`), while callers can use this native type explicitly.
+    pub struct NV_GSYNC_CAPABILITIES_NATIVE_V3 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x2C]>,
+    }
+}
+
+nvversion! { @NV_GSYNC_CAPABILITIES_V1(1) = 0x10 }
+nvversion! { @NV_GSYNC_CAPABILITIES_V2(2) = 0x14 }
+// Keep the public `NV_GSYNC_CAPABILITIES` alias on the field-decoded legacy
+// V3 layout: the native 0x30-byte tier is tracked separately, and the 621.40
+// handler accepts the legacy low-16 wildcard 0x1C directly.
+nvversion! { @=NV_GSYNC_CAPABILITIES NV_GSYNC_CAPABILITIES_V3(3) = 0x1C }
+nvversion! { @NV_GSYNC_CAPABILITIES_NATIVE_V1(1) = 0x24 }
+nvversion! { @NV_GSYNC_CAPABILITIES_NATIVE_V2(2) = 0x28 }
+nvversion! { @NV_GSYNC_CAPABILITIES_NATIVE_V3(3) = 0x30 }
 
 nvapi! {
     pub type GSync_QueryCapabilitiesFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, pNvGSyncCapabilities: *mut NV_GSYNC_CAPABILITIES) -> NvAPI_Status;
 
     /// This API returns the capabilities of the Sync device.
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x1803B6230`)
+    ///
+    /// The handler accepts exact native stamps `0x10024` (V1, 36 B),
+    /// `0x20028` (V2, 40 B) and `0x30030` (V3, 48 B), plus a legacy fallback
+    /// that accepts any low-16 tier in `{0x10, 0x14, 0x1C}` (the legacy
+    /// [`NV_GSYNC_CAPABILITIES_V1`] / [`NV_GSYNC_CAPABILITIES_V2`] /
+    /// [`NV_GSYNC_CAPABILITIES_V3`] layouts, represented by stamps `0x10010`,
+    /// `0x20014`, `0x3001C`), converting them through helper `0x1803B0A10`.
+    /// Any other stamp returns `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
+    /// [`NV_GSYNC_CAPABILITIES`] remains aliased to the field-decoded legacy
+    /// V3 tier (default `0x3001C`, accepted by the legacy wildcard); the
+    /// native V3 type [`NV_GSYNC_CAPABILITIES_NATIVE_V3`] is available
+    /// separately and defaults to `0x30030`.
     pub unsafe fn NvAPI_GSync_QueryCapabilities;
 }
 
@@ -130,10 +199,13 @@ nvstruct! {
     }
 }
 
-nvversion! { @NV_GSYNC_GPU(1) }
+nvversion! { @NV_GSYNC_GPU(1) = 0x28 }
+
+/// Exact V1 GPU-topology entry stamp (`version = 1`, size `0x28` = 40 B).
+pub const NV_GSYNC_GPU_V1_STAMP: u32 = 0x0001_0028;
 
 nvstruct! {
-    pub struct NV_GSYNC_DISPLAY {
+    pub struct NV_GSYNC_DISPLAY_V1 {
         /// Version of the structure
         pub version: NvVersion,
         /// display identifier for displays.
@@ -149,10 +221,29 @@ nvstruct! {
     }
 }
 
-nvversion! { @NV_GSYNC_DISPLAY(1) }
+nvstruct! {
+    /// V2 GSync display entry (96 B, exact stamp
+    /// [`NV_GSYNC_DISPLAY_V2_STAMP`]).
+    ///
+    /// The 621.40 helper `0x1803B0120` expands V1 16-byte entries into this
+    /// 0x60-stride internal layout; fields beyond `version` are opaque in the
+    /// audit (not decoded).
+    pub struct NV_GSYNC_DISPLAY_V2 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x5C]>,
+    }
+}
+
+/// V1 display-entry stamp (`version = 1`, size `0x10` = 16 B).
+pub const NV_GSYNC_DISPLAY_V1_STAMP: u32 = 0x0001_0010;
+/// V2 display-entry stamp (`version = 2`, size `0x60` = 96 B).
+pub const NV_GSYNC_DISPLAY_V2_STAMP: u32 = 0x0002_0060;
+
+nvversion! { @NV_GSYNC_DISPLAY_V1(1) = 0x10 }
+nvversion! { @=NV_GSYNC_DISPLAY NV_GSYNC_DISPLAY_V2(2) = 0x60 }
 
 nvapi! {
-    pub type GSync_GetTopologyFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, gsyncGpuCount: *mut u32, gsyncGPUs: *mut NV_GSYNC_GPU, gsyncDisplayCount: u32, gsyncDisplays: *mut NV_GSYNC_DISPLAY) -> NvAPI_Status;
+    pub type GSync_GetTopologyFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, gsyncGpuCount: *mut u32, gsyncGPUs: *mut NV_GSYNC_GPU, gsyncDisplayCount: *mut u32, gsyncDisplays: *mut NV_GSYNC_DISPLAY) -> NvAPI_Status;
 
     /// This API returns the topology for the specified Sync device.
     ///
@@ -164,6 +255,19 @@ nvapi! {
     /// 2. On call success: Allocate memory based on gsyncGpuCount(for gsyncGPUs)
     ///    and/or gsyncDisplayCount(for gsyncDisplays) then make a call to populate
     ///    gsyncGPUs and/or gsyncDisplays respectively.
+    ///
+    /// # ABI / VERSION GATE (Windows 621.40 handler `0x1803B5490`)
+    ///
+    /// The 4th argument (`r9`) is a pointer to the display count
+    /// (`*mut u32`); an earlier crate declaration used a plain `u32`, which
+    /// was wrong — the handler dereferences it. GPU entries require
+    /// `version == 0x10028` ([`NV_GSYNC_GPU_V1_STAMP`]). Display entries
+    /// accept V1 `0x10010` ([`NV_GSYNC_DISPLAY_V1_STAMP`], 16 B) or V2
+    /// `0x20060` ([`NV_GSYNC_DISPLAY_V2_STAMP`], 96 B); helper `0x1803B0120`
+    /// expands V1 entries to the 0x60-stride native layout. Any other stamp
+    /// returns `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
+    /// [`NV_GSYNC_DISPLAY`] aliases the preferred V2 tier (default stamp
+    /// `0x20060`).
     pub unsafe fn NvAPI_GSync_GetTopology;
 }
 
@@ -171,6 +275,15 @@ nvapi! {
     pub type GSync_SetSyncStateSettingsFn = extern "C" fn(gsyncDisplayCount: u32, pGsyncDisplays: *mut NV_GSYNC_DISPLAY, flags: u32) -> NvAPI_Status;
 
     /// Sets a new sync state for the displays in system.
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x1803B9010`)
+    ///
+    /// `gsyncDisplayCount` is `ecx`, `pGsyncDisplays` is `rdx` and `flags` is
+    /// `r8d`. Each display entry accepts V1 `0x10010`
+    /// ([`NV_GSYNC_DISPLAY_V1_STAMP`], 16 B) or V2 `0x20060`
+    /// ([`NV_GSYNC_DISPLAY_V2_STAMP`], 96 B); helper `0x1803B0120` expands
+    /// V1 entries to the 96-byte internal stride. Any other stamp returns
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
     pub unsafe fn NvAPI_GSync_SetSyncStateSettings;
 }
 
@@ -283,13 +396,72 @@ nvstruct! {
     }
 }
 
-nvversion! { NV_GSYNC_CONTROL_PARAMS_V1(1) }
-nvversion! { @=NV_GSYNC_CONTROL_PARAMS NV_GSYNC_CONTROL_PARAMS_V2(2) }
+nvstruct! {
+    /// Native V1 control-parameter layout (72 B, exact stamp
+    /// [`NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP`]).
+    ///
+    /// Helper `0x1803B0BE0` converts legacy low-16 layouts to/from this native
+    /// layout; only the trailing `multiplyDivide*` fields at +0x40/+0x44 are
+    /// decoded in the 621.40 audit. The preceding 0x3C bytes are opaque.
+    pub struct NV_GSYNC_CONTROL_PARAMS_NATIVE_V1 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x3C]>,
+        /// +0x40: multiplier/divider mode.
+        pub multiplyDivideMode: NVAPI_GSYNC_MULTIPLY_DIVIDE_MODE,
+        /// +0x44: multiplier/divider value.
+        pub multiplyDivideValue: u8,
+        pub padding0: Array<[u8; 3]>,
+    }
+}
+
+nvstruct! {
+    /// Native V2 control-parameter layout (80 B, exact stamp
+    /// [`NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP`]).
+    ///
+    /// Extends the native V1 layout with an 8-byte trailing region (the
+    /// handler writes through +0x4C); those bytes are opaque in the audit.
+    pub struct NV_GSYNC_CONTROL_PARAMS_NATIVE_V2 {
+        pub version: NvVersion,
+        pub payload: Array<[u8; 0x3C]>,
+        /// +0x40: multiplier/divider mode.
+        pub multiplyDivideMode: NVAPI_GSYNC_MULTIPLY_DIVIDE_MODE,
+        /// +0x44: multiplier/divider value.
+        pub multiplyDivideValue: u8,
+        pub padding0: Array<[u8; 3]>,
+        /// +0x48..+0x50: unmodeled native V2 extension.
+        pub extra: Array<[u8; 8]>,
+    }
+}
+
+/// Legacy low-16 wildcard V1 stamp (`0x40` layout, 64 B).
+pub const NV_GSYNC_CONTROL_PARAMS_V1_STAMP: u32 = 0x0001_0040;
+/// Legacy low-16 wildcard V2 stamp (`0x48` layout, 72 B).
+pub const NV_GSYNC_CONTROL_PARAMS_V2_STAMP: u32 = 0x0002_0048;
+/// Exact native V1 stamp (`version = 1`, size `0x48` = 72 B).
+pub const NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP: u32 = 0x0001_0048;
+/// Exact native V2 stamp (`version = 2`, size `0x50` = 80 B).
+pub const NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP: u32 = 0x0002_0050;
+
+nvversion! { @NV_GSYNC_CONTROL_PARAMS_V1(1) = 0x40 }
+nvversion! { @NV_GSYNC_CONTROL_PARAMS_V2(2) = 0x48 }
+nvversion! { @NV_GSYNC_CONTROL_PARAMS_NATIVE_V1(1) = 0x48 }
+nvversion! { @=NV_GSYNC_CONTROL_PARAMS NV_GSYNC_CONTROL_PARAMS_NATIVE_V2(2) = 0x50 }
 
 nvapi! {
     pub type GSync_GetControlParametersFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, pGsyncControls: *mut NV_GSYNC_CONTROL_PARAMS) -> NvAPI_Status;
 
     /// This API queries for sync control parameters as defined in [NV_GSYNC_CONTROL_PARAMS].
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x1803B47D0`)
+    ///
+    /// Exact native stamps are `0x10048` (V1, 72 B) and `0x20050` (V2, 80 B);
+    /// the handler also has a legacy fallback that accepts any low-16 tier in
+    /// `{0x40, 0x48}` (legacy [`NV_GSYNC_CONTROL_PARAMS_V1`] /
+    /// [`NV_GSYNC_CONTROL_PARAMS_V2`], crate stamps `0x10040`/`0x20048`),
+    /// converting through helper `0x1803B0BE0`. Any other stamp returns
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. [`NV_GSYNC_CONTROL_PARAMS`]
+    /// aliases the preferred native V2 tier and its [`Default`] writes
+    /// `0x20050`.
     pub unsafe fn NvAPI_GSync_GetControlParameters;
 }
 
@@ -297,6 +469,15 @@ nvapi! {
     pub type GSync_SetControlParametersFn = extern "C" fn(hNvGSyncDevice: NvGSyncDeviceHandle, pGsyncControls: *mut NV_GSYNC_CONTROL_PARAMS) -> NvAPI_Status;
 
     /// This API sets control parameters as defined in [NV_GSYNC_CONTROL_PARAMS].
+    ///
+    /// # VERSION GATE (Windows 621.40 handler `0x1803B7E20`)
+    ///
+    /// Same stamp ladder as [`NvAPI_GSync_GetControlParameters`]: exact native
+    /// `0x10048` (V1, 72 B) / `0x20050` (V2, 80 B) plus legacy low-16
+    /// wildcard tiers `{0x40, 0x48}`; other stamps return
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. The handler allocates and
+    /// converts through a temporary 0x50-byte native V2 buffer when the caller
+    /// supplies a legacy layout.
     pub unsafe fn NvAPI_GSync_SetControlParameters;
 }
 
@@ -389,4 +570,134 @@ nvapi! {
 
     /// This API queries for sync status parameters as defined in [NV_GSYNC_STATUS_PARAMS].
     pub unsafe fn NvAPI_GSync_GetStatusParameters;
+}
+
+#[cfg(test)]
+mod gsync_layout_tests {
+    use super::*;
+    use crate::handles::NvGSyncDeviceHandle;
+    use crate::nvapi::StructVersion;
+    use crate::status::NvAPI_Status;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn capabilities_legacy_and_native_tiers() {
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_V1>(), 0x10);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_V2>(), 0x14);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_V3>(), 0x1C);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_NATIVE_V1>(), 0x24);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_NATIVE_V2>(), 0x28);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES_NATIVE_V3>(), 0x30);
+        assert_eq!(size_of::<NV_GSYNC_CAPABILITIES>(), 0x1C);
+
+        assert_eq!(NV_GSYNC_CAPABILITIES_V1_STAMP, 0x0001_0010);
+        assert_eq!(NV_GSYNC_CAPABILITIES_V2_STAMP, 0x0002_0014);
+        assert_eq!(NV_GSYNC_CAPABILITIES_V3_STAMP, 0x0003_001C);
+        assert_eq!(NV_GSYNC_CAPABILITIES_NATIVE_V1_STAMP, 0x0001_0024);
+        assert_eq!(NV_GSYNC_CAPABILITIES_NATIVE_V2_STAMP, 0x0002_0028);
+        assert_eq!(NV_GSYNC_CAPABILITIES_NATIVE_V3_STAMP, 0x0003_0030);
+
+        assert_eq!(
+            <NV_GSYNC_CAPABILITIES_V3 as StructVersion<3>>::NVAPI_VERSION.data,
+            0x0003_001C
+        );
+        assert_eq!(
+            <NV_GSYNC_CAPABILITIES_NATIVE_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0024
+        );
+        assert_eq!(
+            <NV_GSYNC_CAPABILITIES_NATIVE_V2 as StructVersion<2>>::NVAPI_VERSION.data,
+            0x0002_0028
+        );
+        assert_eq!(
+            <NV_GSYNC_CAPABILITIES_NATIVE_V3 as StructVersion<3>>::NVAPI_VERSION.data,
+            0x0003_0030
+        );
+        assert_eq!(NV_GSYNC_CAPABILITIES::default().version.data, 0x0003_001C);
+        assert_eq!(
+            NV_GSYNC_CAPABILITIES_NATIVE_V3::default().version.data,
+            0x0003_0030
+        );
+    }
+
+    #[test]
+    fn control_params_legacy_and_native_tiers() {
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_V1>(), 0x40);
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_V2>(), 0x48);
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_NATIVE_V1>(), 0x48);
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS_NATIVE_V2>(), 0x50);
+        assert_eq!(size_of::<NV_GSYNC_CONTROL_PARAMS>(), 0x50);
+
+        assert_eq!(offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, version), 0x00);
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, multiplyDivideMode),
+            0x40
+        );
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1, multiplyDivideValue),
+            0x44
+        );
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, multiplyDivideMode),
+            0x40
+        );
+        assert_eq!(
+            offset_of!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2, multiplyDivideValue),
+            0x44
+        );
+
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS_V1_STAMP, 0x0001_0040);
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS_V2_STAMP, 0x0002_0048);
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V1_STAMP, 0x0001_0048);
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS_NATIVE_V2_STAMP, 0x0002_0050);
+        assert_eq!(
+            <NV_GSYNC_CONTROL_PARAMS_NATIVE_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0048
+        );
+        assert_eq!(
+            <NV_GSYNC_CONTROL_PARAMS_NATIVE_V2 as StructVersion<2>>::NVAPI_VERSION.data,
+            0x0002_0050
+        );
+        assert_eq!(NV_GSYNC_CONTROL_PARAMS::default().version.data, 0x0002_0050);
+    }
+
+    #[test]
+    fn display_and_gpu_tiers() {
+        assert_eq!(size_of::<NV_GSYNC_GPU>(), 0x28);
+        assert_eq!(NV_GSYNC_GPU_V1_STAMP, 0x0001_0028);
+        assert_eq!(NV_GSYNC_GPU::default().version.data, 0x0001_0028);
+
+        assert_eq!(size_of::<NV_GSYNC_DISPLAY_V1>(), 0x10);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, version), 0x00);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, displayId), 0x04);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, isMasterable), 0x08);
+        assert_eq!(offset_of!(NV_GSYNC_DISPLAY_V1, syncState), 0x0C);
+        assert_eq!(size_of::<NV_GSYNC_DISPLAY_V2>(), 0x60);
+        assert_eq!(size_of::<NV_GSYNC_DISPLAY>(), 0x60);
+        assert_eq!(NV_GSYNC_DISPLAY_V1_STAMP, 0x0001_0010);
+        assert_eq!(NV_GSYNC_DISPLAY_V2_STAMP, 0x0002_0060);
+        assert_eq!(
+            <NV_GSYNC_DISPLAY_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0010
+        );
+        assert_eq!(
+            <NV_GSYNC_DISPLAY_V2 as StructVersion<2>>::NVAPI_VERSION.data,
+            0x0002_0060
+        );
+        assert_eq!(NV_GSYNC_DISPLAY::default().version.data, 0x0002_0060);
+    }
+
+    #[test]
+    fn get_topology_abi_takes_display_count_pointer() {
+        extern "C" fn expected_sig(
+            _h: NvGSyncDeviceHandle,
+            _gpu_count: *mut u32,
+            _gpus: *mut NV_GSYNC_GPU,
+            _display_count: *mut u32,
+            _displays: *mut NV_GSYNC_DISPLAY,
+        ) -> NvAPI_Status {
+            0
+        }
+        let _: GSync_GetTopologyFn = expected_sig;
+    }
 }

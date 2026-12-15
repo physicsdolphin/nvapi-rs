@@ -934,25 +934,79 @@ impl PhysicalGpu {
     }
 
     /// VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo`, ID 0x8d3ac6b9).
-    /// Struct stamp 0x1000C (v1, 12B); 621.40 handler 0x1801AA9D0 also
-    /// accepts 0x21010 and 0x31014. The V1 payload is structured: status
-    /// byte @+4, mode @+5, day @+6, month @+7, year u16 @+8. Returns both
-    /// the raw flags dword and the decoded fields; V1 mode 3 is coerced to
-    /// 2 by the handler on stamps < 0x31014.
+    /// Uses the V1 stamp [`sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V1_STAMP`]
+    /// (12 B); 621.40 handler 0x1801AA9D0 also accepts V2 `0x21010` and V3
+    /// `0x31014` (use [`Self::vbios_security_info_v2`] /
+    /// [`Self::vbios_security_info_v3`] / [`Self::vbios_security_info_ex`]).
+    /// The V1 payload is structured: status byte @+4, mode @+5, day @+6,
+    /// month @+7, year u16 @+8. V1 mode 3 is coerced to 2 by the handler on
+    /// stamps < 0x31014.
     pub fn vbios_security_info(&self) -> crate::NvapiResult<VbiosSecurityInfo> {
         trace!("gpu.vbios_security_info()");
         use crate::sys::api::NvAPI_GPU_GetVbiosSecurityInfo;
         use crate::sys::gpu::NV_GPU_VBIOS_SECURITY_INFO;
+        use crate::sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V1_STAMP;
         use crate::sys::nvapi::NvVersion;
 
         let mut info = NV_GPU_VBIOS_SECURITY_INFO {
-            version: NvVersion::with_version(0x1000C),
+            version: NvVersion::with_version(NV_GPU_VBIOS_SECURITY_INFO_V1_STAMP),
             flags: 0,
             padding: 0,
         };
-        let st = unsafe { NvAPI_GPU_GetVbiosSecurityInfo(self.0, &mut info) };
+        let st =
+            unsafe { NvAPI_GPU_GetVbiosSecurityInfo(self.0, std::ptr::from_mut(&mut info).cast()) };
         crate::status_result(sys::Api::NvAPI_GPU_GetVbiosSecurityInfo, st)?;
         Ok(VbiosSecurityInfo::decode(info.flags, info.padding))
+    }
+
+    /// VBIOS security info V2 (`NvAPI_GPU_GetVbiosSecurityInfo`, stamp
+    /// `0x21010`, 0x1010 B). Returns the V1-compatible header plus the second
+    /// date and the RM block slot-1 string (`escDataOEMInfo`). Zero-inits the
+    /// full 4112-byte buffer (the handler leaves reserved/trailing bytes
+    /// untouched). Older drivers return `IncompatibleStructVersion (-9)`.
+    pub fn vbios_security_info_v2(&self) -> crate::NvapiResult<VbiosSecurityInfoV2> {
+        trace!("gpu.vbios_security_info_v2()");
+        use crate::sys::api::NvAPI_GPU_GetVbiosSecurityInfo;
+        use crate::sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V2;
+
+        let mut info = Box::new(NV_GPU_VBIOS_SECURITY_INFO_V2::default());
+        let st = unsafe {
+            NvAPI_GPU_GetVbiosSecurityInfo(self.0, std::ptr::from_mut(info.as_mut()).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetVbiosSecurityInfo, st)?;
+        Ok(VbiosSecurityInfoV2::decode(&info))
+    }
+
+    /// VBIOS security info V3 (`NvAPI_GPU_GetVbiosSecurityInfo`, stamp
+    /// `0x31014`, 0x1014 B). Same fields as V2 plus two trailing derived
+    /// words (semantics unproven). Zero-inits the full 4116-byte buffer; the
+    /// handler leaves `reserved0` untouched. Older drivers return
+    /// `IncompatibleStructVersion (-9)`.
+    pub fn vbios_security_info_v3(&self) -> crate::NvapiResult<VbiosSecurityInfoV3> {
+        trace!("gpu.vbios_security_info_v3()");
+        use crate::sys::api::NvAPI_GPU_GetVbiosSecurityInfo;
+        use crate::sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V3;
+
+        let mut info = Box::new(NV_GPU_VBIOS_SECURITY_INFO_V3::default());
+        let st = unsafe {
+            NvAPI_GPU_GetVbiosSecurityInfo(self.0, std::ptr::from_mut(info.as_mut()).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetVbiosSecurityInfo, st)?;
+        Ok(VbiosSecurityInfoV3::decode(&info))
+    }
+
+    /// Best-effort VBIOS security read: tries V3, then V2, then V1. Falls
+    /// back to the older layout on any newer-tier error so V1-only drivers
+    /// keep returning their structured security block.
+    pub fn vbios_security_info_ex(&self) -> crate::NvapiResult<VbiosSecurityInfoEx> {
+        trace!("gpu.vbios_security_info_ex()");
+        if let Ok(info) = self.vbios_security_info_v3() {
+            return Ok(VbiosSecurityInfoEx::V3(info));
+        }
+        if let Ok(info) = self.vbios_security_info_v2() {
+            return Ok(VbiosSecurityInfoEx::V2(info));
+        }
+        self.vbios_security_info().map(VbiosSecurityInfoEx::V1)
     }
 
     /// VBIOS security configuration word (`NvAPI_GPU_GetVbiosSecurityInfo`).
@@ -2104,8 +2158,10 @@ impl PhysicalGpu {
         trace!("gpu.legacy_pstates()");
         use crate::types::RawConversion;
         // GetPstatesInfoEx (0x843C0256) accepted stamps, IDA-verified across
-        // 391.35/538.78/560.94/582.41/610.88: the 9364-byte layout stamped
-        // ver1/2/3 (0x12494/0x22494/0x32494) plus a 6288-byte ver1 (0x11890).
+        // 391.35/538.78/560.94/582.41/610.88 and Windows 621.40: the 9364-byte
+        // layout stamped ver2/3 (0x22494/0x32494) plus a 6288-byte ver1
+        // (0x11890). The stamp 0x12494 belongs to GetPstates/GetPstatesEx and
+        // is rejected (-9) by GetPstatesInfo/GetPstatesInfoEx.
         // The Default alias is V2 stamped 3 (0x32494) — rejected with -9 on
         // R391 drivers (GT730 class), so retry the same layout stamped 2.
         let call = |ver: u16| -> crate::NvapiResult<pstate::NV_GPU_PERF_PSTATES_INFO> {
@@ -9161,17 +9217,18 @@ impl PhysicalGpu {
     /// NDA 0xC5DDF56E, escape 0x07000169). This is the "plane A" storage:
     /// the ONLY table whose deltas move the frequency-request ceiling (the
     /// CLFC V/F curve write never touches it — see
-    /// [[p100-gpc-cap-two-planes]]). `stamp` picks 81044 (base) or 146840
-    /// (+ extended-entry tail).
+    /// [[p100-gpc-cap-two-planes]]). `stamp` selects the caller-layout tier:
+    /// `81044` (`0x13C94`, V1 `0x3C94` B) or `146840` (`0x23D98`, V2
+    /// `0x3D98` B with the extended tail at `+0x3C94`).
     pub fn pstates20_private_raw(&self, stamp: u32) -> crate::NvapiResult<Vec<u8>> {
         trace!("gpu.pstates20_private_raw(stamp={stamp})");
-        const GET_SIZE: usize = PSTATE20_PRIVATE_TABLE_SIZE;
-        // Base stamp 81044 (0x13C94) first; GB10 also accepts the extended
-        // 146840 (0x23D98) tier. Keep the requested stamp first, then fall
-        // back to the other accepted tier on -9. The 621.40 handler does not
-        // write the stamp dword at +0 back, so `buf[..4]` stays our
-        // caller-seeded candidate; checking it is a prefill invariant, not a
-        // driver echo. Tier acceptance rests on the call status.
+        // The 621.40 GET handler accepts both stamps and writes only the
+        // caller layout selected by the stamp (V1 0x3C94 / V2 0x3D98); its
+        // internal RM allocation is 0x7F10 (32528) and is not caller space.
+        // Keep the requested stamp first, then fall back to the other tier
+        // on -9. The handler does not write the stamp dword at +0 back, so
+        // `buf[..4]` stays our caller-seeded candidate; checking it is a
+        // prefill invariant, not a driver echo. Acceptance rests on status.
         if !is_pstates20_private_stamp(stamp) {
             return Err(crate::NvapiError::new(
                 sys::Api::NvAPI_GPU_GetPstates20Private,
@@ -9185,11 +9242,12 @@ impl PhysicalGpu {
         };
         let mut last_err: Option<crate::NvapiError> = None;
         for candidate in candidates {
-            let mut buf = vec![0u8; GET_SIZE];
+            let size =
+                pstates20_private_table_size(candidate).expect("candidate stamps are validated");
+            let mut buf = vec![0u8; size];
             buf[..4].copy_from_slice(&candidate.to_ne_bytes());
-            let st = unsafe {
-                sys::api::NvAPI_GPU_GetPstates20Private(self.0, buf.as_mut_ptr() as *mut _)
-            };
+            let st =
+                unsafe { sys::api::NvAPI_GPU_GetPstates20Private(self.0, buf.as_mut_ptr().cast()) };
             match crate::status_result(sys::Api::NvAPI_GPU_GetPstates20Private, st) {
                 Ok(()) => {
                     let prefilled = read_u32(&buf, 0);
@@ -9222,14 +9280,17 @@ impl PhysicalGpu {
     }
 
     /// Write a raw private pstates-2.0 delta table (SetPstates20Private NDA
-    /// 0x4C0B519A, escape 0x0700016A). `table` is the USER-layout buffer as
-    /// produced by [`Gpu::pstates20_private_raw`] and MUST carry the full
-    /// [`PSTATE20_PRIVATE_TABLE_SIZE`] (32528 B) layout the driver reads;
-    /// shorter slices are rejected before any raw pointer is handed to the
-    /// driver. Validates the stamp and, on a -9 for the base 81044 tier,
-    /// retries once with the same payload restamped to the 146840 extended
-    /// tier. Otherwise whatever deltas are in the buffer go to the kernel
-    /// as-is.
+    /// 0x4C0B519A, escape 0x0700016A). `table` is the caller-layout buffer as
+    /// produced by [`Gpu::pstates20_private_raw`] and MUST carry the layout
+    /// selected by its +0 stamp: V1 `0x13C94` needs at least
+    /// [`PSTATE20_PRIVATE_TABLE_V1_SIZE`] (0x3C94 B), V2 `0x23D98` needs at
+    /// least [`PSTATE20_PRIVATE_TABLE_V2_SIZE`] (0x3D98 B). The handler's
+    /// internal RM block (32524 B) is not caller space; shorter slices are
+    /// rejected before any raw pointer is handed to the driver. Validates the
+    /// stamp and, on a -9 for the base 81044 tier, retries once with the same
+    /// payload restamped to the 146840 extended tier, zero-padding to the V2
+    /// layout if the input was V1-sized. Otherwise whatever deltas are in the
+    /// buffer go to the kernel as-is.
     pub fn set_pstates20_private_raw(&self, table: &[u8]) -> crate::NvapiResult<()> {
         trace!("gpu.set_pstates20_private_raw(len={})", table.len());
         let stamp = validate_pstates20_private_table(table)?;
@@ -9244,10 +9305,9 @@ impl PhysicalGpu {
                 trace!(
                     "set_pstates20_private_raw: stamp 81044 rejected (-9), retrying with 146840"
                 );
-                let mut retry = table.to_vec();
-                retry[..4].copy_from_slice(&PSTATE20_PRIVATE_STAMP_EXTENDED.to_ne_bytes());
+                let retry = restamp_pstates20_private_extended(table);
                 let st2 = unsafe {
-                    sys::api::NvAPI_GPU_SetPstates20Private(self.0, retry.as_ptr() as *const _)
+                    sys::api::NvAPI_GPU_SetPstates20Private(self.0, retry.as_ptr().cast())
                 };
                 crate::status_result(sys::Api::NvAPI_GPU_SetPstates20Private, st2)
             }
@@ -9731,8 +9791,11 @@ impl PhysicalGpu {
         info: &pstate::NV_GPU_PERF_PSTATES_INFO,
     ) -> crate::NvapiResult<()> {
         trace!("gpu.set_pstates_info(flags={})", input_flags);
-        let st =
-            unsafe { sys::api::NvAPI_GPU_SetPstatesInfo(self.0, input_flags, ptr::from_ref(info)) };
+        // 621.40 handler takes the struct pointer in rdx and ignores the
+        // legacy inputFlags/r8 argument; keep the public parameter for API
+        // compatibility but do not pass it across the ABI.
+        let _ = input_flags;
+        let st = unsafe { sys::api::NvAPI_GPU_SetPstatesInfo(self.0, ptr::from_ref(info)) };
         crate::status_result(sys::Api::NvAPI_GPU_SetPstatesInfo, st)
     }
 
@@ -14657,30 +14720,53 @@ pub struct PStateLevelsInfo {
     pub pstates: Vec<PStateClockRange>,
 }
 
-/// Accepted GetPstates20Private/SetPstates20Private stamp tiers: 81044
-/// (0x13C94, base) is tried first and 146840 (0x23D98, extended tail) is the
-/// fallback. The 621.40 handler does not write the stamp dword at +0 back;
-/// it remains the caller-seeded value and checks only prefill consistency.
-pub const PSTATE20_PRIVATE_STAMP_BASE: u32 = 81044;
-pub const PSTATE20_PRIVATE_STAMP_EXTENDED: u32 = 146840;
+/// Accepted GetPstates20Private/SetPstates20Private caller stamps.
+///
+/// The 621.40 handler gates (`0x1801D72A0` GET, `0x18015F4B0` SET) accept
+/// `0x13C94` (`81044`, V1 base) and `0x23D98` (`146840`, V2 with extended
+/// tail). Each stamp's low 16 bits encode the **caller** table layout size;
+/// the handler allocates a separate internal RM block (32528 B GET / 32524 B
+/// SET), which is not the caller buffer size.
+pub const PSTATE20_PRIVATE_STAMP_BASE: u32 = 0x0001_3C94;
+pub const PSTATE20_PRIVATE_STAMP_EXTENDED: u32 = 0x0002_3D98;
 
-/// Full user-layout size of the Get/SetPstates20Private table (32528 B). The
-/// SET handler walks the same records as GET, so a shorter slice would let
-/// the driver read past the caller's buffer; [`validate_pstates20_private_table`]
-/// enforces this length before the raw pointer is passed.
-pub const PSTATE20_PRIVATE_TABLE_SIZE: usize = 32528;
+/// V1 caller table size (`0x3C94` = 15508 B), matching the base stamp low16.
+pub const PSTATE20_PRIVATE_TABLE_V1_SIZE: usize = 0x3C94;
+/// V2 caller table size (`0x3D98` = 15768 B), including the extended tail
+/// (count dword at `+0x3C94`; up to 8 x 32 B entries from `+0x3C98`).
+pub const PSTATE20_PRIVATE_TABLE_V2_SIZE: usize = 0x3D98;
+/// Maximum caller table size (V2). The old 32528 value came from the handler's
+/// internal RM allocation, not the caller layout.
+pub const PSTATE20_PRIVATE_TABLE_SIZE: usize = PSTATE20_PRIVATE_TABLE_V2_SIZE;
+
+/// Minimum caller table size required for an accepted stamp, or `None` when
+/// `stamp` is not an accepted Get/SetPstates20Private tier.
+pub const fn pstates20_private_table_size(stamp: u32) -> Option<usize> {
+    match stamp {
+        PSTATE20_PRIVATE_STAMP_BASE => Some(PSTATE20_PRIVATE_TABLE_V1_SIZE),
+        PSTATE20_PRIVATE_STAMP_EXTENDED => Some(PSTATE20_PRIVATE_TABLE_V2_SIZE),
+        _ => None,
+    }
+}
 
 /// Validate a caller-supplied Pstates20Private table before the raw driver
-/// call: full documented layout length + accepted stamp at +0.
+/// call: accepted stamp at +0 and at least that tier's documented caller
+/// layout length.
 pub fn validate_pstates20_private_table(table: &[u8]) -> crate::NvapiResult<u32> {
-    if table.len() < PSTATE20_PRIVATE_TABLE_SIZE {
+    if table.len() < 4 {
         return Err(crate::NvapiError::new(
             sys::Api::NvAPI_GPU_SetPstates20Private,
             Status::InvalidArgument,
         ));
     }
     let stamp = read_u32(table, 0);
-    if !is_pstates20_private_stamp(stamp) {
+    let Some(required) = pstates20_private_table_size(stamp) else {
+        return Err(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_SetPstates20Private,
+            Status::InvalidArgument,
+        ));
+    };
+    if table.len() < required {
         return Err(crate::NvapiError::new(
             sys::Api::NvAPI_GPU_SetPstates20Private,
             Status::InvalidArgument,
@@ -14689,11 +14775,19 @@ pub fn validate_pstates20_private_table(table: &[u8]) -> crate::NvapiResult<u32>
     Ok(stamp)
 }
 
+/// Restamp a base-tier table for the extended retry: ensure the V2 extended
+/// tail is addressable and zero-initialized, then write the extended stamp.
+fn restamp_pstates20_private_extended(table: &[u8]) -> Vec<u8> {
+    let mut retry = table.to_vec();
+    if retry.len() < PSTATE20_PRIVATE_TABLE_V2_SIZE {
+        retry.resize(PSTATE20_PRIVATE_TABLE_V2_SIZE, 0);
+    }
+    retry[..4].copy_from_slice(&PSTATE20_PRIVATE_STAMP_EXTENDED.to_ne_bytes());
+    retry
+}
+
 pub fn is_pstates20_private_stamp(stamp: u32) -> bool {
-    matches!(
-        stamp,
-        PSTATE20_PRIVATE_STAMP_BASE | PSTATE20_PRIVATE_STAMP_EXTENDED
-    )
+    pstates20_private_table_size(stamp).is_some()
 }
 
 /// Native NVAPI P-State lock request (the the ref tool `-pstate:<index>` SETTER,
@@ -14929,7 +15023,15 @@ struct FanCoolerSlot {
     max_rpm: u32,
 }
 
-// ── PerfLimits large-struct byte offsets (magic 0x6642C, 0x4642C B) ──
+// ── Legacy PerfLimits family (IDs 0xE63AE22B / 0xEFCEDD1F / 0x32CA4983) ──
+// These direct wrappers are a different family from the newer nvPerf
+// `NvAPI_GPU_PerfPerfLimits*` wrappers (IDs 0x4D2C0A9C / 0x0B62B9E2 /
+// 0xA59BE705 / 0x8159B63F; stamps 0x18FA4/0x32308/0x33D34/0x227D90/...).
+// 621.40 handler gates prove the constants below are current for the legacy
+// family: GetInfo `0x1802962A0` requires exact magic 0x1300C (0x300C B);
+// GetStatus `0x180297630` and SetStatus `0x180296760` accept 0x6642C among
+// their legacy tiers, whose branch uses entry base +0x2C and stride 0x464
+// (256 entries -> 0x4642C B caller buffer).
 // RE'd from ref tool 2's setGpcClock (sub_140023FE0) / isPStateLocked
 // (sub_14002C8E0). Entry stride 0x464; entry0 data @ +0x2C, entry1 @ +0x490.
 pub(super) const PERF_LIMITS_MAGIC: u32 = 0x6642C;
@@ -14959,7 +15061,9 @@ pub(super) const PERF_LIMITS_TYPE_MAX: u32 = 0x58;
 pub(super) const PERF_LIMITS_TYPE_MIN: u32 = 0x5B;
 pub(super) const PERF_LIMITS_ENABLE_APPLY: u32 = 2;
 pub(super) const PERF_LIMITS_ENABLE_RESET: u32 = 0;
-// ── PerfLimits medium-struct (GetInfo, magic 0x1300C) ──
+// ── Legacy PerfLimits medium-struct (GetInfo, magic 0x1300C) ──
+// Exact gate at 621.40 handler 0x1802962A0 (`*a2 == 0x1300C`). Not to be
+// confused with PerfPerfLimitsGetInfo stamps 0x18FA4 / 0x32308.
 pub(super) const PERF_LIMITS_INFO_MAGIC: u32 = 0x1300C;
 pub(super) const PERF_LIMITS_INFO_SIZE: usize = 0x300C;
 pub(super) const PERF_LIMITS_INFO_OFF_COUNT: usize = 0x08;
@@ -15618,19 +15722,120 @@ impl VbiosSecurityInfo {
 
     /// `YYYY-MM-DD` when the driver filled a plausible date, else None.
     pub fn date_string(&self) -> Option<String> {
-        if self.year >= 2000
-            && self.year <= 2200
-            && (1..=12).contains(&self.month)
-            && (1..=31).contains(&self.day)
-        {
-            Some(format!(
-                "{:04}-{:02}-{:02}",
-                self.year, self.month, self.day
-            ))
-        } else {
-            None
+        format_security_date(self.day, self.month, self.year)
+    }
+}
+
+fn format_security_date(day: u8, month: u8, year: u16) -> Option<String> {
+    if (2000..=2200).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        Some(format!("{year:04}-{month:02}-{day:02}"))
+    } else {
+        None
+    }
+}
+
+/// Decoded V2 VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo`,
+/// stamp 0x21010). Adds the second handler-local date and the RM block slot-1
+/// string (`escDataOEMInfo`); field semantics for the dates/string beyond the
+/// neutral API layout are not proven.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VbiosSecurityInfoV2 {
+    pub flags: u32,
+    pub status: u8,
+    pub mode: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    pub second_day: u8,
+    pub second_month: u8,
+    pub second_year: u16,
+    /// RM block slot 1 (`escDataOEMInfo`, 4096-byte NUL-terminated field).
+    pub esc_data_oem_info: String,
+}
+
+impl VbiosSecurityInfoV2 {
+    fn decode(wire: &sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V2) -> Self {
+        Self {
+            flags: u32::from_le_bytes([wire.status, wire.mode, wire.day, wire.month]),
+            status: wire.status,
+            mode: wire.mode,
+            day: wire.day,
+            month: wire.month,
+            year: wire.year,
+            second_day: wire.second_day,
+            second_month: wire.second_month,
+            second_year: wire.second_year,
+            esc_data_oem_info: wire.esc_data_oem_info.to_string_lossy().into_owned(),
         }
     }
+
+    pub fn date_string(&self) -> Option<String> {
+        format_security_date(self.day, self.month, self.year)
+    }
+
+    pub fn second_date_string(&self) -> Option<String> {
+        format_security_date(self.second_day, self.second_month, self.second_year)
+    }
+}
+
+/// Decoded V3 VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo`,
+/// stamp 0x31014). Same fields as V2 plus the two trailing words derived from
+/// internal subcommand 11 and auxiliary command 0x07000024.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VbiosSecurityInfoV3 {
+    pub flags: u32,
+    pub status: u8,
+    /// Mode byte; V3 is the only stamp that preserves mode 3.
+    pub mode: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    pub second_day: u8,
+    pub second_month: u8,
+    pub second_year: u16,
+    /// RM block slot 1 (`escDataOEMInfo`, 4096-byte NUL-terminated field).
+    pub esc_data_oem_info: String,
+    /// Low 16 bits of internal subcommand 11 response (semantics unproven).
+    pub subcmd11_low16: u16,
+    /// High 16 bits of the first dword from auxiliary command 0x07000024
+    /// (semantics unproven).
+    pub aux_24_word: u16,
+}
+
+impl VbiosSecurityInfoV3 {
+    fn decode(wire: &sys::gpu::NV_GPU_VBIOS_SECURITY_INFO_V3) -> Self {
+        Self {
+            flags: u32::from_le_bytes([wire.status, wire.mode, wire.day, wire.month]),
+            status: wire.status,
+            mode: wire.mode,
+            day: wire.day,
+            month: wire.month,
+            year: wire.year,
+            second_day: wire.second_day,
+            second_month: wire.second_month,
+            second_year: wire.second_year,
+            esc_data_oem_info: wire.esc_data_oem_info.to_string_lossy().into_owned(),
+            subcmd11_low16: wire.subcmd11_low16,
+            aux_24_word: wire.aux_24_word,
+        }
+    }
+
+    pub fn date_string(&self) -> Option<String> {
+        format_security_date(self.day, self.month, self.year)
+    }
+
+    pub fn second_date_string(&self) -> Option<String> {
+        format_security_date(self.second_day, self.second_month, self.second_year)
+    }
+}
+
+/// Result of [`PhysicalGpu::vbios_security_info_ex`]: the newest accepted
+/// `GetVbiosSecurityInfo` layout on this driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VbiosSecurityInfoEx {
+    V1(VbiosSecurityInfo),
+    V2(VbiosSecurityInfoV2),
+    V3(VbiosSecurityInfoV3),
 }
 
 /// Validated VBIOS image read: bytes + rung metadata + chain validation.
@@ -16661,8 +16866,12 @@ mod perflimits_tests {
         assert_eq!(PERF_LIMITS_TYPE_MIN, 0x5B);
         assert_eq!(PERF_LIMITS_ENABLE_APPLY, 2);
         assert_eq!(PERF_LIMITS_ENABLE_RESET, 0);
-        // medium GetInfo struct
+        // Legacy medium GetInfo struct. Separate API family from nvPerf
+        // PerfPerfLimits* (0x18FA4/0x32308/...): 621.40 legacy handlers
+        // 0x1802962A0 / 0x180297630 / 0x180296760 accept 0x1300C / 0x6642C.
         assert_eq!(PERF_LIMITS_INFO_MAGIC, 0x1300C);
+        assert_ne!(PERF_LIMITS_INFO_MAGIC, 0x18FA4);
+        assert_ne!(PERF_LIMITS_MAGIC, 0x227D90);
         assert_eq!(PERF_LIMITS_INFO_SIZE, 0x300C);
         assert_eq!(PERF_LIMITS_INFO_OFF_COUNT, 0x08);
     }
@@ -17266,6 +17475,9 @@ mod gb10_remediation_tests {
         assert!(is_pstates20_private_stamp(146_840));
         assert!(!is_pstates20_private_stamp(0));
         assert!(!is_pstates20_private_stamp(0x13C94 + 1));
+        assert_eq!(pstates20_private_table_size(81_044), Some(0x3C94));
+        assert_eq!(pstates20_private_table_size(146_840), Some(0x3D98));
+        assert_eq!(pstates20_private_table_size(0), None);
     }
 
     fn test_vf_point(index: u16, volt: u32, def: u32, cur: u32) -> ClkVfPointPrivate {
@@ -18101,26 +18313,60 @@ mod fixer_regression_tests {
     }
 
     #[test]
-    fn pstates20_private_table_requires_full_layout_length() {
+    fn pstates20_private_table_requires_tier_layout_length() {
+        assert_eq!(PSTATE20_PRIVATE_TABLE_V1_SIZE, 0x3C94);
+        assert_eq!(PSTATE20_PRIVATE_TABLE_V2_SIZE, 0x3D98);
+        assert_eq!(PSTATE20_PRIVATE_TABLE_SIZE, 0x3D98);
         assert!(validate_pstates20_private_table(&[]).is_err());
         assert!(validate_pstates20_private_table(&[0u8; 4]).is_err());
-        assert!(
-            validate_pstates20_private_table(&vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE - 1]).is_err()
-        );
-        let mut table = vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE];
-        write_u32(&mut table, 0, PSTATE20_PRIVATE_STAMP_BASE);
+
+        let mut v1 = vec![0u8; PSTATE20_PRIVATE_TABLE_V1_SIZE];
+        write_u32(&mut v1, 0, PSTATE20_PRIVATE_STAMP_BASE);
         assert_eq!(
-            validate_pstates20_private_table(&table).unwrap(),
+            validate_pstates20_private_table(&v1).unwrap(),
             PSTATE20_PRIVATE_STAMP_BASE
         );
-        write_u32(&mut table, 0, 12345);
-        assert!(validate_pstates20_private_table(&table).is_err());
-        let mut extended = vec![0u8; PSTATE20_PRIVATE_TABLE_SIZE];
-        write_u32(&mut extended, 0, PSTATE20_PRIVATE_STAMP_EXTENDED);
+        assert!(
+            validate_pstates20_private_table(&v1[..PSTATE20_PRIVATE_TABLE_V1_SIZE - 1]).is_err()
+        );
+
+        // Extended stamp requires the V2 tail; a V1-length buffer must fail.
+        let mut short_extended = vec![0u8; PSTATE20_PRIVATE_TABLE_V1_SIZE];
+        write_u32(&mut short_extended, 0, PSTATE20_PRIVATE_STAMP_EXTENDED);
+        assert!(validate_pstates20_private_table(&short_extended).is_err());
+
+        let mut v2 = vec![0u8; PSTATE20_PRIVATE_TABLE_V2_SIZE];
+        write_u32(&mut v2, 0, PSTATE20_PRIVATE_STAMP_EXTENDED);
         assert_eq!(
-            validate_pstates20_private_table(&extended).unwrap(),
+            validate_pstates20_private_table(&v2).unwrap(),
             PSTATE20_PRIVATE_STAMP_EXTENDED
         );
+
+        // Extra space remains accepted (handler reads only the tier layout).
+        let mut longer = vec![0u8; 32_528];
+        write_u32(&mut longer, 0, PSTATE20_PRIVATE_STAMP_BASE);
+        assert_eq!(
+            validate_pstates20_private_table(&longer).unwrap(),
+            PSTATE20_PRIVATE_STAMP_BASE
+        );
+
+        let mut bad = vec![0u8; PSTATE20_PRIVATE_TABLE_V2_SIZE];
+        write_u32(&mut bad, 0, 12_345);
+        assert!(validate_pstates20_private_table(&bad).is_err());
+    }
+
+    #[test]
+    fn pstates20_private_extended_retry_pads_to_v2_layout() {
+        let mut v1 = vec![0u8; PSTATE20_PRIVATE_TABLE_V1_SIZE];
+        write_u32(&mut v1, 0, PSTATE20_PRIVATE_STAMP_BASE);
+        v1[PSTATE20_PRIVATE_TABLE_V1_SIZE - 1] = 0xA5;
+        let retry = restamp_pstates20_private_extended(&v1);
+        assert_eq!(retry.len(), PSTATE20_PRIVATE_TABLE_V2_SIZE);
+        assert_eq!(read_u32(&retry, 0), PSTATE20_PRIVATE_STAMP_EXTENDED);
+        assert_eq!(retry[PSTATE20_PRIVATE_TABLE_V1_SIZE - 1], 0xA5);
+        // Extended count at +0x3C94 is zero-padded so the handler takes no tail.
+        assert_eq!(read_u32(&retry, 0x3C94), 0);
+        assert!(retry[0x3C94..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -18384,6 +18630,75 @@ mod fixer_regression_tests {
         // P100 0x0203 shape
         let p100 = VbiosSecurityInfo::decode(0x0000_0203, 0);
         assert_eq!((p100.status, p100.mode, p100.day, p100.month), (3, 2, 0, 0));
+    }
+
+    #[test]
+    fn vbios_security_v2_v3_decode_layouts_and_esc_data() {
+        use crate::sys::gpu::{NV_GPU_VBIOS_SECURITY_INFO_V2, NV_GPU_VBIOS_SECURITY_INFO_V3};
+
+        let mut v2 = NV_GPU_VBIOS_SECURITY_INFO_V2::default();
+        v2.status = 6;
+        v2.mode = 2;
+        v2.day = 30;
+        v2.month = 6;
+        v2.year = 2026;
+        v2.second_day = 15;
+        v2.second_month = 7;
+        v2.second_year = 2025;
+        for (dst, src) in v2
+            .esc_data_oem_info
+            .iter_mut()
+            .zip(b"N152G614JV hidden".iter())
+        {
+            *dst = *src as _;
+        }
+        let d2 = VbiosSecurityInfoV2::decode(&v2);
+        assert_eq!(d2.flags, 0x061e_0206);
+        assert_eq!(
+            (d2.status, d2.mode, d2.day, d2.month, d2.year),
+            (6, 2, 30, 6, 2026)
+        );
+        assert_eq!(
+            (d2.second_day, d2.second_month, d2.second_year),
+            (15, 7, 2025)
+        );
+        assert_eq!(d2.date_string().as_deref(), Some("2026-06-30"));
+        assert_eq!(d2.second_date_string().as_deref(), Some("2025-07-15"));
+        assert_eq!(d2.esc_data_oem_info, "N152G614JV");
+
+        let mut v3 = NV_GPU_VBIOS_SECURITY_INFO_V3::default();
+        v3.status = 4;
+        v3.mode = 3;
+        v3.day = 1;
+        v3.month = 12;
+        v3.year = 2025;
+        v3.second_day = 2;
+        v3.second_month = 1;
+        v3.second_year = 2026;
+        v3.subcmd11_low16 = 0x1234;
+        v3.aux_24_word = 0xABCD;
+        for (dst, src) in v3.esc_data_oem_info.iter_mut().zip(b"GPU Board".iter()) {
+            *dst = *src as _;
+        }
+        let d3 = VbiosSecurityInfoV3::decode(&v3);
+        assert_eq!(d3.flags, u32::from_le_bytes([4, 3, 1, 12]));
+        assert_eq!(
+            (d3.status, d3.mode, d3.day, d3.month, d3.year),
+            (4, 3, 1, 12, 2025)
+        );
+        assert_eq!(d3.date_string().as_deref(), Some("2025-12-01"));
+        assert_eq!(d3.second_date_string().as_deref(), Some("2026-01-02"));
+        assert_eq!(d3.esc_data_oem_info, "GPU Board");
+        assert_eq!(d3.subcmd11_low16, 0x1234);
+        assert_eq!(d3.aux_24_word, 0xABCD);
+
+        // Full 4096-byte non-NUL field decodes lossily without panic.
+        let mut full = NV_GPU_VBIOS_SECURITY_INFO_V2::default();
+        for (i, dst) in full.esc_data_oem_info.iter_mut().enumerate() {
+            *dst = if i % 2 == 0 { 0xFFu8 } else { b'A' } as _;
+        }
+        let decoded = VbiosSecurityInfoV2::decode(&full);
+        assert_eq!(decoded.esc_data_oem_info.chars().count(), 4096);
     }
 
     #[test]
@@ -18726,5 +19041,803 @@ mod fixer_regression_tests {
                 legacy_info
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Promoted safe read-only helpers (canonical GPU family home).
+// ---------------------------------------------------------------------------
+
+use crate::sys::gpu::{
+    NV_GPU_PCIE_INFO_V1, NV_GPU_PCIE_INFO_V1_STAMP, NV_GPU_PCIE_INFO_V2, NV_GPU_PCIE_INFO_V2_STAMP,
+    NV_GPU_PCIE_INFO_V3, NV_GPU_PCIE_INFO_V3_STAMP, NV_GPU_PCIE_INFO_V4, NV_GPU_PCIE_INFO_V4_STAMP,
+    NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1, NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP,
+    NV_GPU_PCIE_LTR_INFO_V1, NV_GPU_PCIE_LTR_INFO_V1_STAMP, NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE,
+    NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP, NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE,
+    NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP, NV_GPU_VBIOS_OEM_INFO_V1,
+    NV_GPU_VBIOS_OEM_INFO_V1_STAMP,
+};
+/// Three raw output dwords from `NvAPI_GPU_GetPerfClockControl` (0x77D8F573).
+///
+/// The handler (620.73.04 `0x72890`) takes `(hGpu, out0*, out1*, out2*)` with
+/// all outputs optional and no version stamp, issuing RM control `0x2080a020`
+/// (4-byte GET, response 3 on GB10). Field semantics are not decoded; live
+/// GB10 status 0 returned `(1, 1, 0)`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PerfClockControlStatus {
+    /// First output dword (live GB10: `1`).
+    pub out0: u32,
+    /// Second output dword (live GB10: `1`).
+    pub out1: u32,
+    /// Third output dword (live GB10: `0`).
+    pub out2: u32,
+}
+
+impl PerfClockControlStatus {
+    /// Raw output tuple as returned by the handler.
+    pub const fn as_array(&self) -> [u32; 3] {
+        [self.out0, self.out1, self.out2]
+    }
+}
+
+/// Structured raw result from `NvAPI_GPU_PerfVfTablesGetInfo` (0x3F475F9B).
+///
+/// The 620.73.04 handler `0x6dfa0` accepts V1 stamp `0x10a0c` (2572 B) and V2
+/// stamp `0x2100c` (4108 B). It leaves the version dword untouched, writes the
+/// primary entry count at +0x04 (capped at 64) and a secondary count at +0x408
+/// (capped at 64 for V1 / 128 for V2). The entry record tables themselves are
+/// not modeled, so only the stamps/counts are decoded and `raw` carries the
+/// untouched bytes for later analysis.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PerfVfTablesInfo {
+    /// Accepted stamp sent to the handler (and echoed at output +0).
+    pub stamp: u32,
+    /// Primary entry count from output +0x04 (handler-capped at 64).
+    pub count: u32,
+    /// Secondary entry count from output +0x408 (handler-capped at 64 V1 /
+    /// 128 V2).
+    pub secondary_count: u32,
+    /// Whether entry record tables were decoded. Always `false`: record
+    /// layouts are unmodeled; only counts are decoded.
+    pub entries_decoded: bool,
+    /// Full raw output buffer (2572 B V1 / 4108 B V2).
+    pub raw: Vec<u8>,
+}
+
+impl PhysicalGpu {
+    /// Read-only helper for `NvAPI_GPU_GetPerfClockControl` (0x77D8F573).
+    ///
+    /// Safe wrapper around the handler-evidenced `(hGpu, out0*, out1*, out2*)`
+    /// GET shape (620.73.04 handler `0x72890`; no version stamp gate; RM
+    /// `0x2080a020`). Returns the three raw dwords; semantics are uninterpreted
+    /// (live GB10 status 0: `(1, 1, 0)`).
+    pub fn perf_clock_control(&self) -> crate::NvapiResult<PerfClockControlStatus> {
+        trace!("gpu.perf_clock_control()");
+        let mut out0 = 0u32;
+        let mut out1 = 0u32;
+        let mut out2 = 0u32;
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetPerfClockControl(*self.handle(), &mut out0, &mut out1, &mut out2)
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPerfClockControl, status)?;
+        Ok(PerfClockControlStatus { out0, out1, out2 })
+    }
+
+    /// Read-only structured helper for `NvAPI_GPU_PerfVfTablesGetInfo`
+    /// (0x3F475F9B).
+    ///
+    /// Tries the V2 stamp `0x2100c` (4108 B) first, then falls back to V1
+    /// `0x10a0c` (2572 B) on `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)` (both are
+    /// accepted by the 620.73.04 handler `0x6dfa0`; live GB10 returned status 0
+    /// with empty tables for both, per `09-gap-fill-1.stage2a-archive.md`
+    /// §4.1). Validates the echoed stamp and the handler's count caps (64
+    /// primary; 64 V1 / 128 V2 secondary), and decodes only the counts written
+    /// at +0x04 and +0x408 from the 620.73.04 shim handler disassembly; entry
+    /// record tables remain opaque in `raw`. This is a read-only GET; no safe
+    /// write API is exposed for this family.
+    pub fn perf_vf_tables_info(&self) -> crate::NvapiResult<PerfVfTablesInfo> {
+        trace!("gpu.perf_vf_tables_info()");
+        let mut last_err = None;
+        for (stamp, size) in [
+            (
+                NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP,
+                NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE,
+            ),
+            (
+                NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP,
+                NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE,
+            ),
+        ] {
+            let mut raw = vec![0u8; size];
+            raw[0..4].copy_from_slice(&stamp.to_ne_bytes());
+            let status = unsafe {
+                sys::api::NvAPI_GPU_PerfVfTablesGetInfo(*self.handle(), raw.as_mut_ptr().cast())
+            };
+            match crate::status_result(sys::Api::NvAPI_GPU_PerfVfTablesGetInfo, status) {
+                Ok(()) => {
+                    let echoed = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    if echoed != stamp {
+                        last_err = Some(crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_PerfVfTablesGetInfo,
+                            sys::Status::IncompatibleStructVersion,
+                        ));
+                        continue;
+                    }
+                    let count = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    let secondary_count =
+                        u32::from_ne_bytes([raw[0x408], raw[0x409], raw[0x40a], raw[0x40b]]);
+                    let max_secondary = if stamp == NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP {
+                        128
+                    } else {
+                        64
+                    };
+                    if count > 64 || secondary_count > max_secondary {
+                        return Err(crate::NvapiError::new(
+                            sys::Api::NvAPI_GPU_PerfVfTablesGetInfo,
+                            sys::Status::Error,
+                        ));
+                    }
+                    return Ok(PerfVfTablesInfo {
+                        stamp,
+                        count,
+                        secondary_count,
+                        entries_decoded: false,
+                        raw,
+                    });
+                }
+                Err(err) if err.status == sys::Status::IncompatibleStructVersion => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfTablesGetInfo,
+                sys::Status::IncompatibleStructVersion,
+            )
+        }))
+    }
+}
+
+/// One link record decoded from `NvAPI_GPU_GetPCIEInfo` (0xE3795199).
+///
+/// Field names mirror the wire layout; semantics beyond the documented value
+/// sets (speed codes, lane counts, opaque 2-bit flags) are not asserted.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PcieLinkRecord {
+    /// Speed code (`0/2500/5000/8000/16000`; overrides also `32000/64000`).
+    pub speed_max: u32,
+    /// Raw B generation nibble/value or `0xFFFFFFFF` sentinel; `None` for V1.
+    pub gen_b: Option<u32>,
+    /// Maximum lane count (6-bit field).
+    pub width_max: u32,
+    /// Opaque 2-bit B field.
+    pub flags_b: u32,
+    /// Side A speed code.
+    pub speed_a: u32,
+    /// Side A generation; `None` for V1 compressed records.
+    pub gen_a: Option<u32>,
+    /// Side A lane count (6-bit field).
+    pub width_a: u32,
+    /// Opaque 2-bit A field.
+    pub flags_a: u32,
+}
+
+/// V3/V4 trailer fields from `NvAPI_GPU_GetPCIEInfo`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PcieTrailer {
+    pub a4: u32,
+    pub a8: u32,
+    pub flags_ac: u32,
+    pub flag_ac_bit0: bool,
+    /// V4 `link_state_b0` (0..3 observed); `None` for V3.
+    pub mode_b0: Option<u32>,
+}
+
+/// Decoded `NvAPI_GPU_GetPCIEInfo` result.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PcieInfo {
+    /// Accepted stamp sent to the handler and left untouched at `+0x00`.
+    pub stamp: u32,
+    /// Wire layout version (1..=4).
+    pub version: u8,
+    pub records: Vec<PcieLinkRecord>,
+    /// V3/V4 trailer; `None` for V1/V2.
+    pub trailer: Option<PcieTrailer>,
+    /// True for V3/V4: the handler returns OK even if the final
+    /// D3DKMTEscape fails, so zero trailer fields may mean "unavailable", not
+    /// a measured zero.
+    pub trailer_may_be_zero: bool,
+    /// Full raw wire buffer (0x64/0xA4/0xB0/0xB4 bytes for V1..V4); omitted
+    /// from serialized output to keep `get-info` compact.
+    #[cfg_attr(feature = "serde", serde(skip_serializing, default))]
+    pub raw: Vec<u8>,
+}
+
+impl PcieInfo {
+    fn check_stamp(version: u32, expected: u32) -> crate::NvapiResult<()> {
+        if version == expected {
+            Ok(())
+        } else {
+            Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIEInfo,
+                sys::Status::Error,
+            ))
+        }
+    }
+
+    fn decode_record(
+        raw: &sys::gpu::NV_GPU_PCIE_INFO_RECORD,
+    ) -> crate::NvapiResult<PcieLinkRecord> {
+        if raw.width_max > 0x3f || raw.width_a > 0x3f || raw.flags_a > 3 || raw.flags_b > 3 {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIEInfo,
+                sys::Status::Error,
+            ));
+        }
+        Ok(PcieLinkRecord {
+            speed_max: raw.speed_max,
+            gen_b: Some(raw.gen_b),
+            width_max: raw.width_max,
+            flags_b: raw.flags_b,
+            speed_a: raw.speed_a,
+            gen_a: Some(raw.gen_a),
+            width_a: raw.width_a,
+            flags_a: raw.flags_a,
+        })
+    }
+
+    fn decode_record_v1(
+        raw: &sys::gpu::NV_GPU_PCIE_INFO_RECORD_V1,
+    ) -> crate::NvapiResult<PcieLinkRecord> {
+        if raw.width_max > 0x3f || raw.width_a > 0x3f || raw.flags_a > 3 || raw.flags_b > 3 {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIEInfo,
+                sys::Status::Error,
+            ));
+        }
+        Ok(PcieLinkRecord {
+            speed_max: raw.speed_max,
+            gen_b: None,
+            width_max: raw.width_max,
+            flags_b: raw.flags_b,
+            speed_a: raw.speed_a,
+            gen_a: None,
+            width_a: raw.width_a,
+            flags_a: raw.flags_a,
+        })
+    }
+
+    fn from_v4(wire: NV_GPU_PCIE_INFO_V4) -> crate::NvapiResult<Self> {
+        Self::check_stamp(wire.version, NV_GPU_PCIE_INFO_V4_STAMP)?;
+        let raw = wire_bytes(&wire).to_vec();
+        let records = wire
+            .records
+            .iter()
+            .map(Self::decode_record)
+            .collect::<crate::NvapiResult<Vec<_>>>()?;
+        let trailer = PcieTrailer {
+            a4: wire.trailer_a4,
+            a8: wire.trailer_a8,
+            flags_ac: wire.flags_ac,
+            flag_ac_bit0: (wire.flags_ac & 1) != 0,
+            mode_b0: Some(wire.link_state_b0),
+        };
+        Ok(Self {
+            stamp: wire.version,
+            version: 4,
+            records,
+            trailer: Some(trailer),
+            trailer_may_be_zero: true,
+            raw,
+        })
+    }
+
+    fn from_v3(wire: NV_GPU_PCIE_INFO_V3) -> crate::NvapiResult<Self> {
+        Self::check_stamp(wire.version, NV_GPU_PCIE_INFO_V3_STAMP)?;
+        let raw = wire_bytes(&wire).to_vec();
+        let records = wire
+            .records
+            .iter()
+            .map(Self::decode_record)
+            .collect::<crate::NvapiResult<Vec<_>>>()?;
+        let trailer = PcieTrailer {
+            a4: wire.trailer_a4,
+            a8: wire.trailer_a8,
+            flags_ac: wire.flags_ac,
+            flag_ac_bit0: (wire.flags_ac & 1) != 0,
+            mode_b0: None,
+        };
+        Ok(Self {
+            stamp: wire.version,
+            version: 3,
+            records,
+            trailer: Some(trailer),
+            trailer_may_be_zero: true,
+            raw,
+        })
+    }
+
+    fn from_v2(wire: NV_GPU_PCIE_INFO_V2) -> crate::NvapiResult<Self> {
+        Self::check_stamp(wire.version, NV_GPU_PCIE_INFO_V2_STAMP)?;
+        let raw = wire_bytes(&wire).to_vec();
+        let records = wire
+            .records
+            .iter()
+            .map(Self::decode_record)
+            .collect::<crate::NvapiResult<Vec<_>>>()?;
+        Ok(Self {
+            stamp: wire.version,
+            version: 2,
+            records,
+            trailer: None,
+            trailer_may_be_zero: false,
+            raw,
+        })
+    }
+
+    fn from_v1(wire: NV_GPU_PCIE_INFO_V1) -> crate::NvapiResult<Self> {
+        Self::check_stamp(wire.version, NV_GPU_PCIE_INFO_V1_STAMP)?;
+        let raw = wire_bytes(&wire).to_vec();
+        let records = wire
+            .records
+            .iter()
+            .map(Self::decode_record_v1)
+            .collect::<crate::NvapiResult<Vec<_>>>()?;
+        Ok(Self {
+            stamp: wire.version,
+            version: 1,
+            records,
+            trailer: None,
+            trailer_may_be_zero: false,
+            raw,
+        })
+    }
+}
+
+/// Decoded `NvAPI_GPU_GetPCIELtrInfo` (0xD662113A) result.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PcieLtrInfo {
+    /// Raw flags byte written by the handler (bits 0..2).
+    pub flags: u8,
+    /// Bit view of [`Self::flags`].
+    pub flag_bits: [bool; 3],
+    /// RM response field at `+4` (opaque).
+    pub value_a: u16,
+    /// RM response field at `+6` (opaque).
+    pub scale_a: u8,
+    /// RM response field at `+8` (opaque).
+    pub value_b: u16,
+    /// RM response field at `+10` (opaque).
+    pub scale_b: u8,
+}
+
+impl PcieLtrInfo {
+    fn from_wire(wire: NV_GPU_PCIE_LTR_INFO_V1) -> crate::NvapiResult<Self> {
+        if wire.version != NV_GPU_PCIE_LTR_INFO_V1_STAMP {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIELtrInfo,
+                sys::Status::Error,
+            ));
+        }
+        // The handler only writes flags bits 0..2; bits 3..7 stay from the
+        // caller's zero-initialized buffer. Nonzero here means unexpected RMW.
+        if wire.flags & 0xF8 != 0 {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIELtrInfo,
+                sys::Status::Error,
+            ));
+        }
+        Ok(Self {
+            flags: wire.flags,
+            flag_bits: [
+                (wire.flags & 0b001) != 0,
+                (wire.flags & 0b010) != 0,
+                (wire.flags & 0b100) != 0,
+            ],
+            value_a: wire.value_a,
+            scale_a: wire.scale_a,
+            value_b: wire.value_b,
+            scale_b: wire.scale_b,
+        })
+    }
+}
+
+/// Decoded `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (0xA96BDDF9) result.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PcieLinkSwitchErrorInfo {
+    /// RM 0x20801823 subcmd 0x1A (opaque).
+    pub value_a: u32,
+    /// RM 0x20801823 subcmd 0x19 (opaque).
+    pub value_b: u32,
+}
+
+impl PcieLinkSwitchErrorInfo {
+    fn from_wire(wire: NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1) -> crate::NvapiResult<Self> {
+        if wire.version != NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetPCIELinkSwitchErrorInfo,
+                sys::Status::Error,
+            ));
+        }
+        Ok(Self {
+            value_a: wire.value_a,
+            value_b: wire.value_b,
+        })
+    }
+}
+
+impl PhysicalGpu {
+    /// Read-only `NvAPI_GPU_GetPCIEInfo` (0xE3795199) helper.
+    ///
+    /// Tries V4 `0x400B4` (0xB4 B) → V3 `0x300B0` (0xB0 B) → V2 `0x200A4`
+    /// (0xA4 B) → V1 `0x10064` (0x64 B), falling back only on
+    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. Each tier is fully
+    /// zero-initialized with the matching stamp. Widths > 0x3f, flags > 3, or
+    /// a changed echoed stamp are rejected. V3/V4 set `trailer_may_be_zero=true`
+    /// because a failed trailing D3DKMTEscape still returns OK.
+    pub fn pcie_info(&self) -> crate::NvapiResult<PcieInfo> {
+        trace!("gpu.pcie_info()");
+        macro_rules! try_tier {
+            ($ty:ident, $conv:ident) => {{
+                let mut wire = sys::gpu::$ty::default();
+                let status = unsafe {
+                    sys::api::NvAPI_GPU_GetPCIEInfo(
+                        *self.handle(),
+                        std::ptr::from_mut(&mut wire).cast(),
+                    )
+                };
+                match crate::status_result(sys::Api::NvAPI_GPU_GetPCIEInfo, status) {
+                    Ok(()) => return PcieInfo::$conv(wire),
+                    Err(err) if err.status == sys::Status::IncompatibleStructVersion => {}
+                    Err(err) => return Err(err),
+                }
+            }};
+        }
+        try_tier!(NV_GPU_PCIE_INFO_V4, from_v4);
+        try_tier!(NV_GPU_PCIE_INFO_V3, from_v3);
+        try_tier!(NV_GPU_PCIE_INFO_V2, from_v2);
+        try_tier!(NV_GPU_PCIE_INFO_V1, from_v1);
+        Err(crate::NvapiError::new(
+            sys::Api::NvAPI_GPU_GetPCIEInfo,
+            sys::Status::IncompatibleStructVersion,
+        ))
+    }
+
+    /// Read-only `NvAPI_GPU_GetPCIELtrInfo` (0xD662113A) helper.
+    ///
+    /// Exact stamp `0x10010` (16 B); zero-inits the full buffer and validates
+    /// the echoed stamp and that flags bits 3..7 stayed zero.
+    pub fn pcie_ltr_info(&self) -> crate::NvapiResult<PcieLtrInfo> {
+        trace!("gpu.pcie_ltr_info()");
+        let mut wire = NV_GPU_PCIE_LTR_INFO_V1::default();
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetPCIELtrInfo(*self.handle(), std::ptr::from_mut(&mut wire).cast())
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPCIELtrInfo, status)?;
+        PcieLtrInfo::from_wire(wire)
+    }
+
+    /// Read-only `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (0xA96BDDF9) helper.
+    ///
+    /// Exact stamp `0x1000C` (12 B); zero-inits before the call so a failed
+    /// call cannot leak a partial `value_a`.
+    pub fn pcie_link_switch_error_info(&self) -> crate::NvapiResult<PcieLinkSwitchErrorInfo> {
+        trace!("gpu.pcie_link_switch_error_info()");
+        let mut wire = NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1::default();
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetPCIELinkSwitchErrorInfo(
+                *self.handle(),
+                std::ptr::from_mut(&mut wire).cast(),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPCIELinkSwitchErrorInfo, status)?;
+        PcieLinkSwitchErrorInfo::from_wire(wire)
+    }
+}
+
+/// Neutral VBIOS OEM strings from `NvAPI_GPU_GetVbiosOemInfo` (0xBCA92AD5).
+///
+/// Slot names mirror the API output offsets (`slot0` at +0x04, `slot2` at
+/// +0x44, `slot3` at +0x84; slot 1 is omitted by the handler). The values are
+/// opaque OEM strings, not mapped to BIT parser fields.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VbiosOemInfo {
+    pub slot0: String,
+    pub slot2: String,
+    pub slot3: String,
+}
+
+fn short_string_to_string(s: &sys::types::NvAPI_ShortString) -> String {
+    // str_bytes stops at the first NUL or 64 bytes; lossy conversion never panics.
+    s.to_string_lossy().into_owned()
+}
+
+impl PhysicalGpu {
+    /// Read-only `NvAPI_GPU_GetVbiosOemInfo` (0xBCA92AD5) helper.
+    ///
+    /// Requires exact stamp `0x100C4` (196 B). Zero-inits the full struct so
+    /// bytes after each NUL remain deterministic; strings preserve whitespace
+    /// and invalid UTF-8 is replaced lossily.
+    pub fn vbios_oem_info(&self) -> crate::NvapiResult<VbiosOemInfo> {
+        trace!("gpu.vbios_oem_info()");
+        let mut wire = NV_GPU_VBIOS_OEM_INFO_V1::default();
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetVbiosOemInfo(
+                *self.handle(),
+                std::ptr::from_mut(&mut wire).cast(),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetVbiosOemInfo, status)?;
+        if wire.version.data != NV_GPU_VBIOS_OEM_INFO_V1_STAMP {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_GetVbiosOemInfo,
+                sys::Status::Error,
+            ));
+        }
+        Ok(VbiosOemInfo {
+            slot0: short_string_to_string(&wire.slot0),
+            slot2: short_string_to_string(&wire.slot2),
+            slot3: short_string_to_string(&wire.slot3),
+        })
+    }
+
+    /// Read-only `NvAPI_GPU_GetVbiosMxmVersion` (0xE1D5DABA) helper.
+    ///
+    /// The handler takes a raw `*mut u32` (no version stamp) and returns the
+    /// private `BIOS_GET_INFO` index-6 dword. Values and units are unproven;
+    /// `0` does not prove a non-MXM board.
+    pub fn vbios_mxm_version(&self) -> crate::NvapiResult<u32> {
+        trace!("gpu.vbios_mxm_version()");
+        let mut version = 0u32;
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetVbiosMxmVersion(
+                *self.handle(),
+                std::ptr::from_mut(&mut version).cast(),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetVbiosMxmVersion, status)?;
+        Ok(version)
+    }
+}
+
+fn wire_bytes<T>(value: &T) -> &[u8] {
+    // SAFETY: all callers pass #[repr(C)] fully initialized wire structs with
+    // no implicit padding; length is exactly size_of::<T>().
+    unsafe {
+        core::slice::from_raw_parts((value as *const T).cast::<u8>(), core::mem::size_of::<T>())
+    }
+}
+
+#[cfg(test)]
+mod promoted_helper_tests {
+    use super::*;
+    use crate::PowerConnectorStatus;
+
+    #[test]
+    fn perf_vf_tables_layout_constants_pin_sizes_and_stamps() {
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP, 0x0001_0A0C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE, 0x0A0C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP, 0x0002_100C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE, 0x100C);
+        // The high-level parser reads counts at +0x04 and +0x408; both tiers
+        // must at least cover that header area (guards against size typos).
+        assert!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE >= 0x40C);
+        assert!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE >= 0x40C);
+    }
+
+    #[test]
+    fn raw_status_structs_expose_array() {
+        let p = PerfClockControlStatus {
+            out0: 1,
+            out1: 1,
+            out2: 0,
+        };
+        assert_eq!(p.as_array(), [1, 1, 0]);
+        let c = PowerConnectorStatus {
+            out0: 0,
+            out1: 0,
+            out2: 0,
+        };
+        assert_eq!(c.as_array(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn pcie_wire_layout_constants_pin_sizes_offsets_stamps() {
+        use core::mem::size_of;
+        assert_eq!(NV_GPU_PCIE_INFO_V1_STAMP, 0x0001_0064);
+        assert_eq!(NV_GPU_PCIE_INFO_V2_STAMP, 0x0002_00A4);
+        assert_eq!(NV_GPU_PCIE_INFO_V3_STAMP, 0x0003_00B0);
+        assert_eq!(NV_GPU_PCIE_INFO_V4_STAMP, 0x0004_00B4);
+        assert_eq!(NV_GPU_PCIE_LTR_INFO_V1_STAMP, 0x0001_0010);
+        assert_eq!(NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP, 0x0001_000C);
+        assert_eq!(size_of::<NV_GPU_PCIE_INFO_V1>(), 0x64);
+        assert_eq!(size_of::<NV_GPU_PCIE_INFO_V2>(), 0xA4);
+        assert_eq!(size_of::<NV_GPU_PCIE_INFO_V3>(), 0xB0);
+        assert_eq!(size_of::<NV_GPU_PCIE_INFO_V4>(), 0xB4);
+        assert_eq!(size_of::<NV_GPU_PCIE_LTR_INFO_V1>(), 0x10);
+        assert_eq!(size_of::<NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1>(), 0x0C);
+    }
+
+    #[test]
+    fn pcie_v4_fixture_decodes_records_and_trailer() {
+        let mut wire = NV_GPU_PCIE_INFO_V4::default();
+        wire.records[0] = sys::gpu::NV_GPU_PCIE_INFO_RECORD {
+            speed_max: 16000,
+            gen_b: 4,
+            width_max: 8,
+            flags_b: 0,
+            speed_a: 16000,
+            gen_a: 4,
+            width_a: 8,
+            flags_a: 0,
+        };
+        wire.records[1].speed_max = 2500;
+        wire.records[1].gen_b = 1;
+        wire.records[1].speed_a = 64000;
+        wire.records[1].gen_a = 6;
+        wire.records[2].gen_b = 0xFFFF_FFFF;
+        wire.trailer_a4 = 0x1111_2222;
+        wire.trailer_a8 = 0x3333_4444;
+        wire.flags_ac = 1;
+        wire.link_state_b0 = 2;
+        let decoded = PcieInfo::from_v4(wire).unwrap();
+        assert_eq!(decoded.stamp, 0x0004_00B4);
+        assert_eq!(decoded.version, 4);
+        assert_eq!(decoded.records.len(), 5);
+        assert_eq!(decoded.records[0].speed_max, 16000);
+        assert_eq!(decoded.records[0].gen_b, Some(4));
+        assert_eq!(decoded.records[1].gen_a, Some(6));
+        assert_eq!(decoded.records[2].gen_b, Some(0xFFFF_FFFF));
+        let trailer = decoded.trailer.as_ref().unwrap();
+        assert_eq!(trailer.a4, 0x1111_2222);
+        assert_eq!(trailer.a8, 0x3333_4444);
+        assert!(trailer.flag_ac_bit0);
+        assert_eq!(trailer.mode_b0, Some(2));
+        assert!(decoded.trailer_may_be_zero);
+        assert_eq!(decoded.raw.len(), 0xB4);
+
+        let mut wrong = NV_GPU_PCIE_INFO_V4::default();
+        wrong.version = NV_GPU_PCIE_INFO_V3_STAMP;
+        assert_eq!(
+            PcieInfo::from_v4(wrong).unwrap_err().status,
+            sys::Status::Error
+        );
+    }
+
+    #[test]
+    fn pcie_v1_v2_v3_fixture_normalization() {
+        let mut v1 = NV_GPU_PCIE_INFO_V1::default();
+        v1.records[0] = sys::gpu::NV_GPU_PCIE_INFO_RECORD_V1 {
+            speed_max: 2500,
+            width_max: 4,
+            flags_b: 1,
+            speed_a: 5000,
+            width_a: 8,
+            flags_a: 2,
+        };
+        let decoded_v1 = PcieInfo::from_v1(v1).unwrap();
+        assert_eq!(decoded_v1.version, 1);
+        assert_eq!(decoded_v1.records.len(), 4);
+        assert_eq!(decoded_v1.records[0].gen_a, None);
+        assert_eq!(decoded_v1.records[0].gen_b, None);
+        assert_eq!(decoded_v1.records[0].width_max, 4);
+        assert_eq!(decoded_v1.records[0].speed_a, 5000);
+        assert_eq!(decoded_v1.records[0].width_a, 8);
+        assert_eq!(decoded_v1.records[0].flags_a, 2);
+        assert!(decoded_v1.trailer.is_none());
+        assert!(!decoded_v1.trailer_may_be_zero);
+        assert_eq!(decoded_v1.raw.len(), 0x64);
+
+        let v2 = NV_GPU_PCIE_INFO_V2::default();
+        let decoded_v2 = PcieInfo::from_v2(v2).unwrap();
+        assert_eq!(decoded_v2.version, 2);
+        assert_eq!(decoded_v2.records.len(), 5);
+        assert!(decoded_v2.trailer.is_none());
+        assert!(!decoded_v2.trailer_may_be_zero);
+        assert_eq!(decoded_v2.raw.len(), 0xA4);
+
+        let mut v3 = NV_GPU_PCIE_INFO_V3::default();
+        v3.flags_ac = 0;
+        let decoded_v3 = PcieInfo::from_v3(v3).unwrap();
+        assert_eq!(decoded_v3.version, 3);
+        assert_eq!(decoded_v3.records.len(), 5);
+        let trailer = decoded_v3.trailer.as_ref().unwrap();
+        assert_eq!(trailer.mode_b0, None);
+        assert!(!trailer.flag_ac_bit0);
+        assert!(decoded_v3.trailer_may_be_zero);
+        assert_eq!(decoded_v3.raw.len(), 0xB0);
+    }
+
+    #[test]
+    fn pcie_ltr_fixture_rmw_copy_and_padding() {
+        let wire = NV_GPU_PCIE_LTR_INFO_V1 {
+            version: NV_GPU_PCIE_LTR_INFO_V1_STAMP,
+            flags: 0b101,
+            _pad0: 0,
+            value_a: 0x1234,
+            scale_a: 7,
+            _pad1: 0,
+            value_b: 0xABCD,
+            scale_b: 9,
+            _pad2: [0; 3],
+        };
+        let decoded = PcieLtrInfo::from_wire(wire).unwrap();
+        assert_eq!(decoded.flags, 0b101);
+        assert_eq!(decoded.flag_bits, [true, false, true]);
+        assert_eq!(decoded.value_a, 0x1234);
+        assert_eq!(decoded.scale_a, 7);
+        assert_eq!(decoded.value_b, 0xABCD);
+        assert_eq!(decoded.scale_b, 9);
+        assert_eq!(wire_bytes(&wire).len(), 0x10);
+
+        let mut bad_flags = wire;
+        bad_flags.flags = 0x80;
+        assert_eq!(
+            PcieLtrInfo::from_wire(bad_flags).unwrap_err().status,
+            sys::Status::Error
+        );
+        let mut bad_stamp = wire;
+        bad_stamp.version = 0;
+        assert_eq!(
+            PcieLtrInfo::from_wire(bad_stamp).unwrap_err().status,
+            sys::Status::Error
+        );
+    }
+
+    #[test]
+    fn pcie_link_switch_fixture_and_stamp_mismatch() {
+        let wire = NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1 {
+            version: NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP,
+            value_a: 0xAABB_CCDD,
+            value_b: 0x1122_3344,
+        };
+        let decoded = PcieLinkSwitchErrorInfo::from_wire(wire).unwrap();
+        assert_eq!(decoded.value_a, 0xAABB_CCDD);
+        assert_eq!(decoded.value_b, 0x1122_3344);
+        assert_eq!(wire_bytes(&wire).len(), 0x0C);
+        let mut bad = wire;
+        bad.version = NV_GPU_PCIE_INFO_V1_STAMP;
+        assert_eq!(
+            PcieLinkSwitchErrorInfo::from_wire(bad).unwrap_err().status,
+            sys::Status::Error
+        );
+    }
+
+    #[test]
+    fn vbios_oem_info_short_string_decoding() {
+        let mut s = sys::types::NvAPI_ShortString::default();
+        for (dst, src) in s.iter_mut().zip(b"GPU Board".iter()) {
+            *dst = *src as _;
+        }
+        assert_eq!(short_string_to_string(&s), "GPU Board");
+
+        // NUL terminates: trailing bytes after the first NUL do not leak.
+        let mut terminated = sys::types::NvAPI_ShortString::default();
+        for (dst, src) in terminated.iter_mut().zip(b"NVIDIA\0hidden".iter()) {
+            *dst = *src as _;
+        }
+        assert_eq!(short_string_to_string(&terminated), "NVIDIA");
+
+        // Full 64-byte non-NUL field decodes without panic (lossy).
+        let mut full = sys::types::NvAPI_ShortString::default();
+        for (i, dst) in full.iter_mut().enumerate() {
+            *dst = if i % 2 == 0 { 0xFFu8 } else { b'A' } as _;
+        }
+        let decoded = short_string_to_string(&full);
+        assert_eq!(decoded.chars().count(), 64);
+        assert_eq!(
+            sys::gpu::NV_GPU_VBIOS_OEM_INFO_V1::default().version.data,
+            0x0001_00C4
+        );
     }
 }

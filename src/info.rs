@@ -126,3 +126,41 @@ impl RawConversion for sys::sysgeneral::NV_CHIPSET_INFO_v4 {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Promoted safe read-only helpers (canonical info/sys home).
+// ---------------------------------------------------------------------------
+
+use sys::sysgeneral::NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1;
+
+/// Driver version and build-branch strings returned by
+/// `NvAPI_SYS_GetDriverAndBranchVersionEx` (`0xbf75a81e`, Linux-only).
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DriverAndBranchVersionEx {
+    /// Driver version string (V1 output at +0x04). Live Linux 620.73.04:
+    /// `"620.73.04"`.
+    pub driver_version: String,
+    /// Driver build branch string (V1 output at +0x44). Live Linux 620.73.04:
+    /// `"r621_20"`.
+    pub build_branch: String,
+}
+
+/// Reads the driver version and build branch through
+/// `NvAPI_SYS_GetDriverAndBranchVersionEx` (0xBF75A81E).
+///
+/// The Linux NVAPI shim exposes this ID (absent from every Windows nvapi64
+/// table we hold); on platforms where QI resolution fails the call returns
+/// `NVAPI_NO_IMPLEMENTATION (-3)`. The V1 layout (stamp `0x0001_0084`, 132
+/// bytes, two 64-byte `NvAPI_ShortString` fields) is verified against the
+/// 620.73.04 handler `0x7db00`; see `sys::unwrapped`.
+pub fn driver_and_branch_version_ex() -> crate::NvapiResult<DriverAndBranchVersionEx> {
+    trace!("driver_and_branch_version_ex()");
+    let mut raw = NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1::default();
+    let status = unsafe { sys::api::NvAPI_SYS_GetDriverAndBranchVersionEx(&mut raw) };
+    crate::status_result(sys::Api::NvAPI_SYS_GetDriverAndBranchVersionEx, status)?;
+    Ok(DriverAndBranchVersionEx {
+        driver_version: String::from(raw.driver_version),
+        build_branch: String::from(raw.build_branch),
+    })
+}

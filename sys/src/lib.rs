@@ -70,6 +70,7 @@ pub mod api {
     pub use crate::gpu::illumination::*;
 
     pub use crate::drs::*;
+    pub use crate::gpu::power::*;
     pub use crate::gpu::pstate::*;
     pub use crate::gpu::thermal::*;
     pub use crate::gpu::*;

@@ -120,6 +120,12 @@ pub struct GpuInfo {
     pub overvolt_limits: Vec<OvervoltLimit>,
     pub vfp_limits: BTreeMap<ClockDomain, VfpRange>,
     pub connected_displays: Vec<DisplayId>,
+    /// Read-only `NvAPI_GPU_GetPCIEInfo` (0xE3795199) link-capability records.
+    /// `None` when the API is unavailable/unsupported or layout validation fails.
+    pub pcie_info: Option<crate::PcieInfo>,
+    /// Read-only `NvAPI_GPU_GetPCIELtrInfo` (0xD662113A) LTR configuration/status
+    /// fields. `None` when unavailable/unsupported or validation fails.
+    pub pcie_ltr: Option<crate::PcieLtrInfo>,
 }
 
 impl GpuInfo {
@@ -232,6 +238,9 @@ pub struct GpuStatus {
     /// bounds, PstateSelect pins (see `select_pstate`), voltage locks. The
     /// full 7-entry table lives in `GpuSettings.vfp_locks` / get-lock-status.
     pub vfp_locks: BTreeMap<PerfLimitId, ClockLockEntry>,
+    /// Read-only `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (0xA96BDDF9) live
+    /// link-switch state/error dwords. `None` when unavailable/unsupported.
+    pub pcie_link_switch_error_info: Option<crate::PcieLinkSwitchErrorInfo>,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -295,6 +304,41 @@ impl Gpu {
     /// layouts are unmodeled).
     pub fn perf_vf_tables_info(&self) -> crate::Result<PerfVfTablesInfo> {
         self.gpu.perf_vf_tables_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetPCIEInfo` (0xE3795199) helper.
+    pub fn pcie_info(&self) -> crate::Result<crate::PcieInfo> {
+        self.gpu.pcie_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetPCIELtrInfo` (0xD662113A) helper.
+    pub fn pcie_ltr_info(&self) -> crate::Result<crate::PcieLtrInfo> {
+        self.gpu.pcie_ltr_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (0xA96BDDF9) helper.
+    pub fn pcie_link_switch_error_info(&self) -> crate::Result<crate::PcieLinkSwitchErrorInfo> {
+        self.gpu.pcie_link_switch_error_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetVbiosOemInfo` (0xBCA92AD5) helper.
+    pub fn vbios_oem_info(&self) -> crate::Result<crate::VbiosOemInfo> {
+        self.gpu.vbios_oem_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_GetVbiosMxmVersion` (0xE1D5DABA) helper.
+    pub fn vbios_mxm_version(&self) -> crate::Result<u32> {
+        self.gpu.vbios_mxm_version().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_VoltVoltPoliciesGetInfo` (0xD57B3B) helper.
+    pub fn volt_policies_info(&self) -> crate::Result<crate::VoltPoliciesInfo> {
+        self.gpu.volt_policies_info().map_err(Into::into)
+    }
+
+    /// Read-only `NvAPI_GPU_VoltVoltPoliciesGetStatus` (0x8D877B8F) helper.
+    pub fn volt_policies_status(&self, mask_seed: u32) -> crate::Result<crate::VoltPoliciesStatus> {
+        self.gpu.volt_policies_status(mask_seed).map_err(Into::into)
     }
 
     /// ADC device directory + live channel readings — hi composite of
@@ -429,6 +473,8 @@ impl Gpu {
                 self.gpu.display_ids_connected(ConnectedIdsFlags::empty()),
             )?
             .unwrap_or_else(|_| Default::default()),
+            pcie_info: self.gpu.pcie_info().ok(),
+            pcie_ltr: self.gpu.pcie_ltr_info().ok(),
         })
     }
 
@@ -665,6 +711,7 @@ impl Gpu {
                     .collect(),
                 Err(..) => Default::default(),
             },
+            pcie_link_switch_error_info: self.gpu.pcie_link_switch_error_info().ok(),
         })
     }
 
@@ -1741,10 +1788,27 @@ impl Gpu {
     }
 
     /// VBIOS security info via `NvAPI_GPU_GetVbiosSecurityInfo` (0x8d3ac6b9,
-    /// struct stamp 0x1000C; 621.40 also accepts 0x21010/0x31014). Returns
-    /// the raw flags dword plus decoded status/mode/day/month/year fields.
+    /// V1 stamp 0x1000C). Returns the raw flags dword plus decoded
+    /// status/mode/day/month/year fields.
     pub fn vbios_security_info(&self) -> crate::NvapiResult<crate::VbiosSecurityInfo> {
         self.gpu.vbios_security_info()
+    }
+
+    /// VBIOS security info V2 (stamp 0x21010, 0x1010 B) with the second date
+    /// and RM slot-1 `escDataOEMInfo` string.
+    pub fn vbios_security_info_v2(&self) -> crate::NvapiResult<crate::VbiosSecurityInfoV2> {
+        self.gpu.vbios_security_info_v2()
+    }
+
+    /// VBIOS security info V3 (stamp 0x31014, 0x1014 B) with the trailing
+    /// auxiliary words.
+    pub fn vbios_security_info_v3(&self) -> crate::NvapiResult<crate::VbiosSecurityInfoV3> {
+        self.gpu.vbios_security_info_v3()
+    }
+
+    /// Best-effort VBIOS security read: V3, then V2, then V1 fallback.
+    pub fn vbios_security_info_ex(&self) -> crate::NvapiResult<crate::VbiosSecurityInfoEx> {
+        self.gpu.vbios_security_info_ex()
     }
 
     /// VBIOS security configuration word via

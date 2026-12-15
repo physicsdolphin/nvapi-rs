@@ -216,8 +216,102 @@ pub mod undocumented {
     use super::NV_I2C_SPEED;
     use crate::prelude_::*;
 
+    /// V1 EX stamp (`version = 1`, size `0x30` = 48 B).
+    pub const NV_I2C_INFO_EX_V1_STAMP: u32 = 0x0001_0030;
+    /// V2 EX stamp (`version = 2`, size `0x38` = 56 B).
+    pub const NV_I2C_INFO_EX_V2_STAMP: u32 = 0x0002_0038;
+    /// V3 EX stamp (`version = 3`, size `0x40` = 64 B).
+    pub const NV_I2C_INFO_EX_V3_STAMP: u32 = 0x0003_0040;
+
     nvstruct! {
-        /// Used in NvAPI_I2CRead() and NvAPI_I2CWrite()
+        /// V1 EX parameter layout (48 B) accepted by the shared I2C helper
+        /// `0x18017D7E0` at exact stamp [`NV_I2C_INFO_EX_V1_STAMP`].
+        ///
+        /// Matches the classic [`super::NV_I2C_INFO_V1`] wire layout: version +
+        /// routing header at +0x00, `pbI2cRegAddress` at +0x10, `pbData` at
+        /// +0x20, `cbSize` at +0x28 and `i2cSpeed` at +0x2C.
+        #[nv_unchecked]
+        pub struct NV_I2C_INFO_EX_V1 {
+            /// The structure version.
+            pub version: NvVersion,
+            /// The Display Mask of the concerned display.
+            pub displayMask: u32,
+            /// This flag indicates either the DDC port (TRUE) or the communication port
+            /// (FALSE) of the concerned display.
+            pub bIsDDCPort: u8,
+            /// The address of the I2C slave.  The address should be shifted left by one.  Fo
+            /// example, the I2C address 0x50, often used for reading EDIDs, would be stored
+            /// here as 0xA0.  This matches the position within the byte sent by the master,
+            /// the last bit is reserved to specify the read or write direction.
+            pub i2cDevAddress: u8,
+            #[nv_align(16, usize)]
+            pub padding0: [u8; ALIGN],
+            /// The I2C target register address.  May be NULL, which indicates no register
+            /// address should be sent.
+            pub pbI2cRegAddress: *const u8,
+            /// The size in bytes of target register address.  If pbI2cRegAddress is NULL, this
+            /// field must be 0.
+            pub regAddrSize: u32,
+            #[nv_align(32, usize)]
+            pub padding1: [u8; ALIGN],
+            /// The buffer of data which is to be read or written (depending on the command).
+            pub pbData: *mut u8,
+            /// The size of the data buffer, pbData, to be read or written.
+            pub cbSize: u32,
+            /// Deprecated - must be set to `NVAPI_I2C_SPEED_DEPRECATED`.
+            pub i2cSpeed: u32,
+        }
+    }
+
+    nvstruct! {
+        /// V2 EX parameter layout (56 B) accepted at exact stamp
+        /// [`NV_I2C_INFO_EX_V2_STAMP`].  Extends V1 with `i2cSpeedKhz` at
+        /// +0x30 and trailing padding to +0x38.
+        #[nv_unchecked]
+        pub struct NV_I2C_INFO_EX_V2 {
+            /// The structure version.
+            pub version: NvVersion,
+            /// The Display Mask of the concerned display.
+            pub displayMask: u32,
+            /// This flag indicates either the DDC port (TRUE) or the communication port
+            /// (FALSE) of the concerned display.
+            pub bIsDDCPort: u8,
+            /// The address of the I2C slave.  The address should be shifted left by one.  Fo
+            /// example, the I2C address 0x50, often used for reading EDIDs, would be stored
+            /// here as 0xA0.  This matches the position within the byte sent by the master,
+            /// the last bit is reserved to specify the read or write direction.
+            pub i2cDevAddress: u8,
+            #[nv_align(16, usize)]
+            pub padding0: [u8; ALIGN],
+            /// The I2C target register address.  May be NULL, which indicates no register
+            /// address should be sent.
+            pub pbI2cRegAddress: *const u8,
+            /// The size in bytes of target register address.  If pbI2cRegAddress is NULL, this
+            /// field must be 0.
+            pub regAddrSize: u32,
+            #[nv_align(32, usize)]
+            pub padding1: [u8; ALIGN],
+            /// The buffer of data which is to be read or written (depending on the command).
+            pub pbData: *mut u8,
+            /// The size of the data buffer, pbData, to be read or written.
+            pub cbSize: u32,
+            /// Deprecated - must be set to `NVAPI_I2C_SPEED_DEPRECATED`.
+            pub i2cSpeed: u32,
+            /// The target speed of the transaction in (kHz) (Chosen from the enum `NV_I2C_SPEED`).
+            pub i2cSpeedKhz: NV_I2C_SPEED,
+            #[nv_align(32, usize)]
+            pub padding2: [u8; ALIGN],
+        }
+    }
+
+    nvstruct! {
+        /// V3 EX parameter layout (64 B) accepted at exact stamp
+        /// [`NV_I2C_INFO_EX_V3_STAMP`] by helper `0x18017D7E0`.
+        ///
+        /// Layout verified from the 621.40 helper accesses: `cbSize` at +0x28,
+        /// `i2cSpeed` at +0x2C, `i2cSpeedKhz` at +0x30, `portId` at +0x34 and
+        /// `bIsPortIdSet` at +0x38.  (The old RE'd `pbRead` field shifted
+        /// every field from +0x28 onward and has been removed.)
         #[nv_unchecked]
         pub struct NV_I2C_INFO_EX_V3 {
             /// The structure version.
@@ -244,10 +338,10 @@ pub mod undocumented {
             pub padding1: [u8; ALIGN],
             /// The buffer of data which is to be read or written (depending on the command).
             pub pbData: *mut u8,
-            /// bytes to read ??? seems required on write too
-            pub pbRead: u32,
             /// The size of the data buffer, pbData, to be read or written.
             pub cbSize: u32,
+            /// Deprecated - must be set to `NVAPI_I2C_SPEED_DEPRECATED`.
+            pub i2cSpeed: u32,
             /// The target speed of the transaction in (kHz) (Chosen from the enum `NV_I2C_SPEED`).
             pub i2cSpeedKhz: NV_I2C_SPEED,
             /// The portid on which device is connected (remember to set bIsPortIdSet if this value is set)
@@ -263,12 +357,22 @@ pub mod undocumented {
         }
     }
 
-    nvversion! { @=NV_I2C_INFO_EX NV_I2C_INFO_EX_V3(3) }
+    nvversion! { @NV_I2C_INFO_EX_V1(1) = 0x30 }
+    nvversion! { @NV_I2C_INFO_EX_V2(2) = 0x38 }
+    nvversion! { @=NV_I2C_INFO_EX NV_I2C_INFO_EX_V3(3) = 0x40 }
 
     nvapi! {
         pub type NvAPI_I2CReadExFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pI2cInfo: *mut NV_I2C_INFO_EX, pData: *mut u32) -> NvAPI_Status;
 
         /// Undocumented function. `pData` is often `{ 1, 0 }`?
+        ///
+        /// # VERSION GATE (Windows 621.40 handlers `0x1801BF460` -> helper `0x18017D7E0`)
+        ///
+        /// The shared helper accepts exact stamps `0x10030` (V1, 48 B),
+        /// `0x20038` (V2, 56 B) and `0x30040` (V3, 64 B); any other stamp
+        /// returns `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. The V3 layout
+        /// matches the handler (`cbSize@0x28`, `i2cSpeed@0x2C`,
+        /// `i2cSpeedKhz@0x30`, `portId@0x34`, `bIsPortIdSet@0x38`).
         pub unsafe fn NvAPI_I2CReadEx;
     }
 
@@ -276,6 +380,13 @@ pub mod undocumented {
         pub type NvAPI_I2CWriteExFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pI2cInfo: *mut NV_I2C_INFO_EX, pData: *mut u32) -> NvAPI_Status;
 
         /// Undocumented function. `pData` is often `{ 1, 0 }`?
+        ///
+        /// # VERSION GATE (Windows 621.40 handlers `0x1801BF8B0` -> helper `0x18017D7E0`)
+        ///
+        /// Same stamp ladder as [`NvAPI_I2CReadEx`]: exact `0x10030` (V1,
+        /// 48 B), `0x20038` (V2, 56 B), `0x30040` (V3, 64 B); other stamps
+        /// return `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`. Direction is
+        /// carried by this entry point, not by a struct field.
         pub unsafe fn NvAPI_I2CWriteEx;
     }
 }
@@ -332,4 +443,62 @@ pub mod driver_v1 {
     pub const NV_I2C_INFO_DRIVER_V3_STAMP: u32 = 0x3_0040;
 
     const _: () = assert!(size_of::<NV_I2C_INFO_DRIVER_V3>() == 0x40);
+}
+
+#[cfg(test)]
+mod i2c_ex_layout_tests {
+    use super::undocumented::*;
+    use crate::nvapi::StructVersion;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn ex_family_sizes_and_stamps() {
+        assert_eq!(size_of::<NV_I2C_INFO_EX_V1>(), 0x30);
+        assert_eq!(size_of::<NV_I2C_INFO_EX_V2>(), 0x38);
+        assert_eq!(size_of::<NV_I2C_INFO_EX_V3>(), 0x40);
+        assert_eq!(size_of::<NV_I2C_INFO_EX>(), 0x40);
+
+        assert_eq!(NV_I2C_INFO_EX_V1_STAMP, 0x0001_0030);
+        assert_eq!(NV_I2C_INFO_EX_V2_STAMP, 0x0002_0038);
+        assert_eq!(NV_I2C_INFO_EX_V3_STAMP, 0x0003_0040);
+        assert_eq!(
+            <NV_I2C_INFO_EX_V1 as StructVersion<1>>::NVAPI_VERSION.data,
+            0x0001_0030
+        );
+        assert_eq!(
+            <NV_I2C_INFO_EX_V2 as StructVersion<2>>::NVAPI_VERSION.data,
+            0x0002_0038
+        );
+        assert_eq!(
+            <NV_I2C_INFO_EX_V3 as StructVersion<3>>::NVAPI_VERSION.data,
+            0x0003_0040
+        );
+        // Default alias resolves to V3 with the 0x30040 stamp.
+        assert_eq!(NV_I2C_INFO_EX::default().version.data, 0x0003_0040);
+    }
+
+    #[test]
+    fn ex_v3_layout_matches_handler_offsets() {
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, version), 0x00);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, displayMask), 0x04);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, pbI2cRegAddress), 0x10);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, pbData), 0x20);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, cbSize), 0x28);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, i2cSpeed), 0x2C);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, i2cSpeedKhz), 0x30);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, portId), 0x34);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V3, bIsPortIdSet), 0x38);
+    }
+
+    #[test]
+    fn ex_v1_v2_layouts_match_classic_family() {
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V1, pbI2cRegAddress), 0x10);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V1, pbData), 0x20);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V1, cbSize), 0x28);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V1, i2cSpeed), 0x2C);
+
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V2, cbSize), 0x28);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V2, i2cSpeed), 0x2C);
+        assert_eq!(offset_of!(NV_I2C_INFO_EX_V2, i2cSpeedKhz), 0x30);
+    }
 }

@@ -1390,3 +1390,669 @@ mod remediation_group2_power_tests {
         assert!(!out2[2].contributes_to_total());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Promoted safe read-only helpers (canonical power family home).
+// ---------------------------------------------------------------------------
+
+use crate::sys::gpu::power::{
+    NV_GPU_VOLT_POLICIES_INFO_V1, NV_GPU_VOLT_POLICIES_INFO_V1_STAMP,
+    NV_GPU_VOLT_POLICIES_STATUS_V1, NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP,
+    NV_GPU_VOLT_POLICIES_STATUS_V2, NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP,
+    NV_GPU_VOLT_POLICIES_STATUS_V3, NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
+};
+use crate::{PhysicalGpu, sys};
+use log::trace;
+/// Three raw output dwords from `NvAPI_GPU_GetPowerConnectorStatus`
+/// (0xBF739FFF).
+///
+/// The handler (620.73.04 `0x54a60`) takes `(hGpu, out0*, out1*, out2*)` with
+/// each output pointer optional and no version stamp, issuing RM control
+/// `0x2080a020` variant `0x72` (20-byte internal request). Field semantics are
+/// undecoded; live GB10 status 0 returned zeros for every output.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PowerConnectorStatus {
+    /// First output dword (live GB10: `0`).
+    pub out0: u32,
+    /// Second output dword (live GB10: `0`).
+    pub out1: u32,
+    /// Third output dword (live GB10: `0`).
+    pub out2: u32,
+}
+
+impl PowerConnectorStatus {
+    /// Raw output tuple as returned by the handler.
+    pub const fn as_array(&self) -> [u32; 3] {
+        [self.out0, self.out1, self.out2]
+    }
+}
+
+impl PhysicalGpu {
+    /// Read-only helper for `NvAPI_GPU_GetPowerConnectorStatus` (0xBF739FFF).
+    ///
+    /// Safe wrapper around the handler-evidenced `(hGpu, out0*, out1*, out2*)`
+    /// GET shape (620.73.04 handler `0x54a60`; all outputs optional; no version
+    /// stamp gate; RM control variant `0x72`). Returns the three raw dwords;
+    /// semantics are undecoded (live GB10 status 0: all zeros).
+    pub fn power_connector_status(&self) -> crate::NvapiResult<PowerConnectorStatus> {
+        trace!("gpu.power_connector_status()");
+        let mut out0 = 0u32;
+        let mut out1 = 0u32;
+        let mut out2 = 0u32;
+        let status = unsafe {
+            sys::api::NvAPI_GPU_GetPowerConnectorStatus(
+                *self.handle(),
+                &mut out0,
+                &mut out1,
+                &mut out2,
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_GetPowerConnectorStatus, status)?;
+        Ok(PowerConnectorStatus { out0, out1, out2 })
+    }
+}
+
+/// One present policy descriptor from `NvAPI_GPU_VoltVoltPoliciesGetInfo`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoltPoliciesInfoEntry {
+    /// Policy slot index (0..32) from the returned mask.
+    pub slot: usize,
+    /// Encoded policy type 0..6 (raw {1,2,3,4,5,7,8} -> {0..6}).
+    pub type_code: u32,
+    /// Opaque 132-byte payload after `type_code` (wire entry stride 136 B).
+    pub payload: Vec<u8>,
+}
+
+impl VoltPoliciesInfoEntry {
+    /// Raw payload viewed as 33 little/native-endian dwords; no semantic labels.
+    pub fn payload_dwords(&self) -> Vec<u32> {
+        self.payload
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+/// Decoded `NvAPI_GPU_VoltVoltPoliciesGetInfo` (0xD57B3B) result.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoltPoliciesInfo {
+    /// Echoed stamp (`0x1114C`).
+    pub stamp: u32,
+    /// Layout label, `"v1|4428"`.
+    pub layout: String,
+    /// OR-accumulated present-policy mask.
+    pub mask: u32,
+    /// Driver-selected policy index (0..32 expected; unvalidated wire byte).
+    pub selected_index: u8,
+    /// Entries for set mask bits only.
+    pub entries: Vec<VoltPoliciesInfoEntry>,
+}
+
+impl VoltPoliciesInfo {
+    fn from_wire(wire: &NV_GPU_VOLT_POLICIES_INFO_V1) -> crate::NvapiResult<Self> {
+        if wire.version != NV_GPU_VOLT_POLICIES_INFO_V1_STAMP {
+            return Err(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_VoltVoltPoliciesGetInfo,
+                sys::Status::Error,
+            ));
+        }
+        let mut entries = Vec::new();
+        for slot in 0..32 {
+            if wire.mask & (1u32 << slot) == 0 {
+                continue;
+            }
+            let raw = &wire.entries[slot];
+            if raw.type_code > 6 {
+                return Err(crate::NvapiError::new(
+                    sys::Api::NvAPI_GPU_VoltVoltPoliciesGetInfo,
+                    sys::Status::InvalidArgument,
+                ));
+            }
+            entries.push(VoltPoliciesInfoEntry {
+                slot,
+                type_code: raw.type_code,
+                payload: raw.payload.to_vec(),
+            });
+        }
+        Ok(Self {
+            stamp: wire.version,
+            layout: "v1|4428".to_string(),
+            mask: wire.mask,
+            selected_index: wire.selected_index,
+            entries,
+        })
+    }
+}
+
+/// One tag/value array item exposed by policy status type 4 (raw 5) or V3
+/// types 5/6 (raw 7/8).
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VoltPolicyItem {
+    pub tag: u8,
+    pub value_u32: u32,
+}
+
+/// One policy status entry from `NvAPI_GPU_VoltVoltPoliciesGetStatus`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoltPoliciesStatusEntry {
+    /// Policy slot index (0..32) from the requested mask.
+    pub slot: usize,
+    /// Encoded policy type 0..6.
+    pub type_code: u32,
+    /// V3 entry `+4` / V2 extra `+0x90` (raw `rec+4`); `None` for V1.
+    pub a: Option<u32>,
+    /// V3 entry `+8` / V2 extra `+0x94` (raw `rec+8`); `None` for V1.
+    pub b: Option<u32>,
+    /// Raw bytes after `type_code` (140 B V1 / 212 B V2 / 652 B V3).
+    pub payload: Vec<u8>,
+    /// Array count for type_code 4 (V1/V2/V3) or 5/6 (V3 only).
+    pub count: Option<u8>,
+    /// Decoded array items; fields stay raw and unlabeled.
+    pub items: Vec<VoltPolicyItem>,
+}
+
+/// Decoded `NvAPI_GPU_VoltVoltPoliciesGetStatus` (0x8D877B8F) result.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoltPoliciesStatus {
+    /// Echoed stamp (`0x11248`/`0x21B48`/`0x35248`).
+    pub stamp: u32,
+    /// Layout label: `"v1|4680"`, `"v2|6984"`, or `"v3|21064"`.
+    pub layout: String,
+    /// Caller-supplied filter mask seed (kept in the output header).
+    pub mask_seed: u32,
+    /// Entries for requested mask bits only.
+    pub entries: Vec<VoltPoliciesStatusEntry>,
+}
+
+/// Scalar selected by the `ClientVoltRailsGetStatus` V1 fallback rule.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoltPoliciesSelected {
+    pub slot: u8,
+    pub type_code: u32,
+    pub value_u32: u32,
+    /// Short description of which field supplied `value_u32`.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoltStatusLayout {
+    V1,
+    V2,
+    V3,
+}
+
+impl VoltStatusLayout {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1|4680",
+            Self::V2 => "v2|6984",
+            Self::V3 => "v3|21064",
+        }
+    }
+
+    const fn payload_len(self) -> usize {
+        match self {
+            Self::V1 => 0x8C,
+            Self::V2 => 0xD4,
+            Self::V3 => 0x28C,
+        }
+    }
+}
+
+fn volt_status_error(status: sys::Status) -> crate::NvapiError {
+    crate::NvapiError::new(sys::Api::NvAPI_GPU_VoltVoltPoliciesGetStatus, status)
+}
+
+fn payload_u8(payload: &[u8], offset: usize) -> crate::NvapiResult<u8> {
+    payload
+        .get(offset)
+        .copied()
+        .ok_or_else(|| volt_status_error(sys::Status::Error))
+}
+
+fn payload_u32(payload: &[u8], offset: usize) -> crate::NvapiResult<u32> {
+    let bytes = payload
+        .get(offset..offset.saturating_add(4))
+        .ok_or_else(|| volt_status_error(sys::Status::Error))?;
+    Ok(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn decode_status_entry(
+    layout: VoltStatusLayout,
+    slot: usize,
+    type_code: u32,
+    payload: Vec<u8>,
+) -> crate::NvapiResult<VoltPoliciesStatusEntry> {
+    if type_code > 6 || payload.len() != layout.payload_len() {
+        return Err(volt_status_error(sys::Status::Error));
+    }
+    let a = match layout {
+        VoltStatusLayout::V3 => Some(payload_u32(&payload, 0)?),
+        VoltStatusLayout::V2 => Some(payload_u32(&payload, 0x8C)?),
+        VoltStatusLayout::V1 => None,
+    };
+    let b = match layout {
+        VoltStatusLayout::V3 => Some(payload_u32(&payload, 4)?),
+        VoltStatusLayout::V2 => Some(payload_u32(&payload, 0x90)?),
+        VoltStatusLayout::V1 => None,
+    };
+    let mut count = None;
+    let mut items = Vec::new();
+    match (layout, type_code) {
+        (VoltStatusLayout::V3, 4..=6) => {
+            let raw_count = payload_u8(&payload, 8)?;
+            let cap = if type_code == 4 { 4 } else { 8 };
+            if usize::from(raw_count) > cap {
+                return Err(volt_status_error(sys::Status::InsufficientBuffer));
+            }
+            let stride = if type_code == 4 { 8 } else { 72 };
+            count = Some(raw_count);
+            for j in 0..usize::from(raw_count) {
+                let base = 12 + stride * j;
+                items.push(VoltPolicyItem {
+                    tag: payload_u8(&payload, base)?,
+                    value_u32: payload_u32(&payload, base + 4)?,
+                });
+            }
+        }
+        (VoltStatusLayout::V1 | VoltStatusLayout::V2, 4) => {
+            let raw_count = payload_u8(&payload, 0)?;
+            if usize::from(raw_count) > 4 {
+                return Err(volt_status_error(sys::Status::InsufficientBuffer));
+            }
+            count = Some(raw_count);
+            for j in 0..usize::from(raw_count) {
+                let base = 4 + 8 * j;
+                items.push(VoltPolicyItem {
+                    tag: payload_u8(&payload, base)?,
+                    value_u32: payload_u32(&payload, base + 4)?,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(VoltPoliciesStatusEntry {
+        slot,
+        type_code,
+        a,
+        b,
+        payload,
+        count,
+        items,
+    })
+}
+
+impl VoltPoliciesStatus {
+    fn from_wire_v1(wire: &NV_GPU_VOLT_POLICIES_STATUS_V1) -> crate::NvapiResult<Self> {
+        if wire.header.version != NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP {
+            return Err(volt_status_error(sys::Status::Error));
+        }
+        let mask = wire.header.mask;
+        let mut entries = Vec::new();
+        for slot in 0..32 {
+            if mask & (1u32 << slot) == 0 {
+                continue;
+            }
+            let raw = &wire.entries[slot];
+            entries.push(decode_status_entry(
+                VoltStatusLayout::V1,
+                slot,
+                raw.type_code,
+                raw.payload.to_vec(),
+            )?);
+        }
+        Ok(Self {
+            stamp: wire.header.version,
+            layout: VoltStatusLayout::V1.label().to_string(),
+            mask_seed: mask,
+            entries,
+        })
+    }
+
+    fn from_wire_v2(wire: &NV_GPU_VOLT_POLICIES_STATUS_V2) -> crate::NvapiResult<Self> {
+        if wire.header.version != NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP {
+            return Err(volt_status_error(sys::Status::Error));
+        }
+        let mask = wire.header.mask;
+        let mut entries = Vec::new();
+        for slot in 0..32 {
+            if mask & (1u32 << slot) == 0 {
+                continue;
+            }
+            let raw = &wire.entries[slot];
+            entries.push(decode_status_entry(
+                VoltStatusLayout::V2,
+                slot,
+                raw.type_code,
+                raw.payload.to_vec(),
+            )?);
+        }
+        Ok(Self {
+            stamp: wire.header.version,
+            layout: VoltStatusLayout::V2.label().to_string(),
+            mask_seed: mask,
+            entries,
+        })
+    }
+
+    fn from_wire_v3(wire: &NV_GPU_VOLT_POLICIES_STATUS_V3) -> crate::NvapiResult<Self> {
+        if wire.header.version != NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP {
+            return Err(volt_status_error(sys::Status::Error));
+        }
+        let mask = wire.header.mask;
+        let mut entries = Vec::new();
+        for slot in 0..32 {
+            if mask & (1u32 << slot) == 0 {
+                continue;
+            }
+            let raw = &wire.entries[slot];
+            let mut payload = Vec::with_capacity(VoltStatusLayout::V3.payload_len());
+            payload.extend_from_slice(&raw.a.to_ne_bytes());
+            payload.extend_from_slice(&raw.b.to_ne_bytes());
+            payload.extend_from_slice(&raw.payload);
+            entries.push(decode_status_entry(
+                VoltStatusLayout::V3,
+                slot,
+                raw.type_code,
+                payload,
+            )?);
+        }
+        Ok(Self {
+            stamp: wire.header.version,
+            layout: VoltStatusLayout::V3.label().to_string(),
+            mask_seed: mask,
+            entries,
+        })
+    }
+
+    /// Reproduce the `ClientVoltRailsGetStatus` fallback scalar selection.
+    ///
+    /// Uses the policy slot at `selected_index` and its encoded type:
+    /// type 0/3 -> primary dword (`entry+4` in V1/V2, `entry+12` in V3);
+    /// type 1/2 -> the dword corresponding to V1 `entry+24` (V1/V2 `payload
+    /// +20`, V3 `entry+32`); type 4 -> count byte then scan tag/value items
+    /// for the first zero tag and return its value dword. Type 5/6 (or missing
+    /// slot/invalid type) returns `-104`; `selected_index >= 32` returns `-116`.
+    pub fn selected_fallback(
+        &self,
+        selected_index: u8,
+    ) -> crate::NvapiResult<VoltPoliciesSelected> {
+        if selected_index >= 32 {
+            return Err(volt_status_error(sys::Status::ArgumentExceedMaxSize));
+        }
+        let is_v3 = self.stamp == NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.slot == usize::from(selected_index))
+            .ok_or_else(|| volt_status_error(sys::Status::NotSupported))?;
+        let (value, source) = match entry.type_code {
+            0 | 3 => (
+                payload_u32(&entry.payload, if is_v3 { 8 } else { 0 })?,
+                "primary dword",
+            ),
+            1 | 2 => (
+                payload_u32(&entry.payload, if is_v3 { 28 } else { 20 })?,
+                "type 1/2 field",
+            ),
+            4 => {
+                let count = entry
+                    .count
+                    .ok_or_else(|| volt_status_error(sys::Status::NotSupported))?;
+                let tag_base = if is_v3 { 12 } else { 4 };
+                let mut selected = None;
+                for j in 0..usize::from(count) {
+                    let offset = tag_base + 8 * j;
+                    if payload_u8(&entry.payload, offset)? == 0 {
+                        selected = Some(payload_u32(&entry.payload, offset + 4)?);
+                        break;
+                    }
+                }
+                (
+                    selected.ok_or_else(|| volt_status_error(sys::Status::NotSupported))?,
+                    "first zero-tag item",
+                )
+            }
+            _ => return Err(volt_status_error(sys::Status::NotSupported)),
+        };
+        Ok(VoltPoliciesSelected {
+            slot: selected_index,
+            type_code: entry.type_code,
+            value_u32: value,
+            source: source.to_string(),
+        })
+    }
+}
+
+impl PhysicalGpu {
+    /// Read-only `NvAPI_GPU_VoltVoltPoliciesGetInfo` (0xD57B3B) helper.
+    ///
+    /// Exact stamp `0x1114C` (4428 B). The whole buffer is zero-initialized
+    /// before the call (the handler OR-accumulates `mask`), then entries for
+    /// set mask bits are decoded with their raw opaque payload bytes.
+    pub fn volt_policies_info(&self) -> crate::NvapiResult<VoltPoliciesInfo> {
+        trace!("gpu.volt_policies_info()");
+        let mut wire = NV_GPU_VOLT_POLICIES_INFO_V1::default();
+        let status = unsafe {
+            sys::api::NvAPI_GPU_VoltVoltPoliciesGetInfo(
+                *self.handle(),
+                std::ptr::from_mut(&mut wire).cast(),
+            )
+        };
+        crate::status_result(sys::Api::NvAPI_GPU_VoltVoltPoliciesGetInfo, status)?;
+        VoltPoliciesInfo::from_wire(&wire)
+    }
+
+    /// Read-only `NvAPI_GPU_VoltVoltPoliciesGetStatus` (0x8D877B8F) helper.
+    ///
+    /// Tries V3 `0x35248` (21064 B) → V2 `0x21B48` (6984 B) → V1 `0x11248`
+    /// (4680 B), falling back only on `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)`.
+    /// Every tier is fully zero-initialized with `header.mask = mask_seed`
+    /// (typically `volt_policies_info().mask`; do not blindly pass all-ones).
+    /// V1/V2 drop raw 7/8 arrays and materialize requested-but-absent bits as
+    /// zero/type-0 entries; V3 keeps all arrays.
+    pub fn volt_policies_status(&self, mask_seed: u32) -> crate::NvapiResult<VoltPoliciesStatus> {
+        trace!("gpu.volt_policies_status({mask_seed:#x})");
+        macro_rules! try_tier {
+            ($ty:ident, $conv:ident) => {{
+                let mut wire = sys::gpu::power::$ty::default();
+                wire.header.mask = mask_seed;
+                let status = unsafe {
+                    sys::api::NvAPI_GPU_VoltVoltPoliciesGetStatus(
+                        *self.handle(),
+                        std::ptr::from_mut(&mut wire).cast(),
+                    )
+                };
+                match crate::status_result(sys::Api::NvAPI_GPU_VoltVoltPoliciesGetStatus, status) {
+                    Ok(()) => {
+                        if wire.header.mask != mask_seed {
+                            return Err(volt_status_error(sys::Status::Error));
+                        }
+                        return VoltPoliciesStatus::$conv(&wire);
+                    }
+                    Err(err) if err.status == sys::Status::IncompatibleStructVersion => {}
+                    Err(err) => return Err(err),
+                }
+            }};
+        }
+        try_tier!(NV_GPU_VOLT_POLICIES_STATUS_V3, from_wire_v3);
+        try_tier!(NV_GPU_VOLT_POLICIES_STATUS_V2, from_wire_v2);
+        try_tier!(NV_GPU_VOLT_POLICIES_STATUS_V1, from_wire_v1);
+        Err(volt_status_error(sys::Status::IncompatibleStructVersion))
+    }
+}
+
+#[cfg(test)]
+mod promoted_helper_tests {
+    use super::*;
+
+    #[test]
+    fn volt_policies_info_fixture_mask_entries_and_payload() {
+        use sys::gpu::power::{NV_GPU_VOLT_POLICIES_INFO_V1, NV_GPU_VOLT_POLICIES_INFO_V1_STAMP};
+        let mut wire = NV_GPU_VOLT_POLICIES_INFO_V1::default();
+        wire.mask = 0b101;
+        wire.selected_index = 2;
+        wire.entries[0].type_code = 0;
+        wire.entries[0].payload[0..4].copy_from_slice(&0x1122_3344u32.to_ne_bytes());
+        wire.entries[2].type_code = 4;
+        wire.entries[2].payload[0x48..0x4C].copy_from_slice(&0xAABB_CCDDu32.to_ne_bytes());
+        wire.entries[2].payload[0x4C..0x50].copy_from_slice(&0x5566_7788u32.to_ne_bytes());
+        let decoded = VoltPoliciesInfo::from_wire(&wire).unwrap();
+        assert_eq!(decoded.stamp, NV_GPU_VOLT_POLICIES_INFO_V1_STAMP);
+        assert_eq!(decoded.layout, "v1|4428");
+        assert_eq!(decoded.mask, 0b101);
+        assert_eq!(decoded.selected_index, 2);
+        assert_eq!(decoded.entries.len(), 2);
+        assert_eq!(decoded.entries[0].slot, 0);
+        assert_eq!(decoded.entries[0].type_code, 0);
+        assert_eq!(decoded.entries[0].payload_dwords()[0], 0x1122_3344);
+        assert_eq!(decoded.entries[0].payload_dwords().len(), 33);
+        assert_eq!(decoded.entries[1].slot, 2);
+        assert_eq!(decoded.entries[1].type_code, 4);
+        assert_eq!(decoded.entries[1].payload_dwords()[0x48 / 4], 0xAABB_CCDD);
+
+        let mut bad = wire;
+        bad.entries[0].type_code = 7;
+        assert_eq!(
+            VoltPoliciesInfo::from_wire(&bad).unwrap_err().status,
+            sys::Status::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn volt_policies_status_v1_fixture_items_and_selected() {
+        use sys::gpu::power::{
+            NV_GPU_VOLT_POLICIES_STATUS_V1, NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP,
+        };
+        let mut wire = NV_GPU_VOLT_POLICIES_STATUS_V1::default();
+        wire.header.version = NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP;
+        wire.header.mask = 0b101;
+        // slot 0: type 0, value at entry+4 (payload offset 0).
+        wire.entries[0].type_code = 0;
+        wire.entries[0].payload[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_ne_bytes());
+        // slot 2: type 4 (raw 5), count=3 at payload 0, items at payload 4+8j / 8+8j.
+        wire.entries[2].type_code = 4;
+        wire.entries[2].payload[0] = 3;
+        wire.entries[2].payload[4] = 5;
+        wire.entries[2].payload[8..12].copy_from_slice(&10u32.to_ne_bytes());
+        wire.entries[2].payload[12] = 0;
+        wire.entries[2].payload[16..20].copy_from_slice(&42u32.to_ne_bytes());
+        wire.entries[2].payload[20] = 7;
+        wire.entries[2].payload[24..28].copy_from_slice(&99u32.to_ne_bytes());
+        let decoded = VoltPoliciesStatus::from_wire_v1(&wire).unwrap();
+        assert_eq!(decoded.stamp, 0x0001_1248);
+        assert_eq!(decoded.layout, "v1|4680");
+        assert_eq!(decoded.mask_seed, 0b101);
+        assert_eq!(decoded.entries.len(), 2);
+        assert_eq!(decoded.entries[1].count, Some(3));
+        assert_eq!(decoded.entries[1].items.len(), 3);
+        assert_eq!(decoded.entries[1].items[0].tag, 5);
+        assert_eq!(decoded.entries[1].items[1].value_u32, 42);
+        let selected0 = decoded.selected_fallback(0).unwrap();
+        assert_eq!(selected0.type_code, 0);
+        assert_eq!(selected0.value_u32, 0xDEAD_BEEF);
+        let selected2 = decoded.selected_fallback(2).unwrap();
+        assert_eq!(selected2.type_code, 4);
+        assert_eq!(selected2.value_u32, 42);
+        assert_eq!(
+            decoded.selected_fallback(1).unwrap_err().status,
+            sys::Status::NotSupported
+        );
+        assert_eq!(
+            decoded.selected_fallback(32).unwrap_err().status,
+            sys::Status::ArgumentExceedMaxSize
+        );
+
+        let mut bad_count = wire;
+        bad_count.entries[2].payload[0] = 5;
+        assert_eq!(
+            VoltPoliciesStatus::from_wire_v1(&bad_count)
+                .unwrap_err()
+                .status,
+            sys::Status::InsufficientBuffer
+        );
+    }
+
+    #[test]
+    fn volt_policies_status_v2_fixture_extra_headers_and_type12_selected() {
+        use sys::gpu::power::{
+            NV_GPU_VOLT_POLICIES_STATUS_V2, NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP,
+        };
+        let mut wire = NV_GPU_VOLT_POLICIES_STATUS_V2::default();
+        wire.header.version = NV_GPU_VOLT_POLICIES_STATUS_V2_STAMP;
+        wire.header.mask = 1;
+        wire.entries[0].type_code = 2;
+        wire.entries[0].payload[0x8C..0x90].copy_from_slice(&0x1111_2222u32.to_ne_bytes());
+        wire.entries[0].payload[0x90..0x94].copy_from_slice(&0x3333_4444u32.to_ne_bytes());
+        // V1 entry+24 corresponds to payload offset 20 for down-converted V1/V2.
+        wire.entries[0].payload[20..24].copy_from_slice(&0x0102_0304u32.to_ne_bytes());
+        let decoded = VoltPoliciesStatus::from_wire_v2(&wire).unwrap();
+        assert_eq!(decoded.layout, "v2|6984");
+        assert_eq!(decoded.entries[0].a, Some(0x1111_2222));
+        assert_eq!(decoded.entries[0].b, Some(0x3333_4444));
+        let selected = decoded.selected_fallback(0).unwrap();
+        assert_eq!(selected.type_code, 2);
+        assert_eq!(selected.value_u32, 0x0102_0304);
+    }
+
+    #[test]
+    fn volt_policies_status_v3_fixture_arrays_and_bounds() {
+        use sys::gpu::power::{
+            NV_GPU_VOLT_POLICIES_STATUS_V3, NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
+        };
+        let mut wire = NV_GPU_VOLT_POLICIES_STATUS_V3::default();
+        wire.header.version = NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP;
+        wire.header.mask = 0b11;
+        // slot 0: type 5 (raw 7), count 2 at wire payload[0] (entry+12).
+        wire.entries[0].type_code = 5;
+        wire.entries[0].a = 0xAAAA_0001;
+        wire.entries[0].b = 0xBBBB_0002;
+        wire.entries[0].payload[0] = 2;
+        // item 0: tag at wire payload[4] (entry+16), value at wire payload[8].
+        wire.entries[0].payload[4] = 9;
+        wire.entries[0].payload[8..12].copy_from_slice(&77u32.to_ne_bytes());
+        // item 1 stride 72: tag at wire payload[76] (entry+88), value at [80].
+        wire.entries[0].payload[76] = 10;
+        wire.entries[0].payload[80..84].copy_from_slice(&88u32.to_ne_bytes());
+        // slot 1: type 2; safe payload offset 28 = wire payload offset 20.
+        wire.entries[1].type_code = 2;
+        wire.entries[1].payload[20..24].copy_from_slice(&0xCAFE_BABEu32.to_ne_bytes());
+        let decoded = VoltPoliciesStatus::from_wire_v3(&wire).unwrap();
+        assert_eq!(decoded.layout, "v3|21064");
+        assert_eq!(decoded.entries.len(), 2);
+        assert_eq!(decoded.entries[0].a, Some(0xAAAA_0001));
+        assert_eq!(decoded.entries[0].b, Some(0xBBBB_0002));
+        assert_eq!(decoded.entries[0].count, Some(2));
+        assert_eq!(decoded.entries[0].items.len(), 2);
+        assert_eq!(decoded.entries[0].items[1].tag, 10);
+        assert_eq!(decoded.entries[0].items[1].value_u32, 88);
+        assert_eq!(
+            decoded.selected_fallback(0).unwrap_err().status,
+            sys::Status::NotSupported
+        );
+        let selected = decoded.selected_fallback(1).unwrap();
+        assert_eq!(selected.value_u32, 0xCAFE_BABE);
+
+        let mut bad5 = wire;
+        bad5.entries[0].payload[0] = 9;
+        assert_eq!(
+            VoltPoliciesStatus::from_wire_v3(&bad5).unwrap_err().status,
+            sys::Status::InsufficientBuffer
+        );
+        let mut bad4 = NV_GPU_VOLT_POLICIES_STATUS_V3::default();
+        bad4.header.mask = 1;
+        bad4.entries[0].type_code = 4;
+        bad4.entries[0].payload[0] = 5;
+        assert_eq!(
+            VoltPoliciesStatus::from_wire_v3(&bad4).unwrap_err().status,
+            sys::Status::InsufficientBuffer
+        );
+    }
+}

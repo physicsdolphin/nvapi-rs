@@ -89,17 +89,40 @@ nvapi! {
 // NvAPI_GPU_GetPerfClocks / SetPerfClocks (ID 0x1EA54A3B / 0x07BCF4AC).
 // Fermi/Kepler-era per-pstate clock/voltage table. Layout from the
 // vertminer wrapper (reverse/vertminer-nvidia-master/compat/nvapi/
-// nvapi_vertminer.h): version-2 magic 0x22A74 = 10868 bytes; the first
-// 12 dwords were field-mapped by live probing, the remaining 2705 dwords
-// were never decoded (observed mostly-zero memory-domain clock fields).
-// vertminer's SET wrapper is marked "error" — never observed working;
-// modern (Pascal+) drivers likely reject both. Registered for
-// completeness only.
+// nvapi_vertminer.h): 10868 bytes (0x2A74); the first 12 dwords were
+// field-mapped by live probing, the remaining 2705 dwords were never
+// decoded (observed mostly-zero memory-domain clock fields).
+//
+// Windows 621.40 handler VAs:
+// - Get 0x180287C60: arg map rcx=hPhysicalGPU, edx=numClocks, r8=pPerfClocks;
+//   stamp gate `sub eax, 0x12A74; test eax, 0xFFFEFFFF; je accept` accepts
+//   exactly 0x12A74 (V1) or 0x22A74 (V2); the later `cmp [rdi], 0x12A74`
+//   selects the V1 path.
+// - Set 0x1802BB3C0: same 3-arg mapping (rsi=rcx, r15d=edx, r13=r8); same
+//   exact 0x12A74 / 0x22A74 gate.
+// Both accepted stamps describe the same 0x2A74-byte observed layout; only
+// the high-16 version nibble differs. vertminer's SET wrapper is marked
+// "error" — never observed working; modern (Pascal+) drivers likely reject
+// both. Registered for completeness only.
 // ------------------------------------------------------------------
+
+/// `NvAPI_GPU_GetPerfClocks` / `NvAPI_GPU_SetPerfClocks` V1 stamp
+/// (version 1, size 0x2A74 = 10868 bytes).
+pub const NV_GPU_PERF_CLOCKS_V1_STAMP: u32 = 0x0001_2A74;
+/// `NvAPI_GPU_GetPerfClocks` / `NvAPI_GPU_SetPerfClocks` V1 struct size
+/// in bytes.
+pub const NV_GPU_PERF_CLOCKS_V1_SIZE: usize = 0x2A74;
+/// `NvAPI_GPU_GetPerfClocks` / `NvAPI_GPU_SetPerfClocks` V2 stamp
+/// (version 2, size 0x2A74 = 10868 bytes).
+pub const NV_GPU_PERF_CLOCKS_V2_STAMP: u32 = 0x0002_2A74;
+/// `NvAPI_GPU_GetPerfClocks` / `NvAPI_GPU_SetPerfClocks` V2 struct size
+/// in bytes.
+pub const NV_GPU_PERF_CLOCKS_V2_SIZE: usize = 0x2A74;
 
 nvstruct! {
     /// Per-pstate performance clocks table (Kepler-era, undocumented).
-    /// 10868 bytes, version magic 0x22A74 (v2).
+    /// 10868 bytes (0x2A74); the accepted version stamps are 0x12A74 (V1)
+    /// and 0x22A74 (V2). Both tiers share the same observed shape.
     pub struct NV_GPU_PERF_CLOCKS_V2 {
         pub version: NvVersion,
         /// Observed constant 4.
@@ -128,22 +151,67 @@ nvstruct! {
     }
 }
 
-nvversion! { @=NV_GPU_PERF_CLOCKS NV_GPU_PERF_CLOCKS_V2(2) }
+/// V1 stamp alias of [`NV_GPU_PERF_CLOCKS_V2`]: the 0x12A74 tier has the
+/// same 0x2A74-byte layout and only changes the version dword.
+pub type NV_GPU_PERF_CLOCKS_V1 = NV_GPU_PERF_CLOCKS_V2;
+
+impl NV_GPU_PERF_CLOCKS_V2 {
+    /// Construct a zeroed table stamped for the V1 tier (`0x12A74`).
+    pub fn v1() -> Self {
+        <Self as crate::nvapi::StructVersion<1>>::versioned()
+    }
+
+    /// Construct a zeroed table stamped for the V2 tier (`0x22A74`),
+    /// identical to `Default`.
+    pub fn v2() -> Self {
+        <Self as crate::nvapi::StructVersion<2>>::versioned()
+    }
+}
+
+nvversion! { NV_GPU_PERF_CLOCKS_V2(1) = 0x2A74 }
+nvversion! { @=NV_GPU_PERF_CLOCKS NV_GPU_PERF_CLOCKS_V2(2) = 0x2A74 }
 
 nvapi! {
     pub type GPU_GetPerfClocksFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, numClocks: u32, pPerfClocks: *mut NV_GPU_PERF_CLOCKS) -> NvAPI_Status;
 
-    /// Kepler-era per-pstate clock table GET. vertminer resolves 0x1EA54A3B
-    /// with the 10868-byte V2 struct; expect NotSupported on Pascal+.
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfClocks` (ID `0x1ea54a3b`).
+    ///
+    /// Windows 621.40 handler `0x180287C60`: `(hPhysicalGPU, numClocks,
+    /// pPerfClocks)` (rcx/edx/r8). The caller-struct stamp gate at `+0`
+    /// (`sub eax, 0x12A74; test eax, 0xFFFEFFFF`) accepts exactly
+    /// `0x12A74` (V1) or `0x22A74` (V2), and the later `cmp [rdi], 0x12A74`
+    /// selects the V1 path. Both tiers share the 10868-byte / 0x2A74
+    /// layout (first 12 dwords field-mapped by probing, 2705-dword tail
+    /// undecoded). [`NV_GPU_PERF_CLOCKS`] is the V2 default alias and its
+    /// `Default` writes `0x22A74`; [`NV_GPU_PERF_CLOCKS_V2::v1`] writes the
+    /// V1 stamp `0x12A74`. Expect NotSupported on Pascal+.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, `pPerfClocks` points to a writable
+    /// table stamped with an accepted version, and `numClocks` matches the
+    /// handler's expected table count. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetPerfClocks;
 }
 
 nvapi! {
     pub type GPU_SetPerfClocksFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, numClocks: u32, pPerfClocks: *const NV_GPU_PERF_CLOCKS) -> NvAPI_Status;
 
-    /// Kepler-era per-pstate clock table SET (0x07BCF4AC). vertminer's own
-    /// wrapper is commented "// error" — no known working usage; bound for
-    /// completeness.
+    /// Raw ABI wrapper for `NvAPI_GPU_SetPerfClocks` (ID `0x07bcf4ac`).
+    ///
+    /// Windows 621.40 handler `0x1802BB3C0`: `(hPhysicalGPU, numClocks,
+    /// pPerfClocks)` (rsi=rcx, r15d=edx, r13=r8), matching the typed 3-arg
+    /// wrapper. The stamp gate at `+0` accepts exactly `0x12A74` (V1) or
+    /// `0x22A74` (V2) via `sub eax, 0x12A74; test eax, 0xFFFEFFFF`; the
+    /// later `cmp [r13], 0x12A74` selects the V1 path. Both tiers share the
+    /// same 0x2A74-byte layout as GET. [`NV_GPU_PERF_CLOCKS`] is the V2
+    /// default alias; [`NV_GPU_PERF_CLOCKS_V2::v1`] stamps V1. vertminer's
+    /// own SET wrapper is commented "// error" — no known working usage;
+    /// expect NotSupported on Pascal+.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, `pPerfClocks` points to a valid
+    /// table stamped with an accepted version, and `numClocks` matches the
+    /// handler's expected table count. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_SetPerfClocks;
 }
 
@@ -708,6 +776,14 @@ pub mod undocumented {
     // P-state/mode entry table. The medium GetInfo struct returns the entry
     // count; the large GetStatus/SetStatus structs share one layout.
     //
+    // 621.40 Windows gate proof: this legacy family is also distinct from the
+    // nvPerf `NvAPI_GPU_PerfPerfLimits*` wrappers (IDs 4D2C0A9C / 0B62B9E2 /
+    // A59BE705 / 8159B63F with stamps 18FA4/32308/33D34/227D90/14EF8/E60B0).
+    // Legacy GetInfo handler 0x1802962A0 requires `*a2 == 0x1300C` exactly;
+    // GetStatus 0x180297630 and SetStatus 0x180296760 accept 0x6642C among the
+    // legacy tiers (0x3480C/0x4480C/0x6642C/0x7388C etc), whose branch uses
+    // entry base +0x2C and stride 0x464 (256-entry max -> 0x4642C B buffer).
+    //
     // Three structs (all heap-backed in the high-level wrapper — too large for
     // a fixed-size `nvstruct!`):
     //   small  NV_GPU_PERF_CLIENT_LIMITS  magic 0x2030C 0x30C B (already wrapped above)
@@ -726,23 +802,26 @@ pub mod undocumented {
     //   Medium struct: +0x00 magic 0x1300C, +0x08 count.
     // ------------------------------------------------------------------
     nvapi! {
-        /// PerfLimits GetInfo (NDA 0xE63AE22B). Medium struct (magic 0x1300C);
-        /// fills `count` at +0x08 — the entry count for the paired large
-        /// GetStatus/SetStatus struct. RE'd from ref tool 2 isPStateLocked.
+        /// PerfLimits GetInfo (NDA 0xE63AE22B; 621.40 handler 0x1802962A0,
+        /// exact magic 0x1300C). Medium struct; fills `count` at +0x08 — the
+        /// entry count for the paired large GetStatus/SetStatus struct. RE'd
+        /// from ref tool 2 isPStateLocked.
         pub unsafe fn NvAPI_GPU_PerfLimitsGetInfo(hPhysicalGPU: NvPhysicalGpuHandle, pPerfLimitsInfo: *mut u8) -> NvAPI_Status;
     }
 
     nvapi! {
-        /// PerfLimits GetStatus (NDA 0xEFCEDD1F). Large struct (magic 0x6642C,
-        /// 0x4642C B): reads back the current perf frequency caps. RE'd from
-        /// ref tool 2 isPStateLocked.
+        /// PerfLimits GetStatus (NDA 0xEFCEDD1F; 621.40 handler 0x180297630,
+        /// accepts magic 0x6642C among legacy tiers). Large struct (0x4642C B):
+        /// reads back the current perf frequency caps. RE'd from ref tool 2
+        /// isPStateLocked.
         pub unsafe fn NvAPI_GPU_PerfLimitsGetStatus(hPhysicalGPU: NvPhysicalGpuHandle, pPerfLimits: *mut u8) -> NvAPI_Status;
     }
 
     nvapi! {
-        /// PerfLimits SetStatus (NDA 0x32CA4983). Large struct (magic 0x6642C,
-        /// 0x4642C B): sets the perf max/min frequency cap. RE'd from
-        /// ref tool 2 `-gpuclk:<MHz>` (setGpcClock). MHz→kHz (×1000); -1=reset.
+        /// PerfLimits SetStatus (NDA 0x32CA4983; 621.40 handler 0x180296760,
+        /// accepts magic 0x6642C among legacy tiers). Large struct (0x4642C B):
+        /// sets the perf max/min frequency cap. RE'd from ref tool 2
+        /// `-gpuclk:<MHz>` (setGpcClock). MHz→kHz (×1000); -1=reset.
         pub unsafe fn NvAPI_GPU_PerfLimitsSetStatus(hPhysicalGPU: NvPhysicalGpuHandle, pPerfLimits: *const u8) -> NvAPI_Status;
     }
 
@@ -6717,5 +6796,54 @@ pub mod undocumented {
             assert!(info.relation_masked(5) == Some(true));
             assert!(info.relation_masked(6) == Some(true));
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_clocks_stamp_tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn constants_and_layout_pin_both_stamps() {
+        assert_eq!(NV_GPU_PERF_CLOCKS_V1_STAMP, 0x12A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS_V2_STAMP, 0x22A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS_V1_SIZE, 0x2A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS_V2_SIZE, 0x2A74);
+        assert_eq!(size_of::<NV_GPU_PERF_CLOCKS_V2>(), 0x2A74);
+        assert_eq!(size_of::<NV_GPU_PERF_CLOCKS>(), 0x2A74);
+        assert_eq!(size_of::<NV_GPU_PERF_CLOCKS_V1>(), 0x2A74);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, version), 0x00);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, val1), 0x04);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, val2), 0x08);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, val3), 0x0C);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, val4), 0x10);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, pStateId), 0x14);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, memFreqMin), 0x2C);
+        assert_eq!(offset_of!(NV_GPU_PERF_CLOCKS_V2, pad), 0x30);
+    }
+
+    #[test]
+    fn defaults_and_version_tiers_pin_exact_stamps() {
+        assert_eq!(NV_GPU_PERF_CLOCKS_V2::default().version.data, 0x22A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS::default().version.data, 0x22A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS_V2::v2().version.data, 0x22A74);
+        assert_eq!(NV_GPU_PERF_CLOCKS_V2::v1().version.data, 0x12A74);
+        assert_eq!(
+            NV_GPU_PERF_CLOCKS_V2::v1().version.data,
+            NV_GPU_PERF_CLOCKS_V1_STAMP
+        );
+        assert_eq!(
+            <NV_GPU_PERF_CLOCKS_V2 as crate::nvapi::StructVersion<1>>::NVAPI_VERSION.data,
+            NV_GPU_PERF_CLOCKS_V1_STAMP
+        );
+        assert_eq!(
+            <NV_GPU_PERF_CLOCKS_V2 as crate::nvapi::StructVersion<2>>::NVAPI_VERSION.data,
+            NV_GPU_PERF_CLOCKS_V2_STAMP
+        );
+        assert_eq!(
+            <NV_GPU_PERF_CLOCKS_V1 as crate::nvapi::StructVersion<1>>::NVAPI_VERSION.data,
+            NV_GPU_PERF_CLOCKS_V1_STAMP
+        );
     }
 }

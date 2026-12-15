@@ -1,12 +1,20 @@
 //! Raw ABI bindings for the 400 Linux-shim-resolved NVAPI IDs that had no
 //! `nvapi-sys` wrapper at the time of the 620.73.04 QI coverage audit
-//! (`09-gap-fill-2-qi-matrix`, remediation `qi_unwrapped.json`).
+//! (`09-gap-fill-2-qi-matrix`, remediation `qi_unwrapped.json`), updated by the
+//! 2026 621.40 raw-version audit remediation.
 //!
-//! # Coverage
+//! # Coverage and remediation state
 //!
 //! * **400** Linux-620 QI IDs are inventoried in [`UNWRAPPED_APIS`].
-//! * **395** named `NvAPI_*` IDs have raw `unsafe` wrappers generated with the
-//!   existing `nvapi!` macro (`pub type FooFn` + `pub unsafe fn NvAPI_*`).
+//! * **334** wrappers that had missing/partial version/magic packaging were
+//!   split into the `unwrapped::*` group modules and now carry typed caller
+//!   structs, stamp/magic constants, multi-tier defaults and tests derived from
+//!   the 621.40 handler audit. Their payload fields are modeled only as far as
+//!   documented there (many `NvAPI_Unnamed_*` payloads are intentionally
+//!   opaque; a typed header is not a claim that field semantics are decoded).
+//! * **45** raw wrappers remain in this file; all are `NOT_APPLICABLE` in that
+//!   audit (621.40 stub/shared stub or no caller-struct version/magic gate).
+//!   They remain raw placeholders — many still have opaque payload semantics.
 //! * **5** `Unknown_*` IDs have QI resolution constants/helpers only
 //!   ([`UNKNOWN_API_ENTRIES`], [`query_unknown_api`]); no call signature is
 //!   fabricated for them.
@@ -31,6 +39,8 @@
 //!   exact observed signature and are documented per entry:
 //!   `NvAPI_GPU_GetPerfClockControl` (`h, out0*, out1*, out2*`),
 //!   `NvAPI_GPU_SetPerfClockControl` (`h, u32, u32, u32`),
+//!   `NvAPI_GPU_GetPerfFstate` (`h, out_byte0*, out_byte1*, out_dword*`),
+//!   `NvAPI_GPU_GetPstatesEx` (`h, params*, flags`),
 //!   `NvAPI_GPU_GetPowerConnectorStatus` (`h, out0*, out1*, out2*`),
 //!   the 6 `NvAPI_GPS_*` DriverInvoker/global entries (no GPU handle),
 //!   all 9 `NvAPI_SYS_*` entries (single versioned struct pointer except
@@ -68,9 +78,14 @@
 //! High-level crate (`nvapi`) read-only helpers:
 //! `nvapi::driver_and_branch_version_ex`,
 //! `nvapi::PhysicalGpu::perf_clock_control`,
-//! `nvapi::PhysicalGpu::power_connector_status`, and
+//! `nvapi::PhysicalGpu::power_connector_status`,
 //! `nvapi::PhysicalGpu::perf_vf_tables_info` (raw counts + raw buffer; record
-//! entry layouts remain unmodeled). The 24 probed Lpwr GETs are mixed-status and
+//! entry layouts remain unmodeled),
+//! `nvapi::PhysicalGpu::pcie_info` / `pcie_ltr_info` /
+//! `pcie_link_switch_error_info`,
+//! `nvapi::PhysicalGpu::vbios_oem_info` / `vbios_mxm_version`, and
+//! `nvapi::PhysicalGpu::volt_policies_info` / `volt_policies_status`.
+//! The 24 probed Lpwr GETs are mixed-status and
 //! have no modeled struct layouts, so they stay raw-only here (see
 //! `09-gap-fill-2.md` §2.2).
 //!
@@ -84,9 +99,8 @@
 //! * `docs/reverse-engineering/nvapi/oc-surface-audit.md`
 
 use crate::handles::NvPhysicalGpuHandle;
-use crate::nvapi::NvVersion;
 use crate::status::NvAPI_Status;
-use crate::types::{NVAPI_MAX_PHYSICAL_GPUS, NvAPI_ShortString};
+use crate::types::NVAPI_MAX_PHYSICAL_GPUS;
 use std::os::raw::c_void;
 
 /// Number of Linux-620 QI IDs with a generated raw `unsafe fn` wrapper.
@@ -98,46 +112,6 @@ pub const UNWRAPPED_TOTAL_COUNT: usize = 400;
 
 const _: () =
     assert!(UNWRAPPED_RAW_WRAPPER_COUNT + UNWRAPPED_QI_ONLY_COUNT == UNWRAPPED_TOTAL_COUNT);
-
-/// V1 stamp for [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1`] (`version=1, size=0x84`).
-pub const NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP: u32 = 0x0001_0084;
-
-/// `NvAPI_SYS_GetDriverAndBranchVersionEx` V1 output struct (132 bytes).
-///
-/// Verified against the Linux 620.73.04 shim handler `0x7db00`: the stamp
-/// must equal [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP`]; the handler
-/// writes a 64-byte `NvAPI_ShortString` at +0x04 and another at +0x44.
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1 {
-    /// Must be [`NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP`] (`0x0001_0084`).
-    pub version: NvVersion,
-    /// Driver version string (live 620.73.04: `620.73.04`).
-    pub driver_version: NvAPI_ShortString,
-    /// Driver build branch string (live 620.73.04: `r621_20`).
-    pub build_branch: NvAPI_ShortString,
-}
-
-impl Default for NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1 {
-    fn default() -> Self {
-        Self {
-            version: NvVersion::with_version(NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP),
-            driver_version: NvAPI_ShortString::default(),
-            build_branch: NvAPI_ShortString::default(),
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1>() == 0x84);
-
-/// `NvAPI_GPU_PerfVfTablesGetInfo` V1 stamp (version 1, size 0xA0C = 2572).
-pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP: u32 = 0x0001_0A0C;
-/// Output buffer size for the V1 `PerfVfTablesGetInfo` stamp.
-pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE: usize = 0x0A0C;
-/// `NvAPI_GPU_PerfVfTablesGetInfo` V2 stamp (version 2, size 0x100C = 4108).
-pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP: u32 = 0x0002_100C;
-/// Output buffer size for the V2 `PerfVfTablesGetInfo` stamp.
-pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE: usize = 0x100C;
 
 // ---------------------------------------------------------------------------
 // Unknown_* IDs: QI resolution constants/helpers only (no fabricated signature)
@@ -307,7 +281,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_DIAG_GetEDCInfo,
         family: "DIAG",
         handler_va: 0x7c630,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -317,7 +291,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_DIAG_GetRcErrorData,
         family: "DIAG",
         handler_va: 0x7c560,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -337,7 +311,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_GetDiagnosticData,
         family: "Diag_",
         handler_va: 0x7c2d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10078",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -347,7 +321,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_GetGC6DebugInfo,
         family: "Diag_",
         handler_va: 0x7c140,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008|0x2000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -357,7 +331,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_GetInternalThermalSensorInfo,
         family: "Diag_",
         handler_va: 0x7c360,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -367,7 +341,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_GetPexCounters,
         family: "Diag_",
         handler_va: 0x7c7b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10050",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -377,7 +351,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_GetThermalSensorInfo,
         family: "Diag_",
         handler_va: 0x7c460,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -407,7 +381,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_Ctrl,
         family: "GPS",
         handler_va: 0x7cc30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -417,7 +391,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_GetFrmData,
         family: "GPS",
         handler_va: 0x7cb50,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10208",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -437,7 +411,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_GetPerfSensors,
         family: "GPS",
         handler_va: 0x7d1e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10098",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -447,7 +421,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_GetPerfSensorsInternal,
         family: "GPS",
         handler_va: 0x7cce0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10098",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -477,7 +451,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClearPCIELinkErrorInfo,
         family: "GPU",
         handler_va: 0xfd40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C|0x20010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -487,7 +461,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientFanPoliciesGetStatus,
         family: "GPU",
         handler_va: 0x28430,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10038",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -497,7 +471,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumDevicesGetControl,
         family: "GPU",
         handler_va: 0x794f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11348",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -507,7 +481,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumDevicesGetInfo,
         family: "GPU",
         handler_va: 0x79330,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11148",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -517,7 +491,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumDevicesSetControl,
         family: "GPU",
         handler_va: 0x79700,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11348",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -527,7 +501,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumZonesGetControl,
         family: "GPU",
         handler_va: 0x79a70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1194C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -537,7 +511,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumZonesGetInfo,
         family: "GPU",
         handler_va: 0x79850,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x111C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -547,7 +521,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientIllumZonesSetControl,
         family: "GPU",
         handler_va: 0x79e20,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1194C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -557,7 +531,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientPwrPoliciesGetInfo,
         family: "ClientPwr",
         handler_va: 0x54b80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10728",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -567,7 +541,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClientPwrPoliciesGetStatus,
         family: "ClientPwr",
         handler_va: 0x54d90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10528",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -577,7 +551,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockAdcDevicesGetControl,
         family: "Clock",
         handler_va: 0x34790,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102F4|0x208CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -587,7 +561,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockAdcDevicesSetControl,
         family: "Clock",
         handler_va: 0x34ab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102F4|0x208CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -597,7 +571,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkDomainRpc,
         family: "Clock",
         handler_va: 0x2e690,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10054",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -607,7 +581,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkDomainsGetFreqInfo,
         family: "Clock",
         handler_va: 0x37730,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102CC|0x20B4C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -617,7 +591,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkFreqControllersGetControl,
         family: "Clock",
         handler_va: 0x36ae0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10D48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -627,7 +601,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkFreqControllersSetControl,
         family: "Clock",
         handler_va: 0x36c90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10D48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -637,7 +611,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkProgsGetControl,
         family: "Clock",
         handler_va: 0x2f7d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x16004|0x32340",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -647,7 +621,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkProgsGetStatus,
         family: "Clock",
         handler_va: 0x2f640,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x183E0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -657,7 +631,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkProgsSetControl,
         family: "Clock",
         handler_va: 0x2fc30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x16004|0x32340",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -667,7 +641,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkPropRegimesSetControl,
         family: "Clock",
         handler_va: 0x32de0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12148",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -677,7 +651,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkPropTopsGetControl,
         family: "Clock",
         handler_va: 0x33270,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x120CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -687,7 +661,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkPropTopsGetStatus,
         family: "Clock",
         handler_va: 0x33110,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x120CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -697,7 +671,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkPropTopsSetControl,
         family: "Clock",
         handler_va: 0x333d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x120CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -707,7 +681,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkVfRelsGetStatus,
         family: "Clock",
         handler_va: 0x30c30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1081C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -717,7 +691,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockClkVfRelsSetControl,
         family: "Clock",
         handler_va: 0x31060,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x5E33C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -727,7 +701,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockNafllDevicesGetControl,
         family: "Clock",
         handler_va: 0x35be0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10458|0x20D48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -737,7 +711,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockNafllDevicesSetControl,
         family: "Clock",
         handler_va: 0x35f40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10458|0x20D48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -747,7 +721,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ClockPmumonClkDomainsGetSamples,
         family: "Clock",
         handler_va: 0x3b0d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11E48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -757,7 +731,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ControlASPM,
         family: "GPU",
         handler_va: 0x109a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -767,7 +741,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_DisableLicensedFeature,
         family: "GPU",
         handler_va: 0xe5a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -777,7 +751,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanArbiterGetInfo,
         family: "Fan",
         handler_va: 0x2a2b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10AA8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -787,7 +761,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanArbiterGetStatus,
         family: "Fan",
         handler_va: 0x2a440,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10AA8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -797,7 +771,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanPmumonFanCoolersGetSamples,
         family: "Fan",
         handler_va: 0x2a5f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1DEB8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -807,7 +781,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanPolicyGetInfo,
         family: "Fan",
         handler_va: 0x29e90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10928",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -817,7 +791,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanPolicyGetStatus,
         family: "Fan",
         handler_va: 0x27700,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x108A8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -827,7 +801,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FanTestGetInfo,
         family: "Fan",
         handler_va: 0x28000,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x108A8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -837,7 +811,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FbPatchPbrForMining,
         family: "GPU",
         handler_va: 0x10740,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -847,7 +821,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FbSetReadLimit,
         family: "GPU",
         handler_va: 0x10560,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -857,7 +831,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FbSetRrd,
         family: "GPU",
         handler_va: 0x10470,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -867,7 +841,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_FbSetWriteLimit,
         family: "GPU",
         handler_va: 0x10650,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -877,7 +851,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GPIOQueryLegalPins,
         family: "GPU",
         handler_va: 0xf750,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10088",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -887,7 +861,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GPIOWriteToPin,
         family: "GPU",
         handler_va: 0xf850,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -927,7 +901,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetDeepIdleStatistics,
         family: "Get",
         handler_va: 0xc190,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -937,7 +911,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetECCErrorInfoEx,
         family: "Get",
         handler_va: 0xed30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -957,7 +931,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetFrameBufferCalibrationLockFailures,
         family: "Get",
         handler_va: 0xf900,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -967,7 +941,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetGCXWakeUpReasonInfo,
         family: "Get",
         handler_va: 0xe950,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -987,7 +961,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetGPUInfo,
         family: "Get",
         handler_va: 0x10a80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008|0x20050",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -997,7 +971,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetGPUInfoInternal,
         family: "Get",
         handler_va: 0x10f60,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1002C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1007,7 +981,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetGspFeatures,
         family: "Get",
         handler_va: 0x112b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10048",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1017,7 +991,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetHDCPSupportStatus,
         family: "Get",
         handler_va: 0xe260,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1037,7 +1011,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetInfoROMData,
         family: "Get",
         handler_va: 0xe880,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1057,7 +1031,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetLicensableFeatures,
         family: "Get",
         handler_va: 0xe670,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10230|0x203B0|0x303B0|0x403E0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1067,7 +1041,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetLicensableFeaturesInternal,
         family: "Get",
         handler_va: 0xe680,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10230|0x203B0|0x303B0|0x403E0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1087,7 +1061,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetManufacturingInfo,
         family: "Get",
         handler_va: 0xcbb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1107,7 +1081,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetP2PCapsData,
         family: "Get",
         handler_va: 0x10cd0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1117,8 +1091,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPCIEInfo,
         family: "Get",
         handler_va: 0xb990,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x10064|0x200A4|0x300B0|0x400B4",
+        rm_cmd: "0x7000023 -> RM 0x20801823 (indices 0x0A,06,08,04,07,03,17,16,30,2D) + gdi32!D3DKMTEscape (byte+0x38=1)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1127,8 +1101,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPCIELinkSwitchErrorInfo,
         family: "Get",
         handler_va: 0x100c0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x1000C",
+        rm_cmd: "0x7000023 -> RM 0x20801823 (0x1A4, subcmd 0x1A then 0x19)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1137,8 +1111,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPCIELtrInfo,
         family: "Get",
         handler_va: 0xe770,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x10010",
+        rm_cmd: "0x700018E -> RM 0x20801817 (0xC)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1157,8 +1131,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPerfFstate,
         family: "Get",
         handler_va: 0x6f730,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (4 args; raw u32 out x3)",
+        rm_cmd: "0x70000142 -> RM 0x2080A015",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1167,7 +1141,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPerfSensorCounterInfo,
         family: "Get",
         handler_va: 0x6d2e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10104|0x21004",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1187,7 +1161,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPostTime,
         family: "Get",
         handler_va: 0xd920,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1227,8 +1201,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPstatesEx,
         family: "Get",
         handler_va: 0x1ae30,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x12494 (3 args: h, params, flags)",
+        rm_cmd: "0x70000054 -> internal 0x64C8",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1257,7 +1231,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetSKUInfo,
         family: "Get",
         handler_va: 0xeb00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10148|0x20188|0x301CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1307,7 +1281,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVPRInfoData,
         family: "Get",
         handler_va: 0x10e40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10040",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1317,7 +1291,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVRReadyData,
         family: "Get",
         handler_va: 0x110d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1327,8 +1301,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVbiosMxmVersion,
         family: "Get",
         handler_va: 0xd010,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "Win621.40: none (raw u32 out)",
+        rm_cmd: "0x70000020 -> RM 0x20800802 BIOS_GET_INFO index 6",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1337,8 +1311,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVbiosOemInfo,
         family: "Get",
         handler_va: 0xcea0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x100C4",
+        rm_cmd: "0x70000DF -> RM 0x20800807 (0x100)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1347,7 +1321,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVbiosProjectInfo,
         family: "Get",
         handler_va: 0xb280,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10104",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1357,7 +1331,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVirtualizationInfo,
         family: "Get",
         handler_va: 0xb8c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1367,7 +1341,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetVoltagesInternal,
         family: "Get",
         handler_va: 0x16110,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x140CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1377,7 +1351,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_Get_I2C_Ports_Info,
         family: "Get",
         handler_va: 0xc7f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1397,7 +1371,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_HandlePSI,
         family: "GPU",
         handler_va: 0xef50,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018|0x2002C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1407,7 +1381,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumDevicesGetControl,
         family: "GPU",
         handler_va: 0x781b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10B48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1417,7 +1391,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumDevicesGetInfo,
         family: "GPU",
         handler_va: 0x77fb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11148",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1427,7 +1401,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumDevicesSetControl,
         family: "GPU",
         handler_va: 0x78360,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10B48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1437,7 +1411,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumZonesGetControl,
         family: "GPU",
         handler_va: 0x787b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1194C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1447,7 +1421,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumZonesGetInfo,
         family: "GPU",
         handler_va: 0x78560,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x111C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1457,7 +1431,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_IllumZonesSetControl,
         family: "GPU",
         handler_va: 0x78c70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1194C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1467,7 +1441,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrApGetEnable,
         family: "Lpwr",
         handler_va: 0x50f10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1477,7 +1451,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrApGetStatistics,
         family: "Lpwr",
         handler_va: 0x508e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x100C0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1487,7 +1461,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrApGetSupport,
         family: "Lpwr",
         handler_va: 0x50750,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1497,7 +1471,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrApSetEnable,
         family: "Lpwr",
         handler_va: 0x510a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1507,7 +1481,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrCacheEnable,
         family: "Lpwr",
         handler_va: 0x560c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1517,7 +1491,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrCacheGetStatus,
         family: "Lpwr",
         handler_va: 0x561d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1527,7 +1501,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrCgEnableMaskGet,
         family: "Lpwr",
         handler_va: 0x52ad0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014|0x20024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1537,7 +1511,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrCgEnableSet,
         family: "Lpwr",
         handler_va: 0x52c10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014|0x20024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1547,7 +1521,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrCgSupportGet,
         family: "Lpwr",
         handler_va: 0x529a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014|0x20024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1557,7 +1531,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrDidleGetSupport,
         family: "Lpwr",
         handler_va: 0x514b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10128",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1567,7 +1541,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrGetD3HotCyclesInfo,
         family: "Lpwr",
         handler_va: 0x55fc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010|0x20034",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1577,7 +1551,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrGetModeSupportMask,
         family: "Lpwr",
         handler_va: 0x562e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1587,7 +1561,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPexFeatureEnableSet,
         family: "Lpwr",
         handler_va: 0x52730,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1597,7 +1571,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPexGetEnableStatus,
         family: "Lpwr",
         handler_va: 0x52880,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1607,7 +1581,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPexGetStatistics,
         family: "Lpwr",
         handler_va: 0x524e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1617,7 +1591,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPexGetSupport,
         family: "Lpwr",
         handler_va: 0x523b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1627,7 +1601,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPexResetStats,
         family: "Lpwr",
         handler_va: 0x525f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1637,7 +1611,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgEnable,
         family: "Lpwr",
         handler_va: 0x50040,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10128",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1647,7 +1621,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetEnable,
         family: "Lpwr",
         handler_va: 0x4fce0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1657,7 +1631,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetStatistics,
         family: "Lpwr",
         handler_va: 0x4fa00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10044",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1667,7 +1641,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetStatisticsExt,
         family: "Lpwr",
         handler_va: 0x4fbf0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1002C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1677,7 +1651,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetSubFeatureMask,
         family: "Lpwr",
         handler_va: 0x4fe00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1687,7 +1661,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetSupport,
         family: "Lpwr",
         handler_va: 0x4f800,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1697,7 +1671,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgGetSupportExt,
         family: "Lpwr",
         handler_va: 0x4f930,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1707,7 +1681,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgResetStats,
         family: "Lpwr",
         handler_va: 0x501a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1717,7 +1691,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgResetThreshold,
         family: "Lpwr",
         handler_va: 0x504e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1727,7 +1701,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgSetMinThreshold,
         family: "Lpwr",
         handler_va: 0x50430,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1737,7 +1711,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgSetThreshold,
         family: "Lpwr",
         handler_va: 0x50300,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1747,7 +1721,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgSubFeatureMaskSet,
         family: "Lpwr",
         handler_va: 0x4ff30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1757,7 +1731,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgislandGetStatistics,
         family: "Lpwr",
         handler_va: 0x513a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1004C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1767,7 +1741,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPgislandGetSupport,
         family: "Lpwr",
         handler_va: 0x51220,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1777,7 +1751,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPsiCrossoverCurrrentSet,
         family: "Lpwr",
         handler_va: 0x52200,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1002C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1787,7 +1761,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPsiEnableSet,
         family: "Lpwr",
         handler_va: 0x520d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1797,7 +1771,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPsiGetStatistics,
         family: "Lpwr",
         handler_va: 0x51ce0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1008C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1807,7 +1781,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPsiGetSupport,
         family: "Lpwr",
         handler_va: 0x51b70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1817,7 +1791,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrPsiResetStats,
         family: "Lpwr",
         handler_va: 0x51f30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1837,7 +1811,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrRppgEnable,
         family: "Lpwr",
         handler_va: 0x51a10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1847,7 +1821,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrRppgGetStatistics,
         family: "Lpwr",
         handler_va: 0x51790,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1857,7 +1831,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrRppgGetSupport,
         family: "Lpwr",
         handler_va: 0x51660,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1867,7 +1841,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrRppgResetStats,
         family: "Lpwr",
         handler_va: 0x518c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1877,7 +1851,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrSetMode,
         family: "Lpwr",
         handler_va: 0x563d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1887,7 +1861,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrTestStart,
         family: "Lpwr",
         handler_va: 0x56580,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1897,7 +1871,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrTestStop,
         family: "Lpwr",
         handler_va: 0x566a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1907,7 +1881,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_LpwrToggleWakeupType,
         family: "Lpwr",
         handler_va: 0x505f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10024",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1917,7 +1891,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_ClearCounters,
         family: "GPU",
         handler_va: 0x11fc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018|0x20420",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1927,7 +1901,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetBridgeEEPROMStatus,
         family: "GPU",
         handler_va: 0x13ca0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10054",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1937,7 +1911,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetCaps,
         family: "GPU",
         handler_va: 0x13160,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010|0x10420",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1947,7 +1921,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetCounters,
         family: "GPU",
         handler_va: 0x12180,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12110|0x28818",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1957,7 +1931,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetErrorInfo,
         family: "GPU",
         handler_va: 0x13940,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10288|0x20E10",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1967,7 +1941,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetFatalErrorsCount,
         family: "GPU",
         handler_va: 0x13ba0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1977,7 +1951,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NVLINK_GetStatus,
         family: "GPU",
         handler_va: 0x13670,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10B08|0x21608",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1997,7 +1971,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NneNneDescInference,
         family: "GPU",
         handler_va: 0x7ac50,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x76CE8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2007,7 +1981,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NneNneDescsGetInfo,
         family: "GPU",
         handler_va: 0x7a880,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x139C4",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2017,7 +1991,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NneNneLayersGetInfo,
         family: "GPU",
         handler_va: 0x7a5a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x36FF8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2027,7 +2001,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_NneNneVarsGetInfo,
         family: "GPU",
         handler_va: 0x7a360,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x18884",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2037,7 +2011,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfChangeSeqGetControl,
         family: "PerfChangeSeq",
         handler_va: 0x6e8c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10048|0x2121C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2047,7 +2021,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfChangeSeqGetInfo,
         family: "PerfChangeSeq",
         handler_va: 0x6e7a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x100FC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2057,7 +2031,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfChangeSeqGetStatus,
         family: "PerfChangeSeq",
         handler_va: 0x71240,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10B50|0x2B560",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2067,7 +2041,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfChangeSeqSetControl,
         family: "PerfChangeSeq",
         handler_va: 0x6eb70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10048|0x2121C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2077,7 +2051,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfControllerGetInfo,
         family: "PerfClientPerfCf",
         handler_va: 0x6c4f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x14508",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2087,7 +2061,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfControllerGetStatus,
         family: "PerfClientPerfCf",
         handler_va: 0x6c6b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1510C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2097,7 +2071,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfPolicyGetInfo,
         family: "PerfClientPerfCf",
         handler_va: 0x6c880,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x15148",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2107,7 +2081,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfPolicyGetStatus,
         family: "PerfClientPerfCf",
         handler_va: 0x6ca90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1510C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2117,7 +2091,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfPwrModelProfileGetInfo,
         family: "PerfClientPerfCf",
         handler_va: 0x67d10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x17488",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2127,7 +2101,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfPwrModelProfileScale,
         family: "PerfClientPerfCf",
         handler_va: 0x67fc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10650",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2137,7 +2111,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfClientPerfCfPwrModelProfileScaleSetup,
         family: "PerfClientPerfCf",
         handler_va: 0x68250,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11628",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2147,7 +2121,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetControl,
         family: "PerfDebugMode",
         handler_va: 0x6fea0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2157,7 +2131,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetControl_LEGACY,
         family: "PerfDebugMode",
         handler_va: 0x6f9d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2167,7 +2141,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetControl_Wrapper,
         family: "PerfDebugMode",
         handler_va: 0x6ff90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2177,7 +2151,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetInfo,
         family: "PerfDebugMode",
         handler_va: 0x6fab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2187,7 +2161,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetInfo_Wrapper,
         family: "PerfDebugMode",
         handler_va: 0x6fbb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2197,7 +2171,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetStatus,
         family: "PerfDebugMode",
         handler_va: 0x6fdb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2207,7 +2181,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeGetStatus_LEGACY,
         family: "PerfDebugMode",
         handler_va: 0x6f7f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2217,7 +2191,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeSetControl,
         family: "PerfDebugMode",
         handler_va: 0x70230,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2227,7 +2201,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeSetControl_LEGACY,
         family: "PerfDebugMode",
         handler_va: 0x746f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2237,7 +2211,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfDebugModeSetControl_Wrapper,
         family: "PerfDebugMode",
         handler_va: 0x74850,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2247,7 +2221,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfGetOptpStatus,
         family: "GPU",
         handler_va: 0x638d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x105C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2257,7 +2231,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfModeBoost,
         family: "GPU",
         handler_va: 0x6de90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2267,7 +2241,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfControllerGetControl,
         family: "PerfPerfCf",
         handler_va: 0x6a700,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8|0x704C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2277,7 +2251,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfControllerGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x68440,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1154C|0x7054C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2287,7 +2261,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfControllerGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x68fc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1FD94|0x1A0B18|0x1B20D8|0x3524D0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2297,7 +2271,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfControllerSetControl,
         family: "PerfPerfCf",
         handler_va: 0x6afc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8|0x704C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2307,7 +2281,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPmSensorGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x65380,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11CC8|0x240C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2317,7 +2291,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPmSensorGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x65670,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x51D48|0xA4148",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2327,7 +2301,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPolicyGetControl,
         family: "PerfPerfCf",
         handler_va: 0x6bf80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11548",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2337,7 +2311,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPolicyGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x6bab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1164C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2347,7 +2321,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPolicyGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x6bd00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11550",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2357,7 +2331,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPolicySetControl,
         family: "PerfPerfCf",
         handler_va: 0x6c140,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11548",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2367,7 +2341,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPwrModelGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x665f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0xA04C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2377,7 +2351,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPwrModelScale,
         family: "PerfPerfCf",
         handler_va: 0x66ca0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0xB2FE0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2387,7 +2361,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfPwrModelsGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x669e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x14548",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2397,7 +2371,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfSensorGetControl,
         family: "PerfPerfCf",
         handler_va: 0x646e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8|0x3198C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2407,7 +2381,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfSensorGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x63c30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8|0x3198C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2417,7 +2391,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfSensorGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x64250,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11648|0x32310",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2427,7 +2401,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfSensorSetControl,
         family: "PerfPerfCf",
         handler_va: 0x64ae0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8|0x3198C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2437,7 +2411,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfTopologyGetControl,
         family: "PerfPerfCf",
         handler_va: 0x66210,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2447,7 +2421,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfTopologyGetInfo,
         family: "PerfPerfCf",
         handler_va: 0x65b80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x116CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2457,7 +2431,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfTopologyGetStatus,
         family: "PerfPerfCf",
         handler_va: 0x65f20,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11748",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2467,7 +2441,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfCfTopologySetControl,
         family: "PerfPerfCf",
         handler_va: 0x663f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x114C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2477,7 +2451,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfLimitsGetControl,
         family: "PerfPerfLimits",
         handler_va: 0x73b60,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x14EF8|0xE60B0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2487,7 +2461,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfLimitsGetInfo,
         family: "PerfPerfLimits",
         handler_va: 0x72fb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x18FA4|0x32308",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2497,7 +2471,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfLimitsGetStatus,
         family: "PerfPerfLimits",
         handler_va: 0x734a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x33D34|0x227D90",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2507,7 +2481,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPerfLimitsSetControl,
         family: "PerfPerfLimits",
         handler_va: 0x73f10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x14EF8|0xE60B0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2517,7 +2491,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPmumonPerfCfPmSensorsGetSamples,
         family: "GPU",
         handler_va: 0x74c90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1971A08|0x3271A08",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2527,7 +2501,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPmumonPerfCfTopologiesGetSamples,
         family: "GPU",
         handler_va: 0x74ab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12168",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2537,7 +2511,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPmumonPerfPoliciesGetSamples,
         family: "GPU",
         handler_va: 0x75570,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12658",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2547,7 +2521,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPstatesGetControl,
         family: "PerfPstates",
         handler_va: 0x6d540,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x118C8|0x1E6C8|0x162A8|0x362A8|0x378A8|0x6314C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2557,7 +2531,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPstatesGetStatus,
         family: "PerfPstates",
         handler_va: 0x6cc60,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x118C8|0x318C8|0x378C8|0xC314C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2567,7 +2541,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfPstatesSetControl,
         family: "PerfPstates",
         handler_va: 0x60cd0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x118C8|0x1E6C8|0x162A8|0x362A8|0x378A8|0x6314C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2597,7 +2571,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfVideoGetStatus,
         family: "GPU",
         handler_va: 0x63ab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1004C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2607,7 +2581,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfVpstatesGetControl,
         family: "PerfVpstates",
         handler_va: 0x77460,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1AEB8|0x228464",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2617,7 +2591,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfVpstatesGetInfo,
         family: "PerfVpstates",
         handler_va: 0x6edf0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1AED4|0x228498",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2627,7 +2601,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PerfVpstatesSetControl,
         family: "PerfVpstates",
         handler_va: 0x77900,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1AEB8|0x228464",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2637,8 +2611,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PowerDeviceGetInfo,
         family: "Power",
         handler_va: 0x478b0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "621.40: 0x10048|0x10AA8|0x30DA8|0x44FA8|0x704A8",
+        rm_cmd: "0x2080A610",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2647,8 +2621,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PowerDeviceGetStatus,
         family: "Power",
         handler_va: 0x4ed60,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "621.40: 0x10188|0x24128|0x38528|0x5B528|0x73628",
+        rm_cmd: "0x2080A611",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2657,7 +2631,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PowerEquationGetInfo,
         family: "Power",
         handler_va: 0x4a4c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x106A4",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2667,7 +2641,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PowerLeakageGetInfo,
         family: "Power",
         handler_va: 0x4a760,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10104|0x10724",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2677,8 +2651,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PowerPolicyGetStatus,
         family: "Power",
         handler_va: 0x4bcc0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "621.40: 0x143C8|0x106E0|0x10B74|0x10CB4|0x10FB4|0x11888|0x19218|0x74020|0xB00B8|0xB40B8|0x4B3850",
+        rm_cmd: "0x2080A619",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2687,7 +2661,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_PwrPmumonPwrChannelsGetSamples,
         family: "GPU",
         handler_va: 0x567c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x35258|0x3AA18",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2697,7 +2671,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_QueryFanSpinSenseSupport,
         family: "GPU",
         handler_va: 0x29c90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10058",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2707,7 +2681,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_SetClocks,
         family: "Set",
         handler_va: 0x2e4d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10104|0x20484",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2727,7 +2701,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_SetPCIELtrInfo,
         family: "Set",
         handler_va: 0xe690,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2757,7 +2731,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_SetPstates,
         family: "Set",
         handler_va: 0x1a920,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12494",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2777,7 +2751,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermHwFsSlowdownAmountGet,
         family: "Therm",
         handler_va: 0x238b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10030",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2787,7 +2761,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermMonitorsGetInfo,
         family: "Therm",
         handler_va: 0x23380,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1094C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2797,7 +2771,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermMonitorsGetStatus,
         family: "Therm",
         handler_va: 0x234e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10A48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2807,7 +2781,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermalHwFsSetInfo,
         family: "Thermal",
         handler_va: 0x23780,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10034",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2817,7 +2791,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermalPmumonThermChannelsGetSamples,
         family: "Thermal",
         handler_va: 0x24030,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x135B8|0x32338",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2827,7 +2801,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_ThermalPolicyGetStatus,
         family: "Thermal",
         handler_va: 0x21f20,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102D8|0x202D8|0x36C90",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2837,7 +2811,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VdtEntriesGetInfo,
         family: "GPU",
         handler_va: 0xc360,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11C08",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2847,7 +2821,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VdtEntriesSetInfo,
         family: "GPU",
         handler_va: 0xc620,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11C08",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2857,7 +2831,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VdtGetInfo,
         family: "GPU",
         handler_va: 0xc260,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2867,7 +2841,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltPmumonVoltRailsGetSamples,
         family: "Volt",
         handler_va: 0x18350,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11E48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2877,7 +2851,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltDevicesGetControl,
         family: "Volt",
         handler_va: 0x164d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10948",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2887,7 +2861,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltDevicesSetControl,
         family: "Volt",
         handler_va: 0x166a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10948",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2897,7 +2871,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltPoliciesGetControl,
         family: "Volt",
         handler_va: 0x168a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11248",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2907,8 +2881,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltPoliciesGetInfo,
         family: "Volt",
         handler_va: 0x17b80,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x1114C",
+        rm_cmd: "0x70000191 -> RM 0x2080B209",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2917,8 +2891,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltPoliciesGetStatus,
         family: "Volt",
         handler_va: 0x17760,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "0x11248|0x21B48|0x35248",
+        rm_cmd: "0x70000191 -> RM 0x2080B210",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2927,7 +2901,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_VoltVoltPoliciesSetControl,
         family: "Volt",
         handler_va: 0x16a50,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11248",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2937,7 +2911,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_NGX_GetDriverFeatureSupport,
         family: "NGX",
         handler_va: 0x7ddc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10120|0x836AF07B|0x343DCF|0x429A2D34",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2967,7 +2941,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetCpuInfo,
         family: "SYS_",
         handler_va: 0x7c9a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10064|0x20068|0x200C4",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2997,7 +2971,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetPowerStatus,
         family: "SYS_",
         handler_va: 0x7d050,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018|0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3007,7 +2981,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetVGXInfo,
         family: "SYS_",
         handler_va: 0x7ce80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1050C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3017,7 +2991,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_SpbBatchControl,
         family: "SYS_",
         handler_va: 0x7d700,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x100CC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3127,7 +3101,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_022A5282,
         family: "Unnamed",
         handler_va: 0x145a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3137,7 +3111,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_049F7595,
         family: "Unnamed",
         handler_va: 0x53ac0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3147,7 +3121,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0872690D,
         family: "Unnamed",
         handler_va: 0x373e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102CC|0x20B4C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3157,7 +3131,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0B14A837,
         family: "Unnamed",
         handler_va: 0x53e40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3167,7 +3141,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0B4B33D7,
         family: "Unnamed",
         handler_va: 0x552f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3177,7 +3151,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0E23D347,
         family: "Unnamed",
         handler_va: 0x4e0e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x18908",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3187,7 +3161,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0EF68E1F,
         family: "Unnamed",
         handler_va: 0x7ef70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3197,7 +3171,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_0FDEE285,
         family: "Unnamed",
         handler_va: 0x33cd0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12340",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3207,7 +3181,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_103701A6,
         family: "Unnamed",
         handler_va: 0x54940,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3217,7 +3191,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_115A8DFE,
         family: "Unnamed",
         handler_va: 0x54060,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3227,7 +3201,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_15D9BFB9,
         family: "Unnamed",
         handler_va: 0x70540,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1008C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3237,7 +3211,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_15E6FA94,
         family: "Unnamed",
         handler_va: 0x55b10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1110C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3247,7 +3221,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_1A102DFB,
         family: "Unnamed",
         handler_va: 0x8c7c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3257,7 +3231,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_1B7AC7DD,
         family: "Unnamed",
         handler_va: 0x54540,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3267,7 +3241,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_1C926993,
         family: "Unnamed",
         handler_va: 0xde40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10038",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3277,7 +3251,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_26E803B8,
         family: "Unnamed",
         handler_va: 0x14750,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3287,7 +3261,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_27A77671,
         family: "Unnamed",
         handler_va: 0x8c5f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3297,7 +3271,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_29575DC3,
         family: "Unnamed",
         handler_va: 0x766f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1300C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3307,7 +3281,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_2A34DF25,
         family: "Unnamed",
         handler_va: 0x7ed80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3317,7 +3291,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_2C5A2275,
         family: "Unnamed",
         handler_va: 0x7e950,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A388",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3327,7 +3301,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_2D6CA891,
         family: "Unnamed",
         handler_va: 0x64e20,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11B10",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3337,7 +3311,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_311BEE83,
         family: "Unnamed",
         handler_va: 0x70440,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1008C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3347,7 +3321,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_3124ABAE,
         family: "Unnamed",
         handler_va: 0x55d70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1110C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3357,7 +3331,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_32EA3B65,
         family: "Unnamed",
         handler_va: 0x4dc30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1950C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3367,7 +3341,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_39545A7D,
         family: "Unnamed",
         handler_va: 0x7b7a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1334C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3377,7 +3351,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_3BB50E77,
         family: "Unnamed",
         handler_va: 0x7f3c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A38C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3387,7 +3361,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_3FC4D4C8,
         family: "Unnamed",
         handler_va: 0x18530,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10D48",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3397,7 +3371,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_41361E43,
         family: "Unnamed",
         handler_va: 0x14bc0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3407,7 +3381,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_42405CB3,
         family: "Unnamed",
         handler_va: 0x530a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3417,7 +3391,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_44E31823,
         family: "Unnamed",
         handler_va: 0x116f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3427,7 +3401,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_45E70678,
         family: "Unnamed",
         handler_va: 0x6c300,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3437,7 +3411,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_479BC143,
         family: "Unnamed",
         handler_va: 0x24660,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3447,7 +3421,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_48201EE3,
         family: "Unnamed",
         handler_va: 0x7f190,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3457,7 +3431,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_48A36529,
         family: "Unnamed",
         handler_va: 0x23a10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10200",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3467,7 +3441,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_4A1F6712,
         family: "Unnamed",
         handler_va: 0x3ae30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10048",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3477,7 +3451,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_4B545875,
         family: "Unnamed",
         handler_va: 0x7e5f0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x113288",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3487,7 +3461,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5023CE11,
         family: "Unnamed",
         handler_va: 0x54170,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3497,7 +3471,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_53B22C68,
         family: "Unnamed",
         handler_va: 0x53680,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3507,7 +3481,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5448648A,
         family: "Unnamed",
         handler_va: 0x55430,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11190",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3517,7 +3491,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_56C6B129,
         family: "Unnamed",
         handler_va: 0x14fa0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3527,7 +3501,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5AD9E0F6,
         family: "Unnamed",
         handler_va: 0x8c6d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3537,7 +3511,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5D73BB2F,
         family: "Unnamed",
         handler_va: 0x24760,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3547,7 +3521,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5DA882DE,
         family: "Unnamed",
         handler_va: 0x33ff0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x177EC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3557,7 +3531,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5E903070,
         family: "Unnamed",
         handler_va: 0x12f10,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3567,7 +3541,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5ECA7EE0,
         family: "Unnamed",
         handler_va: 0x52d90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3577,7 +3551,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_5FE7C031,
         family: "Unnamed",
         handler_va: 0x53300,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3597,7 +3571,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_653987ED,
         family: "Unnamed",
         handler_va: 0x757a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x50B18",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3607,7 +3581,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_65AF1E25,
         family: "Unnamed",
         handler_va: 0x39a80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1101C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3617,7 +3591,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_66BC2DE4,
         family: "Unnamed",
         handler_va: 0x117d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3627,7 +3601,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_6788D350,
         family: "Unnamed",
         handler_va: 0x148d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3637,7 +3611,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_68F9DB5B,
         family: "Unnamed",
         handler_va: 0x12620,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x13820|0x2E428",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3647,7 +3621,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_6A457201,
         family: "Unnamed",
         handler_va: 0x7eba0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3657,7 +3631,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_6A7179AC,
         family: "Unnamed",
         handler_va: 0x14d30,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3667,7 +3641,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_7174AB29,
         family: "Unnamed",
         handler_va: 0x54420,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3677,7 +3651,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_772C7C8D,
         family: "Unnamed",
         handler_va: 0x75a90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x7CCC0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3687,7 +3661,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_796AD3E4,
         family: "Unnamed",
         handler_va: 0x33e80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x177EC",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3697,7 +3671,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_799F1266,
         family: "Unnamed",
         handler_va: 0x531b0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3707,7 +3681,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_7D2F8A70,
         family: "Unnamed",
         handler_va: 0x52fa0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3727,7 +3701,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_881B0552,
         family: "Unnamed",
         handler_va: 0x761e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x50120",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3737,7 +3711,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_88A81174,
         family: "Unnamed",
         handler_va: 0x53f50,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3747,7 +3721,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_9034C146,
         family: "Unnamed",
         handler_va: 0x24340,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x102A8|0x207C4",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3757,7 +3731,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_9268BFF6,
         family: "Unnamed",
         handler_va: 0x56ae0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x2B8088",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3767,7 +3741,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_92D51034,
         family: "Unnamed",
         handler_va: 0x55730,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11190|0x71190",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3777,7 +3751,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_92FF0307,
         family: "Unnamed",
         handler_va: 0x70320,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1010C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3787,7 +3761,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_94281DD4,
         family: "Unnamed",
         handler_va: 0x12e00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1004C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3797,7 +3771,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_94C04D7C,
         family: "Unnamed",
         handler_va: 0x137e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x15C10",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3807,7 +3781,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_95C7F488,
         family: "Unnamed",
         handler_va: 0x14260,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3817,7 +3791,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_991E343D,
         family: "Unnamed",
         handler_va: 0x2ef00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x144CC|0x24510",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3827,7 +3801,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_9C3F0CAC,
         family: "Unnamed",
         handler_va: 0x7f680,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A18C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3847,7 +3821,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_A241F6FF,
         family: "Unnamed",
         handler_va: 0x12460,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020|0x20428",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3857,7 +3831,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_A24985C3,
         family: "Unnamed",
         handler_va: 0x53be0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3867,7 +3841,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_AAAB7A56,
         family: "Unnamed",
         handler_va: 0x54790,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3877,7 +3851,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_ACD95468,
         family: "Unnamed",
         handler_va: 0x763c0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x50120",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3887,7 +3861,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_AE8B8E03,
         family: "Unnamed",
         handler_va: 0x13180,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10010|0x10420",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3897,7 +3871,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_B98C28BC,
         family: "Unnamed",
         handler_va: 0x76590,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x13008",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3907,7 +3881,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_BD7DC1FB,
         family: "Unnamed",
         handler_va: 0x53990,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3917,7 +3891,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_BE48BDAB,
         family: "Unnamed",
         handler_va: 0x113a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10118|0x20120",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3927,7 +3901,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_BE94281E,
         family: "Unnamed",
         handler_va: 0x18f70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1C0C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3937,7 +3911,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_BEDE983E,
         family: "Unnamed",
         handler_va: 0x53cd0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1001C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3947,7 +3921,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_C268BC22,
         family: "Unnamed",
         handler_va: 0x18cd0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12348",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3957,7 +3931,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_C3282B80,
         family: "Unnamed",
         handler_va: 0x76a70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0xD2810",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3967,7 +3941,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_C374C29E,
         family: "Unnamed",
         handler_va: 0x7f850,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3977,7 +3951,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_C570AE07,
         family: "Unnamed",
         handler_va: 0x53870,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3987,7 +3961,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_C78AB939,
         family: "Unnamed",
         handler_va: 0x7e460,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -3997,7 +3971,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_CC16585C,
         family: "Unnamed",
         handler_va: 0x7deb0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A308",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4007,7 +3981,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D0823634,
         family: "Unnamed",
         handler_va: 0x2dfa0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C|0x20028",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4017,7 +3991,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D36EE85C,
         family: "Unnamed",
         handler_va: 0x128d0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10198|0x20A20",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4027,7 +4001,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D5CC9797,
         family: "Unnamed",
         handler_va: 0x4dde0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1948C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4037,7 +4011,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D663DFFB,
         family: "Unnamed",
         handler_va: 0x54320,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4047,7 +4021,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D974E707,
         family: "Unnamed",
         handler_va: 0x118a0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A900",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4057,7 +4031,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_D977E2C0,
         family: "Unnamed",
         handler_va: 0x24ab0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x109D0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4067,7 +4041,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_DC3E2E7A,
         family: "Unnamed",
         handler_va: 0x75d40,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0xD1814",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4077,7 +4051,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_DCB10EB4,
         family: "Unnamed",
         handler_va: 0x13e20,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10108",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4087,7 +4061,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_DFB987FB,
         family: "Unnamed",
         handler_va: 0x53520,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10020",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4097,7 +4071,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E348E803,
         family: "Unnamed",
         handler_va: 0x7e2e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4107,7 +4081,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E5EF574D,
         family: "Unnamed",
         handler_va: 0x54670,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1000C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4117,7 +4091,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E6AAED18,
         family: "Unnamed",
         handler_va: 0x18a80,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x12348",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4127,7 +4101,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E6B95925,
         family: "Unnamed",
         handler_va: 0x53410,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10018",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4137,7 +4111,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E7278182,
         family: "Unnamed",
         handler_va: 0x4e280,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x11AF14",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4147,7 +4121,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E7B693A4,
         family: "Unnamed",
         handler_va: 0x7fae0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4157,7 +4131,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_E7D12D55,
         family: "Unnamed",
         handler_va: 0x18870,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x137C8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4167,7 +4141,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_EDF47247,
         family: "Unnamed",
         handler_va: 0x52ea0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10014",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4177,7 +4151,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_EF5D7395,
         family: "Unnamed",
         handler_va: 0x7fda0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x18208",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4187,7 +4161,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_F10EC6AD,
         family: "Unnamed",
         handler_va: 0x4df70,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1948C",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4197,7 +4171,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_F28F1BE0,
         family: "Unnamed",
         handler_va: 0x7e160,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x1A188",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4207,7 +4181,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_F43D76F2,
         family: "Unnamed",
         handler_va: 0x76890,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10284",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4217,7 +4191,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_F5D0254F,
         family: "Unnamed",
         handler_va: 0x12b60,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x10198|0x20A20",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4227,7 +4201,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_FDB5B3FA,
         family: "Unnamed",
         handler_va: 0x24860,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x109D0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4237,7 +4211,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_FDB7AA2D,
         family: "Unnamed",
         handler_va: 0x75250,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x16BA8",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4247,7 +4221,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Unnamed_FDCF2BC1,
         family: "Unnamed",
         handler_va: 0x8c970,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "621.40: 0x122B0",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4319,45 +4293,28 @@ const _: () = {
 };
 
 // ---------------------------------------------------------------------------
-// Raw wrappers (395)
+// Raw wrappers (395; non-gap leftovers)
 // ---------------------------------------------------------------------------
 
-nvapi! {
-    pub type DIAG_GetEDCInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void, selector: u32) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_DIAG_GetEDCInfo` (ID `0x8afd39c0`; family `DIAG`).
-    ///
-    /// Audit matrix: handler_va `0x7c630`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c630`): `(hPhysicalGpu, pInfo, w2)`;
-    /// pInfo stamp must be `0x10020` (v1/32 B). The third scalar is packed next
-    /// to the handle into an RM control `0xc5` request (40 B internal); its
-    /// meaning is unverified.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_DIAG_GetEDCInfo;
-}
-
-nvapi! {
-    pub type DIAG_GetRcErrorDataFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_DIAG_GetRcErrorData` (ID `0x9a60640c`; family `DIAG`).
-    ///
-    /// Audit matrix: handler_va `0x7c560`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c560`): `(hPhysicalGpu, pInfo)`; pInfo
-    /// stamp must be `0x1000c` (v1/12 B), dword +4 carries a bit selector,
-    /// output dword +8 written from the RM reply.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_DIAG_GetRcErrorData;
-}
+// Typed-wrapper implementation groups (audit remediation). Wrapper blocks
+// for the 360 MISSING/PARTIAL audit APIs were split into these files; all
+// names remain re-exported here so `crate::api::*` coverage is unchanged.
+mod clock_power;
+mod fan_illum_misc;
+mod lpwr;
+mod misc;
+mod perf_a;
+mod perf_b;
+mod unnamed_a;
+mod unnamed_b;
+pub use clock_power::*;
+pub use fan_illum_misc::*;
+pub use lpwr::*;
+pub use misc::*;
+pub use perf_a::*;
+pub use perf_b::*;
+pub use unnamed_a::*;
+pub use unnamed_b::*;
 
 nvapi! {
     pub type DIAG_ModeRestrictInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
@@ -4374,99 +4331,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_DIAG_ModeRestrictInfo;
-}
-
-nvapi! {
-    pub type Diag_GetDiagnosticDataFn = extern "C" fn(pData: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Diag_GetDiagnosticData` (ID `0x3c2e04e9`; family `Diag_`).
-    ///
-    /// Audit matrix: handler_va `0x7c2d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c2d0`): single versioned-struct pointer;
-    /// stamp must be `0x10078` (v1/120 B), +4 must be 1, and +16 carries the
-    /// output buffer pointer; the handler copies 0x504 bytes into it. No GPU
-    /// handle parameter in this entry point.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Diag_GetDiagnosticData;
-}
-
-nvapi! {
-    pub type Diag_GetGC6DebugInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Diag_GetGC6DebugInfo` (ID `0x7bf85571`; family `Diag_`).
-    ///
-    /// Audit matrix: handler_va `0x7c140`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c140`): `(hPhysicalGpu, pInfo)`; accepted
-    /// stamps `0x10008` (v1/8 B) and `0x2000c` (v2/12 B); RM control `0x9c`
-    /// (20 B internal). Live GB10: status 0 with zero flags.
-    ///
-    /// Reference comments:
-    /// `NvAPI_Diag_GetGC6DebugInfo` — aggregator sub-call (used by pollCtac @0x14002c990)
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Diag_GetGC6DebugInfo;
-}
-
-nvapi! {
-    pub type Diag_GetInternalThermalSensorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Diag_GetInternalThermalSensorInfo` (ID `0x7e2c4b7b`; family `Diag_`).
-    ///
-    /// Audit matrix: handler_va `0x7c360`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c360`): `(hPhysicalGpu, pInfo)`; pInfo
-    /// stamp must be `0x10014` (v1/28 B); RM control `0x08` variant with
-    /// internal selector 1370.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Diag_GetInternalThermalSensorInfo;
-}
-
-nvapi! {
-    pub type Diag_GetPexCountersFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Diag_GetPexCounters` (ID `0xcbe4d53c`; family `Diag_`).
-    ///
-    /// Audit matrix: handler_va `0x7c7b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c7b0`): `(hPhysicalGpu, pInfo)`; pInfo
-    /// stamp must be `0x10050` (v1/80 B); RM control `0x98` (88 B internal).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Diag_GetPexCounters;
-}
-
-nvapi! {
-    pub type Diag_GetThermalSensorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Diag_GetThermalSensorInfo` (ID `0x86bd66f9`; family `Diag_`).
-    ///
-    /// Audit matrix: handler_va `0x7c460`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c460`): `(hPhysicalGpu, pInfo)`; pInfo
-    /// stamp must be `0x1000c` (v1/32 B), input selector at +4; RM control `0x08`
-    /// (1072 B internal) writes output dword at +8.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Diag_GetThermalSensorInfo;
 }
 
 nvapi! {
@@ -4506,49 +4370,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPS_CtrlFn = extern "C" fn(pCtrl: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPS_Ctrl` (ID `0xc74bfb78`; family `GPS`).
-    ///
-    /// Audit matrix: handler_va `0x7cc30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7cc30`): single parameter, a versioned
-    /// struct pointer (stamp `0x10020` v1/32 B). Input fields at +4 (u64) and
-    /// +12 (u32) are forwarded to RM control `0x0f`; outputs are written at +16
-    /// and +24 (u64). This is a control/action entry point: raw only, not
-    /// exposed as a safe API.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPS_Ctrl` — DriverInvoker::getThermalController/setThermalController - thermal controller enable/disable
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPS_Ctrl;
-}
-
-nvapi! {
-    pub type GPS_GetFrmDataFn = extern "C" fn(pFrmData: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPS_GetFrmData` (ID `0xb16dc1a6`; family `GPS`).
-    ///
-    /// Audit matrix: handler_va `0x7cb50`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7cb50`): single parameter, a versioned
-    /// struct pointer (stamp `0x10208` v1/520 B validated by the handler). The
-    /// handler copies a byte at +4 and 512 bytes at +6 from its RM reply. Live
-    /// GB10: status 0, only the echoed stamp / byte4=0 (empty). There is no GPU
-    /// handle parameter in this DriverInvoker-level API.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPS_GetFrmData;
-}
-
-nvapi! {
     pub type GPS_GetPM1AvailableFn = extern "C" fn(pAvailable: *mut u32) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPS_GetPM1Available` (ID `0x7a2d309e`; family `GPS`).
@@ -4567,44 +4388,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPS_GetPM1Available;
-}
-
-nvapi! {
-    pub type GPS_GetPerfSensorsFn = extern "C" fn(pSensors: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPS_GetPerfSensors` (ID `0x271c1109`; family `GPS`).
-    ///
-    /// Audit matrix: handler_va `0x7d1e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7d1e0`): single parameter, a versioned
-    /// struct pointer (stamp `0x10098` v1/152 B). Input identity at +4 (u32),
-    /// +8 (u16), +12 (u64); output block written from +20.
-    /// Live GB10: status 0, echo only (empty). No GPU handle parameter.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPS_GetPerfSensors;
-}
-
-nvapi! {
-    pub type GPS_GetPerfSensorsInternalFn = extern "C" fn(pSensors: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPS_GetPerfSensorsInternal` (ID `0xece69bce`; family `GPS`).
-    ///
-    /// Audit matrix: handler_va `0x7cce0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7cce0`): same V1 stamp `0x10098` / 152 B
-    /// layout as `NvAPI_GPS_GetPerfSensors`, but internal RM selector `0x03`
-    /// instead of `0x93`. Live GB10: status 0, echo only (empty). No GPU handle
-    /// parameter.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPS_GetPerfSensorsInternal;
 }
 
 nvapi! {
@@ -4645,812 +4428,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_ClearPCIELinkAERInfo;
-}
-
-nvapi! {
-    pub type GPU_ClearPCIELinkErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClearPCIELinkErrorInfo` (ID `0x8456ff3d`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xfd40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClearPCIELinkErrorInfo;
-}
-
-nvapi! {
-    pub type GPU_ClientFanPoliciesGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientFanPoliciesGetStatus` (ID `0xcf6cef26`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x28430`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientFanPoliciesGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumDevicesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumDevicesGetControl` (ID `0x73c01d58`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x794f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumDevicesGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumDevicesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumDevicesGetInfo` (ID `0xd4100e58`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x79330`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumDevicesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumDevicesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumDevicesSetControl` (ID `0x57024c62`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x79700`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumDevicesSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumZonesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumZonesGetControl` (ID `0x3dbf5764`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x79a70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumZonesGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumZonesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumZonesGetInfo` (ID `0x4b81241b`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x79850`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumZonesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_ClientIllumZonesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientIllumZonesSetControl` (ID `0x197d065e`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x79e20`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientIllumZonesSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClientPwrPoliciesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientPwrPoliciesGetInfo` (ID `0x54924bf5`; family `ClientPwr`).
-    ///
-    /// Audit matrix: handler_va `0x54b80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10728`; live GB10 status 0 empty, RM `0x2080a630`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientPwrPoliciesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_ClientPwrPoliciesGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClientPwrPoliciesGetStatus` (ID `0x83bb8d0b`; family `ClientPwr`).
-    ///
-    /// Audit matrix: handler_va `0x54d90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10528`; live GB10 status 0 empty, RM `0x2080a631`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClientPwrPoliciesGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ClockAdcDevicesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockAdcDevicesGetControl` (ID `0xc1ef2ca`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x34790`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockAdcDevicesGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockAdcDevicesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockAdcDevicesSetControl` (ID `0x28dca3f0`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x34ab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockAdcDevicesSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkDomainRpcFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkDomainRpc` (ID `0x1391cfd6`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x2e690`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkDomainRpc;
-}
-
-nvapi! {
-    pub type GPU_ClockClkDomainsGetFreqInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkDomainsGetFreqInfo` (ID `0xd2fc1b34`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x37730`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x102cc`, `0x20b4c`; live GB10 both return -1 after RM `0x20809004` rmStatus 0x3a (broken on GB10).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkDomainsGetFreqInfo;
-}
-
-nvapi! {
-    pub type GPU_ClockClkFreqControllersGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkFreqControllersGetControl` (ID `0xfd7c0ac3`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x36ae0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkFreqControllersGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkFreqControllersSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkFreqControllersSetControl` (ID `0xd9be5bf9`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x36c90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkFreqControllersSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkProgsGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkProgsGetControl` (ID `0xb135da0c`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x2f7d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkProgsGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkProgsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkProgsGetStatus` (ID `0xfbffaf22`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x2f640`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkProgsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ClockClkProgsSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkProgsSetControl` (ID `0x95f78b36`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x2fc30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkProgsSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkPropRegimesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkPropRegimesSetControl` (ID `0x6bd3bb9e`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x32de0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkPropRegimesSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkPropTopsGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkPropTopsGetControl` (ID `0x725a4552`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x33270`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkPropTopsGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkPropTopsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkPropTopsGetStatus` (ID `0x2a299aeb`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x33110`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkPropTopsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ClockClkPropTopsSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkPropTopsSetControl` (ID `0x56981468`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x333d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkPropTopsSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockClkVfRelsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkVfRelsGetStatus` (ID `0xe51c215a`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x30c30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkVfRelsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ClockClkVfRelsSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockClkVfRelsSetControl` (ID `0x6e6884c`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x31060`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockClkVfRelsSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockNafllDevicesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockNafllDevicesGetControl` (ID `0x811819d7`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x35be0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockNafllDevicesGetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockNafllDevicesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockNafllDevicesSetControl` (ID `0xa5da48ed`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x35f40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockNafllDevicesSetControl;
-}
-
-nvapi! {
-    pub type GPU_ClockPmumonClkDomainsGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ClockPmumonClkDomainsGetSamples` (ID `0x7c955ac0`; family `Clock`).
-    ///
-    /// Audit matrix: handler_va `0x3b0d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ClockPmumonClkDomainsGetSamples;
-}
-
-nvapi! {
-    pub type GPU_ControlASPMFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ControlASPM` (ID `0x92a5a273`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x109a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ControlASPM;
-}
-
-nvapi! {
-    pub type GPU_DisableLicensedFeatureFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_DisableLicensedFeature` (ID `0x188fff8`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xe5a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_DisableLicensedFeature;
-}
-
-nvapi! {
-    pub type GPU_FanArbiterGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanArbiterGetInfo` (ID `0x10741a55`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x2a2b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10aa8`; live GB10 status 0 empty, RM `0x20808547`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_FanArbiterGetInfo` — GPUHandle::pollFanArbiter - ClientFanArbiters info/status
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanArbiterGetInfo;
-}
-
-nvapi! {
-    pub type GPU_FanArbiterGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanArbiterGetStatus` (ID `0x956ab25`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x2a440`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanArbiterGetStatus;
-}
-
-nvapi! {
-    pub type GPU_FanPmumonFanCoolersGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanPmumonFanCoolersGetSamples` (ID `0x41716ac2`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x2a5f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanPmumonFanCoolersGetSamples;
-}
-
-nvapi! {
-    pub type GPU_FanPolicyGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanPolicyGetInfo` (ID `0x76a38d54`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x29e90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10928` (2344 B); live GB10 status 0, RM `0x20808532`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanPolicyGetInfo;
-}
-
-nvapi! {
-    pub type GPU_FanPolicyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanPolicyGetStatus` (ID `0x15b85505`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x27700`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanPolicyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_FanTestGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FanTestGetInfo` (ID `0x98a4411a`; family `Fan`).
-    ///
-    /// Audit matrix: handler_va `0x28000`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FanTestGetInfo;
-}
-
-nvapi! {
-    pub type GPU_FbPatchPbrForMiningFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FbPatchPbrForMining` (ID `0xa8efef61`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x10740`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FbPatchPbrForMining;
-}
-
-nvapi! {
-    pub type GPU_FbSetReadLimitFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FbSetReadLimit` (ID `0x518f782`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x10560`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FbSetReadLimit;
-}
-
-nvapi! {
-    pub type GPU_FbSetRrdFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FbSetRrd` (ID `0x57c9f781`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x10470`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FbSetRrd;
-}
-
-nvapi! {
-    pub type GPU_FbSetWriteLimitFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_FbSetWriteLimit` (ID `0x8d1a4910`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x10650`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_FbSetWriteLimit;
-}
-
-nvapi! {
-    pub type GPU_GPIOQueryLegalPinsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GPIOQueryLegalPins` (ID `0xfab69565`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xf750`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GPIOQueryLegalPins;
-}
-
-nvapi! {
-    pub type GPU_GPIOWriteToPinFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GPIOWriteToPin` (ID `0xf3b11e68`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xf850`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GPIOWriteToPin;
 }
 
 nvapi! {
@@ -5511,44 +4488,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetDeepIdleStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetDeepIdleStatistics` (ID `0xf7fbca11`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xc190`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetDeepIdleStatistics;
-}
-
-nvapi! {
-    pub type GPU_GetECCErrorInfoExFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetECCErrorInfoEx` (ID `0xea724b87`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xed30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetECCErrorInfoEx;
-}
-
-nvapi! {
     pub type GPU_GetExtendedMinorRevisionFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetExtendedMinorRevision` (ID `0x25f17421`; family `Get`).
@@ -5565,44 +4504,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetExtendedMinorRevision;
-}
-
-nvapi! {
-    pub type GPU_GetFrameBufferCalibrationLockFailuresFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetFrameBufferCalibrationLockFailures` (ID `0x524b9773`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xf900`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetFrameBufferCalibrationLockFailures;
-}
-
-nvapi! {
-    pub type GPU_GetGCXWakeUpReasonInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetGCXWakeUpReasonInfo` (ID `0xf6f0454e`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe950`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetGCXWakeUpReasonInfo;
 }
 
 nvapi! {
@@ -5628,82 +4529,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetGPUInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetGPUInfo` (ID `0xafd1b02c`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x10a80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetGPUInfo;
-}
-
-nvapi! {
-    pub type GPU_GetGPUInfoInternalFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetGPUInfoInternal` (ID `0x41fdf198`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x10f60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetGPUInfoInternal;
-}
-
-nvapi! {
-    pub type GPU_GetGspFeaturesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetGspFeatures` (ID `0x581c4391`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x112b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetGspFeatures;
-}
-
-nvapi! {
-    pub type GPU_GetHDCPSupportStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetHDCPSupportStatus` (ID `0xf089eef5`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe260`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetHDCPSupportStatus;
-}
-
-nvapi! {
     pub type GPU_GetHardwareQualTypeFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetHardwareQualType` (ID `0xf91e777b`; family `Get`).
@@ -5723,25 +4548,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetInfoROMDataFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetInfoROMData` (ID `0x3526d9aa`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe880`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetInfoROMData;
-}
-
-nvapi! {
     pub type GPU_GetInternalDisplaysFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetInternalDisplays` (ID `0x11fbd838`; family `Get`).
@@ -5758,44 +4564,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetInternalDisplays;
-}
-
-nvapi! {
-    pub type GPU_GetLicensableFeaturesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetLicensableFeatures` (ID `0x3fc596aa`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe670`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetLicensableFeatures;
-}
-
-nvapi! {
-    pub type GPU_GetLicensableFeaturesInternalFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetLicensableFeaturesInternal` (ID `0xc703a5b3`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe680`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetLicensableFeaturesInternal;
 }
 
 nvapi! {
@@ -5819,28 +4587,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetManufacturingInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetManufacturingInfo` (ID `0xa4218928`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xcbb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// YOFOO alias: `NvAPI_GPU_ManufacturingInfo` (same ID 0xa4218928; name kept as RE'd above).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetManufacturingInfo;
-}
-
-nvapi! {
     pub type GPU_GetMemPartitionMaskFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetMemPartitionMask` (ID `0x329d77cd`; family `Get`).
@@ -5857,141 +4603,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetMemPartitionMask;
-}
-
-nvapi! {
-    pub type GPU_GetP2PCapsDataFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetP2PCapsData` (ID `0x141681e5`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x10cd0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetP2PCapsData;
-}
-
-nvapi! {
-    pub type GPU_GetPCIEInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIEInfo` (ID `0xe3795199`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xb990`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPCIEInfo;
-}
-
-nvapi! {
-    pub type GPU_GetPCIELinkSwitchErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (ID `0xa96bddf9`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x100c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPCIELinkSwitchErrorInfo;
-}
-
-nvapi! {
-    pub type GPU_GetPCIELtrInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELtrInfo` (ID `0xd662113a`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xe770`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPCIELtrInfo;
-}
-
-nvapi! {
-    pub type GPU_GetPerfClockControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pOut0: *mut u32, pOut1: *mut u32, pOut2: *mut u32) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfClockControl` (ID `0x77d8f573`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x72890`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x72890`): `(hPhysicalGpu, pOut0, pOut1, pOut2)`.
-    /// All three output pointers are optional (NULL is skipped); there is no version
-    /// stamp gate. Live GB10 status 0 outputs `(out0=1, out1=1, out2=0)` from RM
-    /// control `0x2080a020` (response 3); field semantics are not decoded.
-    /// Safe read-only helper: `nvapi::PhysicalGpu::perf_clock_control`
-    /// (`nvapi::hi::Gpu::perf_clock_control`).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPerfClockControl;
-}
-
-nvapi! {
-    pub type GPU_GetPerfFstateFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfFstate` (ID `0xc68c3e8d`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x6f730`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPerfFstate;
-}
-
-nvapi! {
-    pub type GPU_GetPerfSensorCounterInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfSensorCounterInfo` (ID `0x9be35455`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x6d2e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPerfSensorCounterInfo;
 }
 
 nvapi! {
@@ -6014,122 +4625,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetPostTimeFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPostTime` (ID `0xe515d18a`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xd920`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPostTime;
-}
-
-nvapi! {
-    pub type GPU_GetPowerConnectorStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pOut0: *mut u32, pOut1: *mut u32, pOut2: *mut u32) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPowerConnectorStatus` (ID `0xbf739fff`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x54a60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x54a60`): `(hPhysicalGpu, pOut0, pOut1, pOut2)`.
-    /// Each output pointer is optional (NULL skipped); no version stamp gate.
-    /// Live GB10 status 0 returned zeros for all three outputs (including single-
-    /// pointer calls); semantics are undecoded.
-    /// Safe read-only helper: `nvapi::PhysicalGpu::power_connector_status`
-    /// (`nvapi::hi::Gpu::power_connector_status`).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPowerConnectorStatus;
-}
-
-nvapi! {
-    pub type GPU_GetPstateLimitsInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPstateLimitsInfo` (ID `0x4af0011d`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x1a630`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPstateLimitsInfo;
-}
-
-nvapi! {
-    pub type GPU_GetPstatesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPstates` (ID `0xa69f8e29`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x1b210`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPstates;
-}
-
-nvapi! {
-    pub type GPU_GetPstatesExFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPstatesEx` (ID `0x3b0d30df`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x1ae30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPstatesEx;
-}
-
-nvapi! {
-    pub type GPU_GetPstatesInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetPstatesInfo` (ID `0xba94c56e`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x1c720`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetPstatesInfo;
-}
-
-nvapi! {
     pub type GPU_GetRamConfigStrapFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_GetRamConfigStrap` (ID `0x51ccdb2a`; family `Get`).
@@ -6146,28 +4641,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetRamConfigStrap;
-}
-
-nvapi! {
-    pub type GPU_GetSKUInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetSKUInfo` (ID `0x32464c6c`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xeb00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_GetSKUInfo` — GPUHandle::queryGPUInfo sub-call - GPU info
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetSKUInfo;
 }
 
 nvapi! {
@@ -6247,158 +4720,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_GetVPRInfoDataFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVPRInfoData` (ID `0xf9bcb37f`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x10e40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVPRInfoData;
-}
-
-nvapi! {
-    pub type GPU_GetVRReadyDataFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVRReadyData` (ID `0x81d629c5`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x110d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVRReadyData;
-}
-
-nvapi! {
-    pub type GPU_GetVbiosMxmVersionFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosMxmVersion` (ID `0xe1d5daba`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xd010`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVbiosMxmVersion;
-}
-
-nvapi! {
-    pub type GPU_GetVbiosOemInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosOemInfo` (ID `0xbca92ad5`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xcea0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVbiosOemInfo;
-}
-
-nvapi! {
-    pub type GPU_GetVbiosProjectInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosProjectInfo` (ID `0xdb66cada`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xb280`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVbiosProjectInfo;
-}
-
-nvapi! {
-    pub type GPU_GetVirtualizationInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVirtualizationInfo` (ID `0x44e022a9`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xb8c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVirtualizationInfo;
-}
-
-nvapi! {
-    pub type GPU_GetVoltagesInternalFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_GetVoltagesInternal` (ID `0x1785b492`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0x16110`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_GetVoltagesInternal;
-}
-
-nvapi! {
-    pub type GPU_Get_I2C_Ports_InfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_Get_I2C_Ports_Info` (ID `0x5e4b36c3`; family `Get`).
-    ///
-    /// Audit matrix: handler_va `0xc7f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_Get_I2C_Ports_Info;
-}
-
-nvapi! {
     pub type GPU_HandleAELPGFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_HandleAELPG` (ID `0x48ec6e45`; family `GPU`).
@@ -6415,835 +4736,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_HandleAELPG;
-}
-
-nvapi! {
-    pub type GPU_HandlePSIFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_HandlePSI` (ID `0x83ef3a6d`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xef50`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_HandlePSI;
-}
-
-nvapi! {
-    pub type GPU_IllumDevicesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumDevicesGetControl` (ID `0x89396bf8`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x781b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumDevicesGetControl;
-}
-
-nvapi! {
-    pub type GPU_IllumDevicesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumDevicesGetInfo` (ID `0x92d70a37`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x77fb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumDevicesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_IllumDevicesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumDevicesSetControl` (ID `0xadfb3ac2`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x78360`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumDevicesSetControl;
-}
-
-nvapi! {
-    pub type GPU_IllumZonesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumZonesGetControl` (ID `0xd4bb05a1`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x787b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumZonesGetControl;
-}
-
-nvapi! {
-    pub type GPU_IllumZonesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumZonesGetInfo` (ID `0x8b773228`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x78560`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumZonesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_IllumZonesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_IllumZonesSetControl` (ID `0xf079549b`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x78c70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_IllumZonesSetControl;
-}
-
-nvapi! {
-    pub type GPU_LpwrApGetEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrApGetEnable` (ID `0xd891bba8`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x50f10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrApGetEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrApGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrApGetStatistics` (ID `0x70de8252`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x508e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrApGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrApGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrApGetSupport` (ID `0x43707558`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x50750`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrApGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrApSetEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrApSetEnable` (ID `0x5952f34`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x510a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrApSetEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrCacheEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrCacheEnable` (ID `0x391eaa21`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x560c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrCacheEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrCacheGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrCacheGetStatus` (ID `0x8e29fc3d`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x561d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrCacheGetStatus;
-}
-
-nvapi! {
-    pub type GPU_LpwrCgEnableMaskGetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrCgEnableMaskGet` (ID `0x3dc16f5f`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x52ad0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrCgEnableMaskGet;
-}
-
-nvapi! {
-    pub type GPU_LpwrCgEnableSetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrCgEnableSet` (ID `0x361f4e22`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x52c10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrCgEnableSet;
-}
-
-nvapi! {
-    pub type GPU_LpwrCgSupportGetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrCgSupportGet` (ID `0xe1339b20`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x529a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrCgSupportGet;
-}
-
-nvapi! {
-    pub type GPU_LpwrDidleGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrDidleGetSupport` (ID `0xf0698fc9`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x514b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrDidleGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrGetD3HotCyclesInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrGetD3HotCyclesInfo` (ID `0x7d7152c4`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x55fc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrGetD3HotCyclesInfo;
-}
-
-nvapi! {
-    pub type GPU_LpwrGetModeSupportMaskFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrGetModeSupportMask` (ID `0xd3c13143`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x562e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrGetModeSupportMask;
-}
-
-nvapi! {
-    pub type GPU_LpwrPexFeatureEnableSetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPexFeatureEnableSet` (ID `0xfcfafaba`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x52730`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPexFeatureEnableSet;
-}
-
-nvapi! {
-    pub type GPU_LpwrPexGetEnableStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPexGetEnableStatus` (ID `0x9a1733fb`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x52880`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPexGetEnableStatus;
-}
-
-nvapi! {
-    pub type GPU_LpwrPexGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPexGetStatistics` (ID `0x5a3878f8`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x524e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPexGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrPexGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPexGetSupport` (ID `0x75c1f45d`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x523b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPexGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrPexResetStatsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPexResetStats` (ID `0x907bee3f`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x525f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPexResetStats;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgEnable` (ID `0x5c1230b8`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x50040`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetEnable` (ID `0x2208533f`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4fce0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetStatistics` (ID `0xf39c1def`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4fa00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrPgGetStatistics` — GPUHandle::pollDifrLayer1/2/3 - DIFR power-gating residency statistics
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetStatisticsExtFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetStatisticsExt` (ID `0x41a0e73e`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4fbf0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetStatisticsExt;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetSubFeatureMaskFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetSubFeatureMask` (ID `0x5a23e845`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4fe00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetSubFeatureMask;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetSupport` (ID `0x7caac987`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4f800`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrPgGetSupport` — GPUHandle::pollDifrLayer1/2/3 - DIFR power-gating support/statistics
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgGetSupportExtFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgGetSupportExt` (ID `0x1983a8b5`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4f930`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgGetSupportExt;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgResetStatsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgResetStats` (ID `0x9910d3e5`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x501a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgResetStats;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgResetThresholdFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgResetThreshold` (ID `0xe9a1618e`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x504e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgResetThreshold;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgSetMinThresholdFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgSetMinThreshold` (ID `0x4a13397`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x50430`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgSetMinThreshold;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgSetThresholdFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgSetThreshold` (ID `0xa6774433`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x50300`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgSetThreshold;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgSubFeatureMaskSetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgSubFeatureMaskSet` (ID `0x98003511`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x4ff30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgSubFeatureMaskSet;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgislandGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgislandGetStatistics` (ID `0xe1825fa8`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x513a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgislandGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrPgislandGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPgislandGetSupport` (ID `0x2daecab7`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51220`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPgislandGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrPsiCrossoverCurrrentSetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPsiCrossoverCurrrentSet` (ID `0xe0a5f984`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x52200`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPsiCrossoverCurrrentSet;
-}
-
-nvapi! {
-    pub type GPU_LpwrPsiEnableSetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPsiEnableSet` (ID `0x7661a544`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x520d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPsiEnableSet;
-}
-
-nvapi! {
-    pub type GPU_LpwrPsiGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPsiGetStatistics` (ID `0x5726c144`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51ce0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrPsiGetStatistics` — GPUHandle::pollPsiGr/pollPsiMs - PSI residency statistics
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPsiGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrPsiGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPsiGetSupport` (ID `0x41b2ca9a`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51b70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrPsiGetSupport` — GPUHandle::pollPsiGr/pollPsiMs - PSI power-saving-idle support info
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPsiGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrPsiResetStatsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrPsiResetStats` (ID `0xa408d0f8`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51f30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrPsiResetStats;
 }
 
 nvapi! {
@@ -7266,297 +4758,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_LpwrRppgEnableFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrRppgEnable` (ID `0xd723474`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51a10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrRppgEnable;
-}
-
-nvapi! {
-    pub type GPU_LpwrRppgGetStatisticsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrRppgGetStatistics` (ID `0xa4e81b74`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51790`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrRppgGetStatistics` — GPUHandle::pollRppgMs - RPPG residency statistics
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrRppgGetStatistics;
-}
-
-nvapi! {
-    pub type GPU_LpwrRppgGetSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrRppgGetSupport` (ID `0xe65c75b2`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x51660`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_LpwrRppgGetSupport` — GPUHandle::pollRppgMs - RPPG (SRAM low-power) support status
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrRppgGetSupport;
-}
-
-nvapi! {
-    pub type GPU_LpwrRppgResetStatsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrRppgResetStats` (ID `0x3e66fd0`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x518c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrRppgResetStats;
-}
-
-nvapi! {
-    pub type GPU_LpwrSetModeFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrSetMode` (ID `0x60f0b2dc`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x563d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrSetMode;
-}
-
-nvapi! {
-    pub type GPU_LpwrTestStartFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrTestStart` (ID `0xb56c50ff`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x56580`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrTestStart;
-}
-
-nvapi! {
-    pub type GPU_LpwrTestStopFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrTestStop` (ID `0xeda9abca`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x566a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrTestStop;
-}
-
-nvapi! {
-    pub type GPU_LpwrToggleWakeupTypeFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_LpwrToggleWakeupType` (ID `0xde6902c1`; family `Lpwr`).
-    ///
-    /// Audit matrix: handler_va `0x505f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_LpwrToggleWakeupType;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_ClearCountersFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_ClearCounters` (ID `0x4a0e1abc`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x11fc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_ClearCounters;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetBridgeEEPROMStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetBridgeEEPROMStatus` (ID `0x4b698cdd`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x13ca0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetBridgeEEPROMStatus;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetCapsFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetCaps` (ID `0xbef1119d`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x13160`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetCaps;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetCountersFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetCounters` (ID `0x1e284692`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x12180`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetCounters;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetErrorInfo` (ID `0xade26f6c`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x13940`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetErrorInfo;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetFatalErrorsCountFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetFatalErrorsCount` (ID `0xda6ab68b`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x13ba0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetFatalErrorsCount;
-}
-
-nvapi! {
-    pub type GPU_NVLINK_GetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_GetStatus` (ID `0xc72a38e3`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x13670`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NVLINK_GetStatus;
-}
-
-nvapi! {
     pub type GPU_NVLINK_ReserveCountersFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_NVLINK_ReserveCounters` (ID `0xbcc45de1`; family `GPU`).
@@ -7573,1129 +4774,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_NVLINK_ReserveCounters;
-}
-
-nvapi! {
-    pub type GPU_NneNneDescInferenceFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NneNneDescInference` (ID `0x4c347c5f`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x7ac50`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NneNneDescInference;
-}
-
-nvapi! {
-    pub type GPU_NneNneDescsGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NneNneDescsGetInfo` (ID `0xcc86d85c`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x7a880`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NneNneDescsGetInfo;
-}
-
-nvapi! {
-    pub type GPU_NneNneLayersGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NneNneLayersGetInfo` (ID `0x3c33fcea`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x7a5a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NneNneLayersGetInfo;
-}
-
-nvapi! {
-    pub type GPU_NneNneVarsGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_NneNneVarsGetInfo` (ID `0xdda13f96`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x7a360`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_NneNneVarsGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfChangeSeqGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfChangeSeqGetControl` (ID `0x139c77f6`; family `PerfChangeSeq`).
-    ///
-    /// Audit matrix: handler_va `0x6e8c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfChangeSeqGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfChangeSeqGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfChangeSeqGetInfo` (ID `0x55590bdb`; family `PerfChangeSeq`).
-    ///
-    /// Audit matrix: handler_va `0x6e7a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x100fc` (v1/252 B); live GB10 status 0, RM `0x2080a0ab`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfChangeSeqGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfChangeSeqGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfChangeSeqGetStatus` (ID `0x674d172f`; family `PerfChangeSeq`).
-    ///
-    /// Audit matrix: handler_va `0x71240`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfChangeSeqGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfChangeSeqSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfChangeSeqSetControl` (ID `0x375e26cc`; family `PerfChangeSeq`).
-    ///
-    /// Audit matrix: handler_va `0x6eb70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfChangeSeqSetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfControllerGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfControllerGetInfo` (ID `0xdc530e6b`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6c4f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x14508`; live GB10 status 0 empty, RM `0x2080a0e5`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfControllerGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfControllerGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfControllerGetStatus` (ID `0x97aa9bef`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6c6b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfControllerGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfPolicyGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfPolicyGetInfo` (ID `0x531594eb`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6c880`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x15148`; live GB10 status 0 (8 mask dwords), RM `0x2080a0e7`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfPolicyGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfPolicyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfPolicyGetStatus` (ID `0x1c21439a`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6ca90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfPolicyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfPwrModelProfileGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfPwrModelProfileGetInfo` (ID `0xfb0b1709`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x67d10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x17488`; live GB10 status 0 empty, RM `0x2080a0d4`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfPwrModelProfileGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfPwrModelProfileScaleFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfPwrModelProfileScale` (ID `0x5a513a89`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x67fc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfPwrModelProfileScale;
-}
-
-nvapi! {
-    pub type GPU_PerfClientPerfCfPwrModelProfileScaleSetupFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfClientPerfCfPwrModelProfileScaleSetup` (ID `0x71decba8`; family `PerfClientPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x68250`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfClientPerfCfPwrModelProfileScaleSetup;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetControl` (ID `0xf8d1a3bf`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6fea0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetControl_LEGACYFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetControl_LEGACY` (ID `0xf91f7f9b`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6f9d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetControl_LEGACY;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetControl_WrapperFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetControl_Wrapper` (ID `0x9cd57b5f`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6ff90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetControl_Wrapper;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetInfo` (ID `0x1f7bc2b4`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6fab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10028` (v1/40 B); live GB10 status 0 `+4=0x101`, RM `0x2080a0b9`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetInfo_WrapperFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetInfo_Wrapper` (ID `0xb3935cc2`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6fbb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetInfo_Wrapper;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetStatus` (ID `0x547f2bb0`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6fdb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeGetStatus_LEGACYFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeGetStatus_LEGACY` (ID `0xb16235c5`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x6f7f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeGetStatus_LEGACY;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeSetControl` (ID `0xdc13f285`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x70230`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeSetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeSetControl_LEGACYFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeSetControl_LEGACY` (ID `0xdfa1b288`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x746f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeSetControl_LEGACY;
-}
-
-nvapi! {
-    pub type GPU_PerfDebugModeSetControl_WrapperFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfDebugModeSetControl_Wrapper` (ID `0xa0bd930d`; family `PerfDebugMode`).
-    ///
-    /// Audit matrix: handler_va `0x74850`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfDebugModeSetControl_Wrapper;
-}
-
-nvapi! {
-    pub type GPU_PerfGetOptpStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfGetOptpStatus` (ID `0x614c2d7f`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x638d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfGetOptpStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfModeBoostFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfModeBoost` (ID `0x7e237d59`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x6de90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfModeBoost;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfControllerGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfControllerGetControl` (ID `0x3bd390e8`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6a700`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfControllerGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfControllerGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfControllerGetInfo` (ID `0x153de751`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x68440`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x7054c` (v7/1356 B); live GB10 status 0, RM `0x2080a0c8` (27148 B).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfControllerGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfControllerGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfControllerGetStatus` (ID `0x7520cb28`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x68fc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfControllerGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfControllerSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfControllerSetControl` (ID `0x1f11c1d2`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6afc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfControllerSetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPmSensorGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPmSensorGetInfo` (ID `0x4fb05d81`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x65380`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x11cc8`, `0x240c8`; live GB10 `0x240c8` status 0 empty, RM `0x2080a0e0`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPmSensorGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPmSensorGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPmSensorGetStatus` (ID `0xec9c8717`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x65670`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPmSensorGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPolicyGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPolicyGetControl` (ID `0x69de2c54`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6bf80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPolicyGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPolicyGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPolicyGetInfo` (ID `0x1cac3865`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6bab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x1164c` (v1/5708 B); live GB10 status 0, RM `0x2080a0cc` (560 B).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPolicyGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPolicyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPolicyGetStatus` (ID `0xd3996f8f`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6bd00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPolicyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPolicySetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPolicySetControl` (ID `0x4d1c7d6e`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x6c140`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPolicySetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPwrModelGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPwrModelGetInfo` (ID `0x484f6825`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x665f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0xa04c8` (v10/1224 B), `0x804c8` rejected live; live GB10 `0xa04c8` status 0 empty, RM `0x2080a0d0`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPwrModelGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPwrModelScaleFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPwrModelScale` (ID `0xaa4e0eab`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x66ca0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPwrModelScale;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfPwrModelsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfPwrModelsGetStatus` (ID `0x10e769c9`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x669e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfPwrModelsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfSensorGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfSensorGetControl` (ID `0x1f9216fb`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x646e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfSensorGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfSensorGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfSensorGetInfo` (ID `0xa84de4cb`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x63c30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x1198c`, `0x3198c`; live GB10 `0x3198c` status 0, RM `0x2080a0c0` (2188 B).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfSensorGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfSensorGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfSensorGetStatus` (ID `0x39050045`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x64250`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x11648`, `0x32310`; live GB10 `0x32310` status 0 but RM `0x2080a0c1` returned 0x51 twice with `+4=0xff` sentinel (fake-OK warning).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfSensorGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfSensorSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfSensorSetControl` (ID `0x3b5047c1`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x64ae0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfSensorSetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfTopologyGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfTopologyGetControl` (ID `0x510e9195`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x66210`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfTopologyGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfTopologyGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfTopologyGetInfo` (ID `0xaff54a75`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x65b80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x116cc` (v1/5836 B); live GB10 status 0, RM `0x2080a0c4` (332 B).
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_PerfPerfCfTopologyGetInfo` — GPUHandle::queryArchitecture - arch info query
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfTopologyGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfTopologyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfTopologyGetStatus` (ID `0x3b421ef9`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x65f20`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x11748`; live GB10 status 0 empty, RM `0x2080a0c5`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_PerfPerfCfTopologyGetStatus` — GPUHandle::pollPcieBandwidth - NVPCF status data (PCIE Rx/Tx bandwidth)
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfTopologyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfCfTopologySetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfCfTopologySetControl` (ID `0x75ccc0af`; family `PerfPerfCf`).
-    ///
-    /// Audit matrix: handler_va `0x663f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfCfTopologySetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfLimitsGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfLimitsGetControl` (ID `0xa59be705`; family `PerfPerfLimits`).
-    ///
-    /// Audit matrix: handler_va `0x73b60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfLimitsGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfLimitsGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfLimitsGetInfo` (ID `0x4d2c0a9c`; family `PerfPerfLimits`).
-    ///
-    /// Audit matrix: handler_va `0x72fb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x12308`, `0x32308`; live GB10 `0x32308` status 0 rich data, RM `0x2080a022`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfLimitsGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfLimitsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfLimitsGetStatus` (ID `0xb62b9e2`; family `PerfPerfLimits`).
-    ///
-    /// Audit matrix: handler_va `0x734a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfLimitsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPerfLimitsSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPerfLimitsSetControl` (ID `0x8159b63f`; family `PerfPerfLimits`).
-    ///
-    /// Audit matrix: handler_va `0x73f10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPerfLimitsSetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPmumonPerfCfPmSensorsGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPmumonPerfCfPmSensorsGetSamples` (ID `0xf76db8fb`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x74c90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPmumonPerfCfPmSensorsGetSamples;
-}
-
-nvapi! {
-    pub type GPU_PerfPmumonPerfCfTopologiesGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPmumonPerfCfTopologiesGetSamples` (ID `0xee7e1290`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x74ab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPmumonPerfCfTopologiesGetSamples;
-}
-
-nvapi! {
-    pub type GPU_PerfPmumonPerfPoliciesGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPmumonPerfPoliciesGetSamples` (ID `0xf5d85e57`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x75570`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPmumonPerfPoliciesGetSamples;
-}
-
-nvapi! {
-    pub type GPU_PerfPstatesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPstatesGetControl` (ID `0x2bc18dbd`; family `PerfPstates`).
-    ///
-    /// Audit matrix: handler_va `0x6d540`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPstatesGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfPstatesGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPstatesGetStatus` (ID `0x3caeb65`; family `PerfPstates`).
-    ///
-    /// Audit matrix: handler_va `0x6cc60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x118c8`, `0x318c8`, `0xc314c`; live GB10 only `0xc314c` returns data (`+4=4`), RM `0x2080a0a8`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPstatesGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfPstatesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfPstatesSetControl` (ID `0xf03dc87`; family `PerfPstates`).
-    ///
-    /// Audit matrix: handler_va `0x60cd0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfPstatesSetControl;
 }
 
 nvapi! {
@@ -8717,269 +4795,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_PerfVfTablesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfVfTablesGetInfo` (ID `0x3f475f9b`; family `PerfVf`).
-    ///
-    /// Audit matrix: handler_va `0x6dfa0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x6dfa0`): `(hPhysicalGpu, pInfo)`. The handler
-    /// accepts V1 stamp `0x10a0c` (version 1, size 2572) and V2 stamp `0x2100c`
-    /// (version 2, size 4108); the output version dword stays as supplied, a count
-    /// is written at +0x04 (<=64) and a secondary count at +0x408 (<=64 V1 /
-    /// <=128 V2); the two entry-record tables are unmodeled in the reports.
-    /// Live GB10: both stamps status 0 with empty output; RM candidates
-    /// `0x2080a0a0`, `0x2080a0a1`.
-    /// Safe structured read-only helper (raw counts + raw buffer):
-    /// `nvapi::PhysicalGpu::perf_vf_tables_info`.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfVfTablesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfVideoGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfVideoGetStatus` (ID `0x3d1b9e83`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x63ab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfVideoGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PerfVpstatesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfVpstatesGetControl` (ID `0x4150ff5c`; family `PerfVpstates`).
-    ///
-    /// Audit matrix: handler_va `0x77460`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfVpstatesGetControl;
-}
-
-nvapi! {
-    pub type GPU_PerfVpstatesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfVpstatesGetInfo` (ID `0x6d932ec7`; family `PerfVpstates`).
-    ///
-    /// Audit matrix: handler_va `0x6edf0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x1aed4`, `0x228498`; live GB10 `0x228498` status 0 (2418/2151 MHz rows), RM `0x2080a0a4`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfVpstatesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PerfVpstatesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PerfVpstatesSetControl` (ID `0x6592ae66`; family `PerfVpstates`).
-    ///
-    /// Audit matrix: handler_va `0x77900`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PerfVpstatesSetControl;
-}
-
-nvapi! {
-    pub type GPU_PowerDeviceGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PowerDeviceGetInfo` (ID `0xdb9ed906`; family `Power`).
-    ///
-    /// Audit matrix: handler_va `0x478b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10048`, `0x10aa8`, `0x34fa8`, `0x704a8`; live GB10 `0x704a8` status 0 (`+4=1,+0x28=25`), RM `0x2080a610`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_PowerDeviceGetInfo` — GPUHandle::queryPowerDevice - GetPowerSensorInfo (power-rail topology descriptor, 32-ch INA/Internal/OVR-M)
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PowerDeviceGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PowerDeviceGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PowerDeviceGetStatus` (ID `0x1b4ff3df`; family `Power`).
-    ///
-    /// Audit matrix: handler_va `0x4ed60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x73628` (v7/13864 B); live GB10 status 0 empty unseeded, RM `0x2080a611`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PowerDeviceGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PowerEquationGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PowerEquationGetInfo` (ID `0xd1f035d`; family `Power`).
-    ///
-    /// Audit matrix: handler_va `0x4a4c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x106a4` (1700 B); live GB10 status 0, RM `0x2080a616`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PowerEquationGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PowerLeakageGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PowerLeakageGetInfo` (ID `0xd6b6d3e4`; family `Power`).
-    ///
-    /// Audit matrix: handler_va `0x4a760`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10104`, `0x10724`; live GB10 `0x10724` status 0, RM `0x2080a616`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PowerLeakageGetInfo;
-}
-
-nvapi! {
-    pub type GPU_PowerPolicyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PowerPolicyGetStatus` (ID `0x31b7a4cd`; family `Power`).
-    ///
-    /// Audit matrix: handler_va `0x4bcc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_PowerPolicyGetStatus` — GPUHandle::pollPowerPolicy - ClientPowerPoliciesGetStatus (power policy status)
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PowerPolicyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_PwrPmumonPwrChannelsGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_PwrPmumonPwrChannelsGetSamples` (ID `0x16d63ee2`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x567c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_PwrPmumonPwrChannelsGetSamples;
-}
-
-nvapi! {
-    pub type GPU_QueryFanSpinSenseSupportFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_QueryFanSpinSenseSupport` (ID `0xfd871348`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0x29c90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_QueryFanSpinSenseSupport;
-}
-
-nvapi! {
-    pub type GPU_SetClocksFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_SetClocks` (ID `0x6f151055`; family `Set`).
-    ///
-    /// Audit matrix: handler_va `0x2e4d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_SetClocks;
-}
-
-nvapi! {
     pub type GPU_SetDeepIdleStatisticsModeFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_SetDeepIdleStatisticsMode` (ID `0xd81420bc`; family `Set`).
@@ -8996,25 +4811,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_SetDeepIdleStatisticsMode;
-}
-
-nvapi! {
-    pub type GPU_SetPCIELtrInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_SetPCIELtrInfo` (ID `0xa104ad45`; family `Set`).
-    ///
-    /// Audit matrix: handler_va `0xe690`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_SetPCIELtrInfo;
 }
 
 nvapi! {
@@ -9056,25 +4852,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_SetPstatesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_SetPstates` (ID `0x825ddf13`; family `Set`).
-    ///
-    /// Audit matrix: handler_va `0x1a920`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_SetPstates;
-}
-
-nvapi! {
     pub type GPU_SetThermalSlowdownStateFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_GPU_SetThermalSlowdownState` (ID `0x1b71d425`; family `Set`).
@@ -9094,338 +4871,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_SetThermalSlowdownState;
-}
-
-nvapi! {
-    pub type GPU_ThermHwFsSlowdownAmountGetFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermHwFsSlowdownAmountGet` (ID `0x661aa3af`; family `Therm`).
-    ///
-    /// Audit matrix: handler_va `0x238b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Reference comments:
-    /// `NvAPI_GPU_ThermHwFsSlowdownAmountGet` — GPUHandle::pollSlowdown - slowdown amount read
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermHwFsSlowdownAmountGet;
-}
-
-nvapi! {
-    pub type GPU_ThermMonitorsGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermMonitorsGetInfo` (ID `0xb2c9d666`; family `Therm`).
-    ///
-    /// Audit matrix: handler_va `0x23380`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x1094c`; live GB10 status 0, RM `0x20808543`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermMonitorsGetInfo;
-}
-
-nvapi! {
-    pub type GPU_ThermMonitorsGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermMonitorsGetStatus` (ID `0x4b4bd039`; family `Therm`).
-    ///
-    /// Audit matrix: handler_va `0x234e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermMonitorsGetStatus;
-}
-
-nvapi! {
-    pub type GPU_ThermalHwFsSetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermalHwFsSetInfo` (ID `0xcbc9361b`; family `Thermal`).
-    ///
-    /// Audit matrix: handler_va `0x23780`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermalHwFsSetInfo;
-}
-
-nvapi! {
-    pub type GPU_ThermalPmumonThermChannelsGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermalPmumonThermChannelsGetSamples` (ID `0xa7f97cf3`; family `Thermal`).
-    ///
-    /// Audit matrix: handler_va `0x24030`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermalPmumonThermChannelsGetSamples;
-}
-
-nvapi! {
-    pub type GPU_ThermalPolicyGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_ThermalPolicyGetStatus` (ID `0x1b4f669b`; family `Thermal`).
-    ///
-    /// Audit matrix: handler_va `0x21f20`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x36c90` (27792 B); live GB10 status 0 data, RM `0x2080852b`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_ThermalPolicyGetStatus;
-}
-
-nvapi! {
-    pub type GPU_VdtEntriesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VdtEntriesGetInfo` (ID `0xf4233ac1`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xc360`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VdtEntriesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_VdtEntriesSetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VdtEntriesSetInfo` (ID `0x2bcd70fe`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xc620`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VdtEntriesSetInfo;
-}
-
-nvapi! {
-    pub type GPU_VdtGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VdtGetInfo` (ID `0x11a04cb1`; family `GPU`).
-    ///
-    /// Audit matrix: handler_va `0xc260`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VdtGetInfo;
-}
-
-nvapi! {
-    pub type GPU_VoltPmumonVoltRailsGetSamplesFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltPmumonVoltRailsGetSamples` (ID `0x54f67bbf`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x18350`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltPmumonVoltRailsGetSamples;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltDevicesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltDevicesGetControl` (ID `0x2533065`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x164d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x10948`; live GB10 mask1 status 0, RM `0x2080b207`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltDevicesGetControl;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltDevicesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltDevicesSetControl` (ID `0x2691615f`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x166a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltDevicesSetControl;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltPoliciesGetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesGetControl` (ID `0x33d32759`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x168a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x11248` (4680 B); live GB10 requires mask seed 1 (mask 3/0xffffffff fails), RM `0x2080b211`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesGetControl;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltPoliciesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesGetInfo` (ID `0xd57b3b`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x17b80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x1114c` (4428 B); live GB10 status 0, RM `0x2080b209`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesGetInfo;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltPoliciesGetStatusFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesGetStatus` (ID `0x8d877b8f`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x17760`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    /// Live/RE protocol: 09-gap-fill-1 §4.1: accepted `0x11248`, `0x21b48`, `0x35248`; live GB10 requires mask 1 (`0x35248`), RM `0x2080b210`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesGetStatus;
-}
-
-nvapi! {
-    pub type GPU_VoltVoltPoliciesSetControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_VoltVoltPoliciesSetControl` (ID `0x17117663`; family `Volt`).
-    ///
-    /// Audit matrix: handler_va `0x16a50`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for a version-stamped/opaque parameter struct; handler/version
-    /// acceptance varies by ID. Verify the handler ABI before calling; the
-    /// module-level override list documents handlers with different shapes.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_VoltVoltPoliciesSetControl;
-}
-
-nvapi! {
-    pub type NGX_GetDriverFeatureSupportFn = extern "C" fn(pSupport: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_NGX_GetDriverFeatureSupport` (ID `0x6194b19d`; family `NGX`).
-    ///
-    /// Audit matrix: handler_va `0x7ddc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7ddc0`): single versioned-struct pointer;
-    /// stamp must be `0x10120` (v1/288 B), count at +4 must be <=16, and each
-    /// 16-byte feature entry starts at +8 (bit0 of entry+12 is set for matching
-    /// feature IDs). No GPU handle parameter.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_NGX_GetDriverFeatureSupport;
 }
 
 nvapi! {
@@ -9466,26 +4911,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type SYS_GetCpuInfoFn = extern "C" fn(pCpuInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_SYS_GetCpuInfo` (ID `0x29fbc5ea`; family `SYS_`).
-    ///
-    /// Audit matrix: handler_va `0x7c9a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7c9a0`): single versioned-struct pointer;
-    /// no GPU handle. Accepted stamps: `0x10064` (v1/100 B), `0x20068`
-    /// (v2/104 B), `0x200c4` (v2/196 B). The handler fills four u64s at +4,
-    /// a CPU string (52 bytes) at +0x24/+0x28 depending on stamp, and extra
-    /// fields at +0x68/+0x70 for the 196 B tier (partial layout; unmodeled).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_SYS_GetCpuInfo;
-}
-
-nvapi! {
     pub type SYS_GetDisplayPowerSavingStateFn = extern "C" fn(pState: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_SYS_GetDisplayPowerSavingState` (ID `0xd8bf768c`; family `SYS_`).
@@ -9502,87 +4927,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_SYS_GetDisplayPowerSavingState;
-}
-
-nvapi! {
-    pub type SYS_GetDriverAndBranchVersionExFn = extern "C" fn(pVersion: *mut NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_SYS_GetDriverAndBranchVersionEx` (ID `0xbf75a81e`; family `SYS_`).
-    ///
-    /// Audit matrix: handler_va `0x7db00`; accepted_stamps `unknown (Linux-only)`; rm_cmd `handler 0x7db00`.
-    /// Matrix note: Linux-only; unwrapped; 610 doc handler 0x88C00
-    ///
-    /// ABI (Linux-only; 620.73.04 shim handler `0x7db00`; 610 doc `0x88c00`):
-    /// single pointer to a V1 struct whose stamp must be `0x0001_0084` (132 B).
-    /// The handler writes `driver_version` (64-byte NvAPI_ShortString) at +0x04
-    /// and `build_branch` at +0x44; static 620.73.04 values are `620.73.04` and
-    /// `r621_20`. Returns `NVAPI_INVALID_POINTER (-14)` for a NULL pointer and
-    /// `NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9)` for any other stamp.
-    /// Safe read-only helper: `nvapi::driver_and_branch_version_ex`.
-    /// Resolves on Linux 620.73.04; absent from Windows tables (QI NULL).
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_SYS_GetDriverAndBranchVersionEx;
-}
-
-nvapi! {
-    pub type SYS_GetPowerStatusFn = extern "C" fn(pPowerStatus: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_SYS_GetPowerStatus` (ID `0x45ba381b`; family `SYS_`).
-    ///
-    /// Audit matrix: handler_va `0x7d050`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7d050`): single versioned-struct pointer;
-    /// stamp must be `0x10018` (v1/24 B). +8 is an array pointer, +16 a count;
-    /// each 12-byte entry must carry stamp `0x1000c` (v1/12 B), with byte +4 and
-    /// dword +8 rewritten from RM control `0x99`. No GPU handle parameter.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_SYS_GetPowerStatus;
-}
-
-nvapi! {
-    pub type SYS_GetVGXInfoFn = extern "C" fn(pVgxInfo: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_SYS_GetVGXInfo` (ID `0xdec64e5`; family `SYS_`).
-    ///
-    /// Audit matrix: handler_va `0x7ce80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7ce80`): single versioned-struct pointer;
-    /// stamp must be `0x1050c` (v1/1292 B). The handler copies five 256-byte
-    /// strings at +0x04, +0x104, +0x204, +0x304, +0x404 and a trailing u64 at
-    /// +0x504 from RM control `0x9a`. No GPU handle parameter.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_SYS_GetVGXInfo;
-}
-
-nvapi! {
-    pub type SYS_SpbBatchControlFn = extern "C" fn(pBatch: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_SYS_SpbBatchControl` (ID `0xc073cb58`; family `SYS_`).
-    ///
-    /// Audit matrix: handler_va `0x7d700`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI (620.73.04 shim handler `0x7d700`): single versioned-struct pointer;
-    /// stamp must be `0x100cc` (v1/204 B), count at +4 must be <=16, and each
-    /// 12-byte entry starts at +0xc. Control/action entry point: raw only and
-    /// not exposed as a safe API.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_SYS_SpbBatchControl;
 }
 
 nvapi! {
@@ -9786,834 +5130,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type Unnamed_022A5282Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_022A5282` (ID `0x22a5282`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x145a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_022A5282;
-}
-
-nvapi! {
-    pub type Unnamed_049F7595Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_049F7595` (ID `0x49f7595`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53ac0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_049F7595;
-}
-
-nvapi! {
-    pub type Unnamed_0872690DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0872690D` (ID `0x872690d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x373e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0872690D;
-}
-
-nvapi! {
-    pub type Unnamed_0B14A837Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0B14A837` (ID `0xb14a837`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53e40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0B14A837;
-}
-
-nvapi! {
-    pub type Unnamed_0B4B33D7Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0B4B33D7` (ID `0xb4b33d7`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x552f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0B4B33D7;
-}
-
-nvapi! {
-    pub type Unnamed_0E23D347Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0E23D347` (ID `0xe23d347`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x4e0e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0E23D347;
-}
-
-nvapi! {
-    pub type Unnamed_0EF68E1FFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0EF68E1F` (ID `0xef68e1f`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7ef70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0EF68E1F;
-}
-
-nvapi! {
-    pub type Unnamed_0FDEE285Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_0FDEE285` (ID `0xfdee285`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x33cd0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_0FDEE285;
-}
-
-nvapi! {
-    pub type Unnamed_103701A6Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_103701A6` (ID `0x103701a6`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54940`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_103701A6;
-}
-
-nvapi! {
-    pub type Unnamed_115A8DFEFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_115A8DFE` (ID `0x115a8dfe`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54060`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_115A8DFE;
-}
-
-nvapi! {
-    pub type Unnamed_15D9BFB9Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_15D9BFB9` (ID `0x15d9bfb9`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x70540`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_15D9BFB9;
-}
-
-nvapi! {
-    pub type Unnamed_15E6FA94Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_15E6FA94` (ID `0x15e6fa94`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x55b10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_15E6FA94;
-}
-
-nvapi! {
-    pub type Unnamed_1A102DFBFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_1A102DFB` (ID `0x1a102dfb`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x8c7c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_1A102DFB;
-}
-
-nvapi! {
-    pub type Unnamed_1B7AC7DDFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_1B7AC7DD` (ID `0x1b7ac7dd`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54540`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_1B7AC7DD;
-}
-
-nvapi! {
-    pub type Unnamed_1C926993Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_1C926993` (ID `0x1c926993`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0xde40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_1C926993;
-}
-
-nvapi! {
-    pub type Unnamed_26E803B8Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_26E803B8` (ID `0x26e803b8`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x14750`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_26E803B8;
-}
-
-nvapi! {
-    pub type Unnamed_27A77671Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_27A77671` (ID `0x27a77671`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x8c5f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_27A77671;
-}
-
-nvapi! {
-    pub type Unnamed_29575DC3Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_29575DC3` (ID `0x29575dc3`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x766f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_29575DC3;
-}
-
-nvapi! {
-    pub type Unnamed_2A34DF25Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_2A34DF25` (ID `0x2a34df25`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7ed80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_2A34DF25;
-}
-
-nvapi! {
-    pub type Unnamed_2C5A2275Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_2C5A2275` (ID `0x2c5a2275`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7e950`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_2C5A2275;
-}
-
-nvapi! {
-    pub type Unnamed_2D6CA891Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_2D6CA891` (ID `0x2d6ca891`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x64e20`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_2D6CA891;
-}
-
-nvapi! {
-    pub type Unnamed_311BEE83Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_311BEE83` (ID `0x311bee83`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x70440`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_311BEE83;
-}
-
-nvapi! {
-    pub type Unnamed_3124ABAEFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_3124ABAE` (ID `0x3124abae`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x55d70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_3124ABAE;
-}
-
-nvapi! {
-    pub type Unnamed_32EA3B65Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_32EA3B65` (ID `0x32ea3b65`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x4dc30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_32EA3B65;
-}
-
-nvapi! {
-    pub type Unnamed_39545A7DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_39545A7D` (ID `0x39545a7d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7b7a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_39545A7D;
-}
-
-nvapi! {
-    pub type Unnamed_3BB50E77Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_3BB50E77` (ID `0x3bb50e77`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7f3c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_3BB50E77;
-}
-
-nvapi! {
-    pub type Unnamed_3FC4D4C8Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_3FC4D4C8` (ID `0x3fc4d4c8`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x18530`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_3FC4D4C8;
-}
-
-nvapi! {
-    pub type Unnamed_41361E43Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_41361E43` (ID `0x41361e43`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x14bc0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_41361E43;
-}
-
-nvapi! {
-    pub type Unnamed_42405CB3Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_42405CB3` (ID `0x42405cb3`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x530a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_42405CB3;
-}
-
-nvapi! {
-    pub type Unnamed_44E31823Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_44E31823` (ID `0x44e31823`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x116f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_44E31823;
-}
-
-nvapi! {
-    pub type Unnamed_45E70678Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_45E70678` (ID `0x45e70678`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x6c300`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_45E70678;
-}
-
-nvapi! {
-    pub type Unnamed_479BC143Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_479BC143` (ID `0x479bc143`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x24660`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_479BC143;
-}
-
-nvapi! {
-    pub type Unnamed_48201EE3Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_48201EE3` (ID `0x48201ee3`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7f190`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_48201EE3;
-}
-
-nvapi! {
-    pub type Unnamed_48A36529Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_48A36529` (ID `0x48a36529`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x23a10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_48A36529;
-}
-
-nvapi! {
-    pub type Unnamed_4A1F6712Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_4A1F6712` (ID `0x4a1f6712`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x3ae30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_4A1F6712;
-}
-
-nvapi! {
-    pub type Unnamed_4B545875Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_4B545875` (ID `0x4b545875`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7e5f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_4B545875;
-}
-
-nvapi! {
-    pub type Unnamed_5023CE11Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5023CE11` (ID `0x5023ce11`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54170`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5023CE11;
-}
-
-nvapi! {
-    pub type Unnamed_53B22C68Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_53B22C68` (ID `0x53b22c68`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53680`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_53B22C68;
-}
-
-nvapi! {
-    pub type Unnamed_5448648AFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5448648A` (ID `0x5448648a`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x55430`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5448648A;
-}
-
-nvapi! {
-    pub type Unnamed_56C6B129Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_56C6B129` (ID `0x56c6b129`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x14fa0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_56C6B129;
-}
-
-nvapi! {
-    pub type Unnamed_5AD9E0F6Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5AD9E0F6` (ID `0x5ad9e0f6`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x8c6d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5AD9E0F6;
-}
-
-nvapi! {
-    pub type Unnamed_5D73BB2FFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5D73BB2F` (ID `0x5d73bb2f`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x24760`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5D73BB2F;
-}
-
-nvapi! {
-    pub type Unnamed_5DA882DEFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5DA882DE` (ID `0x5da882de`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x33ff0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5DA882DE;
-}
-
-nvapi! {
-    pub type Unnamed_5E903070Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5E903070` (ID `0x5e903070`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x12f10`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5E903070;
-}
-
-nvapi! {
-    pub type Unnamed_5ECA7EE0Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5ECA7EE0` (ID `0x5eca7ee0`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x52d90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5ECA7EE0;
-}
-
-nvapi! {
-    pub type Unnamed_5FE7C031Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_5FE7C031` (ID `0x5fe7c031`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53300`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_5FE7C031;
-}
-
-nvapi! {
     pub type Unnamed_62FEDDDFFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_Unnamed_62FEDDDF` (ID `0x62fedddf`; family `Unnamed`).
@@ -10629,222 +5145,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_Unnamed_62FEDDDF;
-}
-
-nvapi! {
-    pub type Unnamed_653987EDFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_653987ED` (ID `0x653987ed`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x757a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_653987ED;
-}
-
-nvapi! {
-    pub type Unnamed_65AF1E25Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_65AF1E25` (ID `0x65af1e25`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x39a80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_65AF1E25;
-}
-
-nvapi! {
-    pub type Unnamed_66BC2DE4Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_66BC2DE4` (ID `0x66bc2de4`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x117d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_66BC2DE4;
-}
-
-nvapi! {
-    pub type Unnamed_6788D350Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_6788D350` (ID `0x6788d350`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x148d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_6788D350;
-}
-
-nvapi! {
-    pub type Unnamed_68F9DB5BFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_68F9DB5B` (ID `0x68f9db5b`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x12620`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_68F9DB5B;
-}
-
-nvapi! {
-    pub type Unnamed_6A457201Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_6A457201` (ID `0x6a457201`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7eba0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_6A457201;
-}
-
-nvapi! {
-    pub type Unnamed_6A7179ACFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_6A7179AC` (ID `0x6a7179ac`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x14d30`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_6A7179AC;
-}
-
-nvapi! {
-    pub type Unnamed_7174AB29Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_7174AB29` (ID `0x7174ab29`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54420`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_7174AB29;
-}
-
-nvapi! {
-    pub type Unnamed_772C7C8DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_772C7C8D` (ID `0x772c7c8d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x75a90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_772C7C8D;
-}
-
-nvapi! {
-    pub type Unnamed_796AD3E4Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_796AD3E4` (ID `0x796ad3e4`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x33e80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_796AD3E4;
-}
-
-nvapi! {
-    pub type Unnamed_799F1266Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_799F1266` (ID `0x799f1266`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x531b0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_799F1266;
-}
-
-nvapi! {
-    pub type Unnamed_7D2F8A70Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_7D2F8A70` (ID `0x7d2f8a70`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x52fa0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_7D2F8A70;
 }
 
 nvapi! {
@@ -10866,204 +5166,6 @@ nvapi! {
 }
 
 nvapi! {
-    pub type Unnamed_881B0552Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_881B0552` (ID `0x881b0552`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x761e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_881B0552;
-}
-
-nvapi! {
-    pub type Unnamed_88A81174Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_88A81174` (ID `0x88a81174`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53f50`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_88A81174;
-}
-
-nvapi! {
-    pub type Unnamed_9034C146Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_9034C146` (ID `0x9034c146`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x24340`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_9034C146;
-}
-
-nvapi! {
-    pub type Unnamed_9268BFF6Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_9268BFF6` (ID `0x9268bff6`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x56ae0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_9268BFF6;
-}
-
-nvapi! {
-    pub type Unnamed_92D51034Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_92D51034` (ID `0x92d51034`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x55730`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_92D51034;
-}
-
-nvapi! {
-    pub type Unnamed_92FF0307Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_92FF0307` (ID `0x92ff0307`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x70320`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_92FF0307;
-}
-
-nvapi! {
-    pub type Unnamed_94281DD4Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_94281DD4` (ID `0x94281dd4`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x12e00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_94281DD4;
-}
-
-nvapi! {
-    pub type Unnamed_94C04D7CFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_94C04D7C` (ID `0x94c04d7c`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x137e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_94C04D7C;
-}
-
-nvapi! {
-    pub type Unnamed_95C7F488Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_95C7F488` (ID `0x95c7f488`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x14260`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_95C7F488;
-}
-
-nvapi! {
-    pub type Unnamed_991E343DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_991E343D` (ID `0x991e343d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x2ef00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_991E343D;
-}
-
-nvapi! {
-    pub type Unnamed_9C3F0CACFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_9C3F0CAC` (ID `0x9c3f0cac`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7f680`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_9C3F0CAC;
-}
-
-nvapi! {
     pub type Unnamed_9F862880Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
 
     /// Raw ABI wrapper for `NvAPI_Unnamed_9F862880` (ID `0x9f862880`; family `Unnamed`).
@@ -11081,753 +5183,17 @@ nvapi! {
     pub unsafe fn NvAPI_Unnamed_9F862880;
 }
 
-nvapi! {
-    pub type Unnamed_A241F6FFFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_A241F6FF` (ID `0xa241f6ff`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x12460`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_A241F6FF;
-}
-
-nvapi! {
-    pub type Unnamed_A24985C3Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_A24985C3` (ID `0xa24985c3`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53be0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_A24985C3;
-}
-
-nvapi! {
-    pub type Unnamed_AAAB7A56Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_AAAB7A56` (ID `0xaaab7a56`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54790`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_AAAB7A56;
-}
-
-nvapi! {
-    pub type Unnamed_ACD95468Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_ACD95468` (ID `0xacd95468`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x763c0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_ACD95468;
-}
-
-nvapi! {
-    pub type Unnamed_AE8B8E03Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_AE8B8E03` (ID `0xae8b8e03`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x13180`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_AE8B8E03;
-}
-
-nvapi! {
-    pub type Unnamed_B98C28BCFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_B98C28BC` (ID `0xb98c28bc`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x76590`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_B98C28BC;
-}
-
-nvapi! {
-    pub type Unnamed_BD7DC1FBFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_BD7DC1FB` (ID `0xbd7dc1fb`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53990`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_BD7DC1FB;
-}
-
-nvapi! {
-    pub type Unnamed_BE48BDABFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_BE48BDAB` (ID `0xbe48bdab`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x113a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_BE48BDAB;
-}
-
-nvapi! {
-    pub type Unnamed_BE94281EFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_BE94281E` (ID `0xbe94281e`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x18f70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_BE94281E;
-}
-
-nvapi! {
-    pub type Unnamed_BEDE983EFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_BEDE983E` (ID `0xbede983e`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53cd0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_BEDE983E;
-}
-
-nvapi! {
-    pub type Unnamed_C268BC22Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_C268BC22` (ID `0xc268bc22`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x18cd0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_C268BC22;
-}
-
-nvapi! {
-    pub type Unnamed_C3282B80Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_C3282B80` (ID `0xc3282b80`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x76a70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_C3282B80;
-}
-
-nvapi! {
-    pub type Unnamed_C374C29EFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_C374C29E` (ID `0xc374c29e`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7f850`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_C374C29E;
-}
-
-nvapi! {
-    pub type Unnamed_C570AE07Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_C570AE07` (ID `0xc570ae07`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53870`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_C570AE07;
-}
-
-nvapi! {
-    pub type Unnamed_C78AB939Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_C78AB939` (ID `0xc78ab939`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7e460`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_C78AB939;
-}
-
-nvapi! {
-    pub type Unnamed_CC16585CFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_CC16585C` (ID `0xcc16585c`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7deb0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_CC16585C;
-}
-
-nvapi! {
-    pub type Unnamed_D0823634Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D0823634` (ID `0xd0823634`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x2dfa0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D0823634;
-}
-
-nvapi! {
-    pub type Unnamed_D36EE85CFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D36EE85C` (ID `0xd36ee85c`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x128d0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D36EE85C;
-}
-
-nvapi! {
-    pub type Unnamed_D5CC9797Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D5CC9797` (ID `0xd5cc9797`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x4dde0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D5CC9797;
-}
-
-nvapi! {
-    pub type Unnamed_D663DFFBFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D663DFFB` (ID `0xd663dffb`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54320`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D663DFFB;
-}
-
-nvapi! {
-    pub type Unnamed_D974E707Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D974E707` (ID `0xd974e707`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x118a0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D974E707;
-}
-
-nvapi! {
-    pub type Unnamed_D977E2C0Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_D977E2C0` (ID `0xd977e2c0`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x24ab0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_D977E2C0;
-}
-
-nvapi! {
-    pub type Unnamed_DC3E2E7AFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_DC3E2E7A` (ID `0xdc3e2e7a`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x75d40`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_DC3E2E7A;
-}
-
-nvapi! {
-    pub type Unnamed_DCB10EB4Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_DCB10EB4` (ID `0xdcb10eb4`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x13e20`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_DCB10EB4;
-}
-
-nvapi! {
-    pub type Unnamed_DFB987FBFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_DFB987FB` (ID `0xdfb987fb`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53520`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_DFB987FB;
-}
-
-nvapi! {
-    pub type Unnamed_E348E803Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E348E803` (ID `0xe348e803`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7e2e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E348E803;
-}
-
-nvapi! {
-    pub type Unnamed_E5EF574DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E5EF574D` (ID `0xe5ef574d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x54670`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E5EF574D;
-}
-
-nvapi! {
-    pub type Unnamed_E6AAED18Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E6AAED18` (ID `0xe6aaed18`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x18a80`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E6AAED18;
-}
-
-nvapi! {
-    pub type Unnamed_E6B95925Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E6B95925` (ID `0xe6b95925`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x53410`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E6B95925;
-}
-
-nvapi! {
-    pub type Unnamed_E7278182Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E7278182` (ID `0xe7278182`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x4e280`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E7278182;
-}
-
-nvapi! {
-    pub type Unnamed_E7B693A4Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E7B693A4` (ID `0xe7b693a4`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7fae0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E7B693A4;
-}
-
-nvapi! {
-    pub type Unnamed_E7D12D55Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_E7D12D55` (ID `0xe7d12d55`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x18870`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_E7D12D55;
-}
-
-nvapi! {
-    pub type Unnamed_EDF47247Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_EDF47247` (ID `0xedf47247`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x52ea0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_EDF47247;
-}
-
-nvapi! {
-    pub type Unnamed_EF5D7395Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_EF5D7395` (ID `0xef5d7395`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7fda0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_EF5D7395;
-}
-
-nvapi! {
-    pub type Unnamed_F10EC6ADFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_F10EC6AD` (ID `0xf10ec6ad`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x4df70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_F10EC6AD;
-}
-
-nvapi! {
-    pub type Unnamed_F28F1BE0Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_F28F1BE0` (ID `0xf28f1be0`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x7e160`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_F28F1BE0;
-}
-
-nvapi! {
-    pub type Unnamed_F43D76F2Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_F43D76F2` (ID `0xf43d76f2`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x76890`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_F43D76F2;
-}
-
-nvapi! {
-    pub type Unnamed_F5D0254FFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_F5D0254F` (ID `0xf5d0254f`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x12b60`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_F5D0254F;
-}
-
-nvapi! {
-    pub type Unnamed_FDB5B3FAFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_FDB5B3FA` (ID `0xfdb5b3fa`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x24860`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_FDB5B3FA;
-}
-
-nvapi! {
-    pub type Unnamed_FDB7AA2DFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_FDB7AA2D` (ID `0xfdb7aa2d`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x75250`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_FDB7AA2D;
-}
-
-nvapi! {
-    pub type Unnamed_FDCF2BC1Fn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_Unnamed_FDCF2BC1` (ID `0xfdcf2bc1`; family `Unnamed`).
-    ///
-    /// Audit matrix: handler_va `0x8c970`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
-    ///
-    /// ABI placeholder (generic device convention `(hPhysicalGpu, pParams)`)
-    /// for an opaque/unidentified QI ID: semantics, versioned-struct layout and
-    /// exact argument list are unverified. Do not assume acceptance or safety.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
-    /// for the handler's expected versioned struct, and the handler accepts the
-    /// supplied stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_Unnamed_FDCF2BC1;
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashSet;
 
     /// Compile-checked wrapper coverage: every inventory `RawWrapper` name must
-    /// resolve to an actual `pub unsafe fn` symbol in this module.
+    /// resolve to a `pub unsafe fn` symbol (staged here or promoted into a
+    /// canonical family module and re-exported through `sys::api`).
     #[test]
     fn wrapper_coverage_matches_395_400_matrix() {
+        use crate::api::*;
+
         let mut wrapper_symbols = 0usize;
         macro_rules! touch_wrappers {
             ($($f:ident),* $(,)?) => {
@@ -12291,16 +5657,5 @@ mod tests {
                 entry.api
             );
         }
-    }
-
-    #[test]
-    fn sys_version_ex_layout_pins_132_bytes_and_stamp() {
-        assert_eq!(
-            core::mem::size_of::<NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1>(),
-            0x84
-        );
-        assert_eq!(NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1_STAMP, 0x0001_0084);
-        let s = NV_SYS_DRIVER_AND_BRANCH_VERSION_EX_V1::default();
-        assert_eq!(s.version.data, 0x0001_0084);
     }
 }

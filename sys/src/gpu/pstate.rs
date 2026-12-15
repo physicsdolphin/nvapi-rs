@@ -438,6 +438,19 @@ nvstruct! {
 nvversion! { NV_GPU_PERF_PSTATES_INFO_V2(2) }
 nvversion! { @=NV_GPU_PERF_PSTATES_INFO NV_GPU_PERF_PSTATES_INFO_V2(3) }
 
+/// Stamp of the legacy V1 `NV_GPU_PERF_PSTATES_INFO_V1` (version 1,
+/// 0x1890 B = 6288 B). Accepted by `GetPstatesInfo`/`GetPstatesInfoEx`, but
+/// NOT accepted by `NvAPI_GPU_SetPstatesInfo` (the 621.40 handler
+/// `0x1801D9B90` masks to exactly `0x22494`/`0x32494`, so `0x11890` returns
+/// `-9`).
+pub const NV_GPU_PERF_PSTATES_INFO_V1_STAMP: u32 = 0x0001_1890;
+/// Accepted V2 stamp for `NvAPI_GPU_SetPstatesInfo` (version 2, 0x2494 B =
+/// 9364 B, `NV_GPU_PERF_PSTATES_INFO_V2`).
+pub const NV_GPU_PERF_PSTATES_INFO_V2_STAMP: u32 = 0x0002_2494;
+/// Accepted V3 stamp for `NvAPI_GPU_SetPstatesInfo` (version 3, 0x2494 B =
+/// 9364 B, preferred/Default `NV_GPU_PERF_PSTATES_INFO` alias).
+pub const NV_GPU_PERF_PSTATES_INFO_V3_STAMP: u32 = 0x0003_2494;
+
 nvapi! {
     pub type GPU_GetPstatesInfoExFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPerfPstatesInfo: *mut NV_GPU_PERF_PSTATES_INFO, inputFlags: u32) -> NvAPI_Status;
 
@@ -449,8 +462,32 @@ nvapi! {
 }
 
 nvapi! {
-    pub type GPU_SetPstatesInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, inputFlags: u32, pPerfPstatesInfo: *const NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status;
+    pub type GPU_SetPstatesInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPerfPstatesInfo: *const NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status;
 
+    /// Raw ABI wrapper for `NvAPI_GPU_SetPstatesInfo` (ID `0xcdf27911`;
+    /// family `Set`).
+    ///
+    /// ABI correction (621.40 handler `0x1801D9B90`): the handler maps
+    /// `rsi = rdx` (`0x1801D9BA9`) and reads the caller struct through RSI
+    /// (`mov ecx, dword ptr [rsi]` at `0x1801D9D3E`, then
+    /// `lea eax, [rcx - 0x22494]; test eax, 0xfffeffff` at
+    /// `0x1801D9D40`/`0x1801D9D46`). It never reads incoming R8. The legacy
+    /// 3-arg `(h, inputFlags: u32, pInfo)` placeholder put a scalar in RDX
+    /// and the struct in R8, so the handler dereferenced the wrong register.
+    /// This wrapper now uses the 2-arg handler ABI
+    /// `(hPhysicalGPU, pPerfPstatesInfo: *const NV_GPU_PERF_PSTATES_INFO)`;
+    /// SetPstatesInfo has no inputFlags argument.
+    ///
+    /// Accepted caller stamps (gate at +0): `0x22494` (V2) and `0x32494`
+    /// (V3), both 9364 B (`NV_GPU_PERF_PSTATES_INFO_V2`); the V1 stamp
+    /// `0x11890` is rejected with `-9` by this handler even though
+    /// GetPstatesInfo/GetPstatesInfoEx accept it. The default alias
+    /// `NV_GPU_PERF_PSTATES_INFO` stamps V3 `0x32494`.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, and `pPerfPstatesInfo` points to a
+    /// zero-initialized `NV_GPU_PERF_PSTATES_INFO` whose version stamps
+    /// `0x22494` or `0x32494`. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_SetPstatesInfo;
 }
 
@@ -576,32 +613,518 @@ pub mod undocumented {
 // frequency-request ceiling; the public SetPstates20 validates against it and
 // writes it via these two IDs on consumer cards) ---
 
-nvapi! {
-    pub type GPU_GetPstates20PrivateFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPstatesPrivateInfo: *mut u8) -> NvAPI_Status;
+/// Accepted V1 caller stamp for `GetPstates20Private` / `SetPstates20Private`
+/// (621.40 handlers `0x1801D72A0` / `0x18015F4B0`): version 1, size 0x3C94 B
+/// (15508 B), decimal `81044` (safe-layer `PSTATE20_PRIVATE_STAMP_BASE`).
+pub const NV_GPU_PSTATE20_PRIVATE_V1_STAMP: u32 = 0x0001_3C94;
+/// Accepted V2 caller stamp (extended tail): version 2, size 0x3D98 B
+/// (15768 B), decimal `146840` (safe-layer
+/// `PSTATE20_PRIVATE_STAMP_EXTENDED`). Default tier.
+pub const NV_GPU_PSTATE20_PRIVATE_V2_STAMP: u32 = 0x0002_3D98;
+/// Size of the V1 caller table in bytes (0x3C94 = 15508).
+pub const NV_GPU_PSTATE20_PRIVATE_V1_SIZE: usize = 0x3C94;
+/// Size of the V2 extended-tail caller table in bytes (0x3D98 = 15768).
+pub const NV_GPU_PSTATE20_PRIVATE_V2_SIZE: usize = 0x3D98;
+/// Handler extended-tail threshold: stamps `>= 0x21CF8` take the extended
+/// branch (`0x1801D754A` in GET, `0x18015F727` in SET); this is a branch
+/// selector, not an additional accepted stamp.
+pub const NV_GPU_PSTATE20_PRIVATE_EXTENDED_TAIL_THRESHOLD: u32 = 0x0002_1CF8;
+/// Offset of the extended field written for stamps `>= threshold`
+/// (`[rdi+0x3C94]` in GET).
+pub const NV_GPU_PSTATE20_PRIVATE_EXTENDED_TAIL_OFFSET: usize = 0x3C94;
 
+// Private pstates-2.0 table V1 (stamp `0x13C94`, 0x3C94 B).
+// Only the version/stamp header at +0 and the V1 total size encoded in the
+// stamp are proven by the 621.40 audit (`0x1801D73D2`/`0x1801D73D4`); the
+// payload layout remains opaque in the typed model (see the wrapper docs for
+// reverse-engineered offsets).
+nvstruct! {
+    /// Opaque V1 private pstates-2.0 table (stamp `0x13C94`, 15508 B).
+    pub struct NV_GPU_PSTATE20_PRIVATE_V1 {
+        /// NVAPI structure version/stamp at +0.
+        pub version: NvVersion,
+        /// Opaque payload (+4..0x3C94); layout not decoded in the typed model.
+        pub rest: Array<[u8; 0x3C94 - 4]>,
+    }
+}
+
+// Private pstates-2.0 table V2 with extended tail (stamp `0x23D98`,
+// 0x3D98 B): stamps `>= 0x21CF8` write the extended field at +0x3C94.
+nvstruct! {
+    /// Opaque V2 extended private pstates-2.0 table (stamp `0x23D98`, 15768 B).
+    pub struct NV_GPU_PSTATE20_PRIVATE_V2 {
+        /// NVAPI structure version/stamp at +0.
+        pub version: NvVersion,
+        /// Opaque payload (+4..0x3D98); layout not decoded in the typed model.
+        pub rest: Array<[u8; 0x3D98 - 4]>,
+    }
+}
+
+const _: () = {
+    assert!(NV_GPU_PSTATE20_PRIVATE_V1_STAMP == 0x0001_3C94);
+    assert!(NV_GPU_PSTATE20_PRIVATE_V2_STAMP == 0x0002_3D98);
+    assert!(NV_GPU_PSTATE20_PRIVATE_V1_STAMP == 81044);
+    assert!(NV_GPU_PSTATE20_PRIVATE_V2_STAMP == 146840);
+};
+
+nvversion! { NV_GPU_PSTATE20_PRIVATE_V1(1) = 0x3C94 }
+nvversion! { @=NV_GPU_PSTATE20_PRIVATE NV_GPU_PSTATE20_PRIVATE_V2(2) = 0x3D98 }
+
+impl Default for NV_GPU_PSTATE20_PRIVATE_V1 {
+    fn default() -> Self {
+        let mut value = Self::zeroed();
+        value.version = NvVersion::with_version(NV_GPU_PSTATE20_PRIVATE_V1_STAMP);
+        value
+    }
+}
+
+impl NV_GPU_PSTATE20_PRIVATE_V1 {
+    /// Returns a zeroed instance stamped with the V1 base stamp (81044).
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl NV_GPU_PSTATE20_PRIVATE_V2 {
+    /// Returns a zeroed instance stamped with the V2 extended stamp (146840).
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+nvapi! {
+    pub type GPU_GetPstates20PrivateFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPstatesPrivateInfo: *mut NV_GPU_PSTATE20_PRIVATE) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPstates20Private` (ID `0xc5ddf56e`;
+    /// family `Get`).
+    ///
+    /// 621.40 audit: handler VA `0x1801D72A0`; caller-struct stamp gate at +0
+    /// (`0x1801D73D2` reads `[rdi]`; `0x1801D73D4` compares `0x13C94`;
+    /// `0x1801D73DB` compares `0x23D98`; mismatch `-9`). Accepted caller
+    /// stamps: `0x13C94` (V1, 0x3C94 B = 15508 B, decimal 81044) and
+    /// `0x23D98` (V2, 0x3D98 B = 15768 B, decimal 146840). The tier branch at
+    /// `0x1801D754A` compares the stamp against `0x21CF8` (`jb` skips the
+    /// extended tail) and `0x1801D78F7` against `0x23D98`; stamps `>= 0x21CF8`
+    /// have an extended field written at `+0x3C94` (these are branch
+    /// selectors, not additional accepted stamps). Layout beyond the version
+    /// header is modeled opaquely in
+    /// [`NV_GPU_PSTATE20_PRIVATE_V1`]/[`NV_GPU_PSTATE20_PRIVATE_V2`]
+    /// (`NV_GPU_PSTATE20_PRIVATE` aliases the V2 default tier).
+    ///
     /// Undocumented private pstates table GET (NDA 0xC5DDF56E, escape
-    /// 0x07000169, 32528-byte RM block; nvapi64 582.41 sub_1801C3A20).
-    /// Caller buffer layout: dword@+0 stamp {81044, 146840} (146840 also
-    /// fills the extended-entry tail), byte@+4 caps (bit0 = kernel
-    /// "editable" — the bit the public SetPstates20 validation REQUIRES set,
-    /// else -104), u32@+8 numPstates, @+12 numClocks, @+16 numVoltages;
-    /// per-pstate 968 B blocks at +20 (pstateId u32, 16 = wildcard; enabled
-    /// bit @+24; 22 x 44 B clock slots at +28: domain u32 (32 = wildcard),
-    /// fmt dword @+4, enabled bit @+8, delta dword @+12 …), voltage entries
-    /// 32 B at +732.
+    /// 0x07000169; nvapi64 582.41 sub_1801C3A20). Caller layout size is the
+    /// stamp's low16 (`0x3C94` / `0x3D98`); the handler's separate internal
+    /// RM allocation is 32528 B (0x7F10) and is not caller buffer space.
+    /// Documented user-layout offsets (not typed in the sys structs): byte@+4
+    /// caps (bit0 = kernel "editable" — the bit the public SetPstates20
+    /// validation REQUIRES set, else -104), u32@+8 numPstates, @+12 numClocks,
+    /// @+16 numVoltages; per-pstate 968 B blocks at +20 (pstateId u32, 16 =
+    /// wildcard; enabled bit @+24; 22 x 44 B clock slots at +28: domain u32
+    /// (32 = wildcard), fmt dword @+4, enabled bit @+8, delta dword @+12 …),
+    /// voltage entries 32 B at +732.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, and `pPstatesPrivateInfo` points to a
+    /// zero-initialized buffer whose +0 stamp is `0x13C94` or `0x23D98`. No
+    /// safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetPstates20Private;
 }
 
 nvapi! {
-    pub type GPU_SetPstates20PrivateFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPstatesPrivateInfo: *const u8) -> NvAPI_Status;
+    pub type GPU_SetPstates20PrivateFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPstatesPrivateInfo: *const NV_GPU_PSTATE20_PRIVATE) -> NvAPI_Status;
 
+    /// Raw ABI wrapper for `NvAPI_GPU_SetPstates20Private` (ID `0x4c0b519a`;
+    /// family `Set`).
+    ///
+    /// 621.40 audit: handler VA `0x18015F4B0`; `0x18015F4DB` saves `RDX` into
+    /// `RBX`; stamp gate at `[rbx]` (+0) compares `0x13C94` (`0x18015F632`)
+    /// and `0x23D98` (`0x18015F639`), mismatch rejects. Accepted tiers are the
+    /// same as [`NvAPI_GPU_GetPstates20Private`]: `0x13C94` (V1, 0x3C94 B) and
+    /// `0x23D98` (V2, 0x3D98 B). Later comparisons at `0x18015F727` against
+    /// `0x21CF8` and `0x18015F872` against `0x23D98` select extended-tail
+    /// handling (threshold `0x21CF8`, extended field at `+0x3C94`), not
+    /// additional accepted stamps. Layout beyond the version header is opaque.
+    ///
     /// Undocumented private pstates table SET (NDA 0x4C0B519A, escape
-    /// 0x0700016A, 32524-byte RM block; nvapi64 582.41 sub_180154140). Same
-    /// user layout as the [`NvAPI_GPU_GetPstates20Private`] output: stamp
-    /// {81044, 146840}, flags byte@+4 (bit1 → RM flags=2), counts @+8/12/16,
-    /// per-pstate 968 B blocks (pstateId @+20 → 1<<id mask, clock slots:
-    /// domain @+28, delta dword @+40 — written to the RM delta slot),
-    /// voltages @+732. Deltas are stored in percent-of-domainMax units (the
-    /// public path stores `100 * delta_khz / domainMax_khz`).
+    /// 0x0700016A; nvapi64 582.41 sub_180154140). The handler's internal RM
+    /// allocation is 32524 B (0x7F0C), not caller buffer space; caller layout
+    /// is V1 0x3C94 B or V2 0x3D98 B selected by the +0 stamp. Same user
+    /// layout as the [`NvAPI_GPU_GetPstates20Private`] output: flags byte@+4
+    /// (bit1 → RM flags=2), counts @+8/12/16, per-pstate 968 B blocks
+    /// (pstateId @+20 → 1<<id mask, clock slots: domain @+28, delta dword
+    /// @+40 — written to the RM delta slot), voltages @+732. For stamps
+    /// >= 0x21CF8 the extended count lives at +0x3C94; for stamps >= 0x23D98
+    /// up to 8 x 32 B extended entries start at +0x3C98 (V2 total 0x3D98).
+    /// Deltas are stored in percent-of-domainMax units (the public path stores
+    /// `100 * delta_khz / domainMax_khz`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, and `pPstatesPrivateInfo` points to a
+    /// valid caller table (full layout length, accepted stamp at +0). No safe
+    /// write contract is provided. Mutating surface.
     pub unsafe fn NvAPI_GPU_SetPstates20Private;
+}
+
+/// `NvAPI_GPU_GetPstates` / `NvAPI_GPU_GetPstatesEx` V1 stamp
+/// (version 1, size 0x2494).
+pub const NV_GPU_PSTATES_EX_V1_STAMP: u32 = 0x0001_2494;
+/// `NvAPI_GPU_GetPstateLimitsInfo` V1 stamp (version 1, size 0x88).
+pub const NV_GPU_PSTATE_LIMITS_INFO_V1_STAMP: u32 = 0x0001_0088;
+
+/// One clock entry in [`NV_GPU_PSTATES_EX_V1`] (12 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PSTATES_EX_CLOCK {
+    /// Public clock domain id; 32 marks an empty slot.
+    pub domain_id: u32,
+    pub flags: u32,
+    pub freq_khz: u32,
+}
+
+/// One voltage entry in [`NV_GPU_PSTATES_EX_V1`] (12 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PSTATES_EX_VOLTAGE {
+    /// Voltage domain id; 16 marks an empty slot.
+    pub domain_id: u32,
+    pub flags: u32,
+    pub mvolt: u32,
+}
+
+/// One P-State row in [`NV_GPU_PSTATES_EX_V1`] (0x248 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PSTATES_EX_PSTATE {
+    /// P-State id 0..=15; 16 marks an empty slot.
+    pub pstate_id: u32,
+    pub flags: u32,
+    pub clocks: [NV_GPU_PSTATES_EX_CLOCK; 32],
+    pub voltages: [NV_GPU_PSTATES_EX_VOLTAGE; 16],
+}
+
+/// `NvAPI_GPU_GetPstates` / `NvAPI_GPU_GetPstatesEx` V1 wire struct
+/// (0x2494 bytes). The caller must pre-fill `version` with
+/// [`NV_GPU_PSTATES_EX_V1_STAMP`] and zero the rest of the buffer.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PSTATES_EX_V1 {
+    pub version: NvVersion,
+    pub flags: u32,
+    pub header_count0: u32,
+    pub header_count1: u32,
+    pub header_count2: u32,
+    pub pstates: [NV_GPU_PSTATES_EX_PSTATE; 16],
+}
+
+impl Default for NV_GPU_PSTATES_EX_V1 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_PSTATES_EX_V1_STAMP),
+            flags: 0,
+            header_count0: 0,
+            header_count1: 0,
+            header_count2: 0,
+            pstates: [NV_GPU_PSTATES_EX_PSTATE::default(); 16],
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetPstateLimitsInfo` V1 wire struct (0x88 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PSTATE_LIMITS_INFO_V1 {
+    pub version: NvVersion,
+    pub count: u32,
+    /// Each entry is `[type, pstate]`.
+    pub entries: [[u8; 2]; 64],
+}
+
+impl Default for NV_GPU_PSTATE_LIMITS_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_PSTATE_LIMITS_INFO_V1_STAMP),
+            count: 0,
+            entries: [[0; 2]; 64],
+        }
+    }
+}
+
+nvapi! {
+    pub type GPU_GetPstateLimitsInfoFn = extern "C" fn(
+        hPhysicalGpu: NvPhysicalGpuHandle,
+        pPstateLimitsInfo: *mut NV_GPU_PSTATE_LIMITS_INFO_V1
+    ) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPstateLimitsInfo` (ID `0x4af0011d`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x1a630`; accepted_stamps `Win621.40: 0x10088`; rm_cmd `Win621.40: escape 0x07000091 -> internal 0x238`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801D62C0`): 2 args `(hGpu, params)`;
+    /// exact stamp `0x10088` (0x88 B): version + count + 64 x `[type, pstate]`
+    /// entries. Requires full zero-init; the handler writes only `count`
+    /// entries and clamps count to 64. Sibling `ClientPStateLimitStatus`
+    /// (`0x9962C97C`) uses escape `0x07000092` with the identical shape.
+    /// Raw-only; no safe helper (duplicate of already-wrapped pstate lock
+    /// status, semantics not yet differentiated).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pPstateLimitsInfo` points to a
+    /// zeroed `NV_GPU_PSTATE_LIMITS_INFO_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPstateLimitsInfo;
+}
+
+nvapi! {
+    pub type GPU_GetPstatesFn = extern "C" fn(
+        hPhysicalGpu: NvPhysicalGpuHandle,
+        pPstatesEx: *mut NV_GPU_PSTATES_EX_V1
+    ) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPstates` (ID `0xa69f8e29`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x1b210`; accepted_stamps `Win621.40: 0x12494`; rm_cmd `Win621.40: delegates to GetPstatesEx(flags=0)`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801D6E10`): 2 args `(hGpu, params)`,
+    /// internally calling `GetPstatesEx(hGpu, params, 0)`. Caller must
+    /// zero-init a `NV_GPU_PSTATES_EX_V1` (9364 B) and pre-fill the stamp
+    /// `0x12494`; no version writeback. Do NOT pass an
+    /// `NV_GPU_PERF_PSTATES_INFO` alias (its default stamp `0x32494` is
+    /// rejected `-9` here). Raw-only; legacy table duplicated by `GetPstates20`.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pPstatesEx` points to a zeroed
+    /// `NV_GPU_PSTATES_EX_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPstates;
+}
+
+nvapi! {
+    pub type GPU_GetPstatesExFn = extern "C" fn(
+        hPhysicalGpu: NvPhysicalGpuHandle,
+        pPstatesEx: *mut NV_GPU_PSTATES_EX_V1,
+        flags: u32
+    ) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPstatesEx` (ID `0x3b0d30df`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x1ae30`; accepted_stamps `Win621.40: 0x12494`; rm_cmd `Win621.40: escape 0x07000054 -> internal 0x64C8`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801D6C20`): 3 args
+    /// `(hGpu, params@RDX, flags: u32@R8d)`. The third `flags` argument did
+    /// not exist in the old 2-arg placeholder; R8 must be initialized or the
+    /// handler can spuriously return `-5`/select another frequency source.
+    /// `flags` bit0 sets internal mode `+0x34`; bit1 selects B.freq2; bit2
+    /// selects B.freq1; `(flags & 6) == 6` returns `-5`; higher bits are
+    /// ignored. Stamp `0x12494` (9364 B), full zero-init required, no version
+    /// writeback. Raw-only legacy API.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, `pPstatesEx` points to a zeroed
+    /// `NV_GPU_PSTATES_EX_V1`, and `flags` is a valid combination. No safe
+    /// write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPstatesEx;
+}
+
+nvapi! {
+    pub type GPU_GetPstatesInfoFn = extern "C" fn(
+        hPhysicalGpu: NvPhysicalGpuHandle,
+        pPerfPstatesInfo: *mut NV_GPU_PERF_PSTATES_INFO
+    ) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPstatesInfo` (ID `0xba94c56e`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x1c720`; accepted_stamps `Win621.40: 0x11890|0x22494|0x32494`; rm_cmd `Win621.40: trampoline to GetPstatesInfoEx(flags=0)`.
+    ///
+    /// ABI (Windows 621.40): 2 args `(hGpu, params)`; public trampoline
+    /// `0x1801D7FF0` executes `xor r8d, r8d; jmp 0x1801D8000` (forces flags=0
+    /// before the shared 3-arg implementation). Do NOT change this wrapper to
+    /// 3 args; `NvAPI_GPU_GetPstatesInfoEx` is the separate 3-arg entry point.
+    /// Accepted stamps: `0x11890` (V1, 6288 B `NV_GPU_PERF_PSTATES_INFO_V1`)
+    /// and `0x22494`/`0x32494` (V2/V3, 9364 B
+    /// `NV_GPU_PERF_PSTATES_INFO_V2`). Stamp `0x12494` is NOT accepted here
+    /// (that is the GetPstates/GetPstatesEx stamp) and returns `-9`; passing
+    /// an `NV_GPU_PERF_PSTATES_INFO` whose default stamps 3 (`0x32494`) to a
+    /// V1-only driver also returns `-9`, so V1 callers must use the V1 type.
+    /// Public clock info for `0x11890`/`0x22494` uses internal cache stamp
+    /// `0x10188` (video reset on cache hit), while `0x32494` uses `0x20188`.
+    /// Raw-only; duplicated by the already-wrapped `GetPstatesInfoEx`.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pPerfPstatesInfo` points to a
+    /// zeroed buffer matching the selected stamp/layout. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPstatesInfo;
+}
+
+nvapi! {
+    pub type GPU_GetPerfFstateFn = extern "C" fn(
+        hPhysicalGpu: NvPhysicalGpuHandle,
+        pOutByte0: *mut u32,
+        pOutByte1: *mut u32,
+        pOutDword: *mut u32
+    ) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfFstate` (ID `0xc68c3e8d`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x6f730`; accepted_stamps `Win621.40: none (fixed 4-arg)`; rm_cmd `Win621.40: 0x07000142 -> RM 0x2080A015`.
+    ///
+    /// ABI (Windows 621.40 handler `0x180194180`): 4 arguments
+    /// `(hGpu, pOutByte0@RDX, pOutByte1@R8, pOutDword@R9)`; all three output
+    /// pointers are required (`NULL` -> -14) and receive one dword each.
+    /// `pOutByte0` echoes escape byte `+0x38` (RM response byte 4),
+    /// `pOutByte1` echoes byte `+0x39` (response byte 5), and `pOutDword`
+    /// echoes bytes `0..3` (RM response bytes 0..3). There is no version stamp;
+    /// nothing is written on error. Field semantics remain undecoded and no
+    /// safe helper is exposed (Linux-shim ABI for this handler is unverified).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and all three dword output pointers
+    /// are non-null and valid. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPerfFstate;
+}
+
+// Compile-time layout/ABI pins for the legacy P-state wire structs.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<NV_GPU_PSTATES_EX_CLOCK>() == 12);
+    assert!(size_of::<NV_GPU_PSTATES_EX_VOLTAGE>() == 12);
+    assert!(size_of::<NV_GPU_PSTATES_EX_PSTATE>() == 0x248);
+    assert!(offset_of!(NV_GPU_PSTATES_EX_PSTATE, clocks) == 0x08);
+    assert!(offset_of!(NV_GPU_PSTATES_EX_PSTATE, voltages) == 0x188);
+    assert!(size_of::<NV_GPU_PSTATES_EX_V1>() == 0x2494);
+    assert!(offset_of!(NV_GPU_PSTATES_EX_V1, pstates) == 0x14);
+    assert!(size_of::<NV_GPU_PSTATE_LIMITS_INFO_V1>() == 0x88);
+    assert!(offset_of!(NV_GPU_PSTATE_LIMITS_INFO_V1, count) == 0x04);
+    assert!(offset_of!(NV_GPU_PSTATE_LIMITS_INFO_V1, entries) == 0x08);
+    assert!(size_of::<NV_GPU_PSTATE20_PRIVATE_V1>() == 0x3C94);
+    assert!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V1, version) == 0);
+    assert!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V1, rest) == 4);
+    assert!(size_of::<NV_GPU_PSTATE20_PRIVATE_V2>() == 0x3D98);
+    assert!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V2, version) == 0);
+    assert!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V2, rest) == 4);
+    assert!(size_of::<NV_GPU_PERF_PSTATES_INFO_V1>() == 0x1890);
+    assert!(offset_of!(NV_GPU_PERF_PSTATES_INFO_V1, version) == 0);
+    assert!(size_of::<NV_GPU_PERF_PSTATES_INFO_V2>() == 0x2494);
+    assert!(offset_of!(NV_GPU_PERF_PSTATES_INFO_V2, version) == 0);
+};
+
+const _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_PSTATES_EX_V1) -> NvAPI_Status =
+    NvAPI_GPU_GetPstates;
+const _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_PSTATES_EX_V1, u32) -> NvAPI_Status =
+    NvAPI_GPU_GetPstatesEx;
+const _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status =
+    NvAPI_GPU_GetPstatesInfo;
+const _: unsafe fn(NvPhysicalGpuHandle, *const NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status =
+    NvAPI_GPU_SetPstatesInfo;
+const _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_PSTATE_LIMITS_INFO_V1) -> NvAPI_Status =
+    NvAPI_GPU_GetPstateLimitsInfo;
+const _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_PSTATE20_PRIVATE) -> NvAPI_Status =
+    NvAPI_GPU_GetPstates20Private;
+const _: unsafe fn(NvPhysicalGpuHandle, *const NV_GPU_PSTATE20_PRIVATE) -> NvAPI_Status =
+    NvAPI_GPU_SetPstates20Private;
+const _: unsafe fn(NvPhysicalGpuHandle, *mut u32, *mut u32, *mut u32) -> NvAPI_Status =
+    NvAPI_GPU_GetPerfFstate;
+
+#[cfg(test)]
+mod legacy_pstate_wire_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pstate_wire_defaults_pin_exact_stamps() {
+        assert_eq!(
+            NV_GPU_PSTATES_EX_V1::default().version.data,
+            NV_GPU_PSTATES_EX_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PSTATE_LIMITS_INFO_V1::default().version.data,
+            NV_GPU_PSTATE_LIMITS_INFO_V1_STAMP
+        );
+    }
+
+    #[test]
+    fn private_pstates20_tiers_pin_stamps_sizes_and_defaults() {
+        use core::mem::{offset_of, size_of};
+
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V1_STAMP, 0x0001_3C94);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V2_STAMP, 0x0002_3D98);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V1_STAMP, 81044);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V2_STAMP, 146840);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V1_SIZE, 0x3C94);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_V2_SIZE, 0x3D98);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_EXTENDED_TAIL_THRESHOLD, 0x21CF8);
+        assert_eq!(NV_GPU_PSTATE20_PRIVATE_EXTENDED_TAIL_OFFSET, 0x3C94);
+
+        assert_eq!(size_of::<NV_GPU_PSTATE20_PRIVATE_V1>(), 0x3C94);
+        assert_eq!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V1, version), 0);
+        assert_eq!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V1, rest), 4);
+        assert_eq!(size_of::<NV_GPU_PSTATE20_PRIVATE_V2>(), 0x3D98);
+        assert_eq!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V2, version), 0);
+        assert_eq!(offset_of!(NV_GPU_PSTATE20_PRIVATE_V2, rest), 4);
+        assert_eq!(size_of::<NV_GPU_PSTATE20_PRIVATE>(), 0x3D98);
+
+        assert_eq!(
+            NV_GPU_PSTATE20_PRIVATE_V1::default().version.data,
+            NV_GPU_PSTATE20_PRIVATE_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PSTATE20_PRIVATE_V2::default().version.data,
+            NV_GPU_PSTATE20_PRIVATE_V2_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PSTATE20_PRIVATE::default().version.data,
+            NV_GPU_PSTATE20_PRIVATE_V2_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PSTATE20_PRIVATE_V1::new().version.data,
+            NV_GPU_PSTATE20_PRIVATE_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PSTATE20_PRIVATE_V2::new().version.data,
+            NV_GPU_PSTATE20_PRIVATE_V2_STAMP
+        );
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_PSTATE20_PRIVATE_V1>(1).data,
+            NV_GPU_PSTATE20_PRIVATE_V1_STAMP
+        );
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_PSTATE20_PRIVATE_V2>(2).data,
+            NV_GPU_PSTATE20_PRIVATE_V2_STAMP
+        );
+    }
+
+    #[test]
+    fn set_pstates_info_stamps_and_abi_are_pinned() {
+        use core::mem::size_of;
+
+        assert_eq!(NV_GPU_PERF_PSTATES_INFO_V1_STAMP, 0x0001_1890);
+        assert_eq!(NV_GPU_PERF_PSTATES_INFO_V2_STAMP, 0x0002_2494);
+        assert_eq!(NV_GPU_PERF_PSTATES_INFO_V3_STAMP, 0x0003_2494);
+        assert_eq!(size_of::<NV_GPU_PERF_PSTATES_INFO_V1>(), 0x1890);
+        assert_eq!(size_of::<NV_GPU_PERF_PSTATES_INFO_V2>(), 0x2494);
+
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_PERF_PSTATES_INFO_V2>(2).data,
+            NV_GPU_PERF_PSTATES_INFO_V2_STAMP
+        );
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_PERF_PSTATES_INFO_V2>(3).data,
+            NV_GPU_PERF_PSTATES_INFO_V3_STAMP
+        );
+        assert_eq!(
+            NV_GPU_PERF_PSTATES_INFO::default().version.data,
+            NV_GPU_PERF_PSTATES_INFO_V3_STAMP
+        );
+        // SetPstatesInfo's handler accepts exactly V2 0x22494 / V3 0x32494;
+        // V1 0x11890 is a Get-only tier and must not alias either constant.
+        assert_ne!(
+            NV_GPU_PERF_PSTATES_INFO_V1_STAMP,
+            NV_GPU_PERF_PSTATES_INFO_V2_STAMP
+        );
+        assert_ne!(
+            NV_GPU_PERF_PSTATES_INFO_V1_STAMP,
+            NV_GPU_PERF_PSTATES_INFO_V3_STAMP
+        );
+
+        // Corrected 2-arg ABI: handle in RCX, struct pointer in RDX, no R8.
+        let _: unsafe fn(NvPhysicalGpuHandle, *const NV_GPU_PERF_PSTATES_INFO) -> NvAPI_Status =
+            NvAPI_GPU_SetPstatesInfo;
+    }
 }

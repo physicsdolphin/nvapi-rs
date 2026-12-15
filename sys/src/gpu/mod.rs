@@ -1,4 +1,5 @@
 use crate::prelude_::*;
+use std::os::raw::c_void;
 
 /// The GPU cooler APIs are used to get and set the fan level or equivalent
 /// cooler levels for various target devices associated with the GPU.
@@ -158,21 +159,48 @@ nvapi! {
 // VBIOS image retrieval (ID 0xFC13EE11). 621.40 handler 0x1801A9B50 (and
 // earlier shims) issues RM escape 0x0700003E to read the full VBIOS image
 // into the caller's buffer; 621.40 gate accepts only stamps 0x10008 (V1,
-// exact size 0x10000) and 0x20010 (V2, exact size 1,024,000), returning
-// -174 for any other size (including the null-pointer query path).
+// exact size 0x10000) and 0x20010 (V2, exact size 1,024,000 = 0xFA000),
+// returning -174 for any other size (including the null-pointer query
+// path).
 //
 // Layout (16 bytes):
 // - `version` (u32 @+0): struct stamp. Handler accepts 0x10008 (V1, 64 KiB
 //   buffer) or 0x20010 (V2, ~1 MiB buffer). With V1 the image is truncated
 //   to 0x10000; V2 returns the full image (typical VBIOS is 64–256 KiB).
+//   V1 is anomalous: the handled literal stamp is 0x10008 even though the
+//   on-wire struct is 16 bytes, so `NvVersion::with_struct::<Self>(1)`
+//   computes 0x10010 and would be rejected. Always use the literal
+//   constants / constructors below (do not use `nvversion!` for V1).
 // - `size` (u32 @+4): input = caller buffer capacity; output = actual image
 //   size. Input 0 makes the handler fill `size` with the default (1024000)
 //   and return without copying (size-query mode).
 // - `pImage` (*mut u8 @+8): caller-allocated buffer; the image is copied
 //   here when `size` on output ≤ input capacity.
+
+/// `NvAPI_GPU_GetVbiosImage` V1 stamp (literal `0x10008`, NOT the
+/// 16-byte size|version formula).
+pub const NV_GPU_VBIOS_IMAGE_V1_STAMP: u32 = 0x0001_0008;
+/// Exact V1 buffer capacity required by the handler (0x10000 = 64 KiB).
+pub const NV_GPU_VBIOS_IMAGE_V1_SIZE: usize = 0x10000;
+/// `NvAPI_GPU_GetVbiosImage` V2 stamp (literal `0x20010`; coincides with
+/// version 2 | 16-byte struct size).
+pub const NV_GPU_VBIOS_IMAGE_V2_STAMP: u32 = 0x0002_0010;
+/// Exact V2 buffer capacity required by the handler (0xFA000 = 1,024,000).
+pub const NV_GPU_VBIOS_IMAGE_V2_SIZE: usize = 0xFA000;
+
 nvstruct! {
+    /// `NvAPI_GPU_GetVbiosImage` wire struct (16 bytes).
+    ///
+    /// Version stamp accepts exactly [`NV_GPU_VBIOS_IMAGE_V1_STAMP`]
+    /// (`0x10008`) or [`NV_GPU_VBIOS_IMAGE_V2_STAMP`] (`0x20010`); the
+    /// handler additionally requires `size` to be exactly
+    /// [`NV_GPU_VBIOS_IMAGE_V1_SIZE`] or [`NV_GPU_VBIOS_IMAGE_V2_SIZE`]
+    /// respectively, else returns `-174`. Use [`NV_GPU_VBIOS_IMAGE::v1`] or
+    /// [`NV_GPU_VBIOS_IMAGE::v2`] (or `Default`, which writes the V2
+    /// literal) to stamp the version correctly.
     pub struct NV_GPU_VBIOS_IMAGE {
-        /// Struct stamp: 0x10008 (V1, 64 KiB) or 0x20010 (V2, ~1 MiB).
+        /// Struct stamp: literal `0x10008` (V1, 64 KiB) or `0x20010`
+        /// (V2, ~1 MiB).
         pub version: NvVersion,
         /// Input = caller buffer capacity; output = actual image size.
         pub size: u32,
@@ -184,25 +212,104 @@ nvstruct! {
     }
 }
 
+impl NV_GPU_VBIOS_IMAGE {
+    /// Construct a request with the literal V1 stamp `0x10008`.
+    pub const fn v1(size: u32, p_image: usize) -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_VBIOS_IMAGE_V1_STAMP),
+            size,
+            pImage: p_image,
+        }
+    }
+
+    /// Construct a request with the literal V2 stamp `0x20010` (the
+    /// preferred/default tier).
+    pub const fn v2(size: u32, p_image: usize) -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_VBIOS_IMAGE_V2_STAMP),
+            size,
+            pImage: p_image,
+        }
+    }
+}
+
+impl crate::nvapi::StructVersion<1> for NV_GPU_VBIOS_IMAGE {
+    const NVAPI_VERSION: NvVersion = NvVersion::with_version(NV_GPU_VBIOS_IMAGE_V1_STAMP);
+}
+
+impl crate::nvapi::StructVersion<2> for NV_GPU_VBIOS_IMAGE {
+    const NVAPI_VERSION: NvVersion = NvVersion::with_version(NV_GPU_VBIOS_IMAGE_V2_STAMP);
+}
+
+impl crate::nvapi::StructVersion for NV_GPU_VBIOS_IMAGE {
+    const NVAPI_VERSION: NvVersion = NvVersion::with_version(NV_GPU_VBIOS_IMAGE_V2_STAMP);
+}
+
+impl Default for NV_GPU_VBIOS_IMAGE {
+    fn default() -> Self {
+        Self::v2(0, 0)
+    }
+}
+
 nvapi! {
     pub type GPU_GetVbiosImageFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pVbiosImage: *mut NV_GPU_VBIOS_IMAGE) -> NvAPI_Status;
 
-    /// Reads the full VBIOS image (RM escape 0x0700003E on 621.40; older
-    /// shims use the same family). On legacy drivers this succeeds where the
-    /// VFP-curve path is kernel-unimplemented — read the image, then parse
-    /// the BIT VoltageTable offline.
+    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosImage` (ID `0xfc13ee11`).
+    ///
+    /// 621.40 handler `0x1801A9B50`: `(hPhysicalGPU, pVbiosImage)`; two
+    /// gates on the 16-byte struct:
+    /// - `+0` stamp must be literally `0x10008` (V1,
+    ///   [`NV_GPU_VBIOS_IMAGE_V1_STAMP`]) or `0x20010` (V2,
+    ///   [`NV_GPU_VBIOS_IMAGE_V2_STAMP`]), else `-9`;
+    /// - `+4` size must be exactly `0x10000` (V1,
+    ///   [`NV_GPU_VBIOS_IMAGE_V1_SIZE`]) or `0xFA000` (V2,
+    ///   [`NV_GPU_VBIOS_IMAGE_V2_SIZE`]), else `-174`.
+    ///
+    /// Use [`NV_GPU_VBIOS_IMAGE::v1`], [`NV_GPU_VBIOS_IMAGE::v2`], or the
+    /// V2-stamped `Default`; do not compute `with_struct` for V1 (it yields
+    /// `0x10010`, rejected by the handler). Reads the full VBIOS image via
+    /// RM escape `0x0700003E` on 621.40; on legacy drivers this succeeds
+    /// where the VFP-curve path is kernel-unimplemented — read the image,
+    /// then parse the BIT VoltageTable offline.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGPU` is a valid handle, `pVbiosImage` points to a writable
+    /// 16-byte struct with a literal accepted stamp and matching size, and
+    /// `pImage` (when non-null) points to a buffer of at least `size`
+    /// bytes. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_GetVbiosImage;
 }
 
 // VBIOS security info (ID 0x8d3ac6b9). 621.40 handler 0x1801AA9D0 accepts
-// stamps 0x1000C (V1, 12B), 0x21010 and 0x31014. For V1 the 12-byte payload
-// is a structured block, not an opaque bitmask:
-// - `version` (u32 @+0): struct stamp 0x1000C (version 1, size 12)
-// - `flags` (u32 @+4): bytes [+4]=status (1..6), [+5]=mode (0..2; mode 3 is
-//   coerced to 2 for stamps < 0x31014), [+6]=day, [+7]=month
-// - `padding` (u32 @+8): low u16 = year, high u16 = 0 (out)
-// P100/582.41 read 0x0203 which decodes as status 3, mode 2, day/month 0.
-// V2/V3 layouts are larger and not modeled here.
+// exactly stamps 0x1000C (V1, 12 B), 0x21010 (V2, 4112 B), and 0x31014
+// (V3, 4116 B); every other stamp returns -9 (IncompatibleStructVersion).
+// The struct is a structured block, not an opaque bitmask:
+// - +0x00 u32 version/stamp (caller supplies; handler does not rewrite it)
+// - +0x04 u8 status (handler switch 1..6; 0 = unspecified)
+// - +0x05 u8 mode (0..3; mode 3 is coerced to 2 for stamps < 0x31014)
+// - +0x06 u8 day, +0x07 u8 month, +0x08 u16 year (from subcommand 9)
+// - V1: +0x0A u16 reserved (handler writes 0); total 12 B.
+// - V2 adds +0x0A reserved u16, +0x0C second day, +0x0D second month,
+//   +0x0E second year, +0x10 4096-B `escDataOEMInfo` string (RM slot 1).
+// - V3 places the same second date at +0x0A..+0x0D, the 4096-B
+//   `escDataOEMInfo` string at +0x0E, then two words at +0x100E/+0x1010 and
+//   an untouched reserved word at +0x1012.
+// V2/V3 call internal 0x07000020 subcommand 10 (second date) and, for V3,
+// auxiliary 0x07000024; V2/V3 also call 0x07000DF -> RM 0x20800807 to copy
+// RM block slot 1 into `esc_data_oem_info`. The handler does not clear the
+// caller buffer: zero-init the full struct before calling.
+pub const NV_GPU_VBIOS_SECURITY_INFO_V1_STAMP: u32 = 0x0001_000C;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V1 buffer size (12 B).
+pub const NV_GPU_VBIOS_SECURITY_INFO_V1_SIZE: usize = 0x0C;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V2 stamp (version 2, size 0x1010).
+pub const NV_GPU_VBIOS_SECURITY_INFO_V2_STAMP: u32 = 0x0002_1010;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V2 buffer size (4112 B).
+pub const NV_GPU_VBIOS_SECURITY_INFO_V2_SIZE: usize = 0x1010;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V3 stamp (version 3, size 0x1014).
+pub const NV_GPU_VBIOS_SECURITY_INFO_V3_STAMP: u32 = 0x0003_1014;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V3 buffer size (4116 B).
+pub const NV_GPU_VBIOS_SECURITY_INFO_V3_SIZE: usize = 0x1014;
+
 nvstruct! {
     pub struct NV_GPU_VBIOS_SECURITY_INFO {
         pub version: NvVersion,
@@ -213,12 +320,103 @@ nvstruct! {
     }
 }
 
-nvapi! {
-    pub type GPU_GetVbiosSecurityInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pSecurityInfo: *mut NV_GPU_VBIOS_SECURITY_INFO) -> NvAPI_Status;
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V2 wire struct (0x1010 bytes).
+///
+/// Exact stamp [`NV_GPU_VBIOS_SECURITY_INFO_V2_STAMP`]. Header `+0x04..+0x10`
+/// mirrors V1 (`flags`/`padding`) plus a second date and the 4096-byte RM
+/// block slot-1 string (`escDataOEMInfo`). Zero-init the full structure before
+/// calling; the handler does not clear trailing bytes.
+#[repr(C)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VBIOS_SECURITY_INFO_V2 {
+    pub version: NvVersion,
+    pub status: u8,
+    pub mode: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    pub reserved0: u16,
+    pub second_day: u8,
+    pub second_month: u8,
+    pub second_year: u16,
+    pub esc_data_oem_info: NvAPI_String,
+}
 
-    /// Reads the VBIOS security info block. Struct stamp 0x1000C (v1, 12B);
-    /// 621.40 also accepts 0x21010/0x31014; wrong stamps return
-    /// IncompatibleStructVersion.
+impl Default for NV_GPU_VBIOS_SECURITY_INFO_V2 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_VBIOS_SECURITY_INFO_V2_STAMP),
+            status: 0,
+            mode: 0,
+            day: 0,
+            month: 0,
+            year: 0,
+            reserved0: 0,
+            second_day: 0,
+            second_month: 0,
+            second_year: 0,
+            esc_data_oem_info: NvAPI_String::default(),
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetVbiosSecurityInfo` V3 wire struct (0x1014 bytes).
+///
+/// Exact stamp [`NV_GPU_VBIOS_SECURITY_INFO_V3_STAMP`]. Adds the two trailing
+/// words written from internal command 0x07000020 subcommand 11 and auxiliary
+/// command 0x07000024; `reserved0` at +0x1012 is never written by the handler
+/// and stays caller-initialized. Zero-init the full structure before calling.
+#[repr(C)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VBIOS_SECURITY_INFO_V3 {
+    pub version: NvVersion,
+    pub status: u8,
+    pub mode: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    pub second_day: u8,
+    pub second_month: u8,
+    pub second_year: u16,
+    pub esc_data_oem_info: NvAPI_String,
+    /// +0x100E: low 16 bits of subcommand 11 response (semantics unproven).
+    pub subcmd11_low16: u16,
+    /// +0x1010: high 16 bits of first dword from auxiliary 0x07000024
+    /// (semantics unproven).
+    pub aux_24_word: u16,
+    /// +0x1012: handler never writes this word.
+    pub reserved0: u16,
+}
+
+impl Default for NV_GPU_VBIOS_SECURITY_INFO_V3 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_VBIOS_SECURITY_INFO_V3_STAMP),
+            status: 0,
+            mode: 0,
+            day: 0,
+            month: 0,
+            year: 0,
+            second_day: 0,
+            second_month: 0,
+            second_year: 0,
+            esc_data_oem_info: NvAPI_String::default(),
+            subcmd11_low16: 0,
+            aux_24_word: 0,
+            reserved0: 0,
+        }
+    }
+}
+
+nvapi! {
+    pub type GPU_GetVbiosSecurityInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pSecurityInfo: *mut c_void) -> NvAPI_Status;
+
+    /// Reads the VBIOS security info block. Struct stamps 0x1000C (V1, 12 B),
+    /// 0x21010 (V2, 0x1010 B), and 0x31014 (V3, 0x1014 B); wrong stamps return
+    /// IncompatibleStructVersion. The pointer must match the supplied stamp's
+    /// layout and be zero-initialized; V2/V3 return `escDataOEMInfo` in their
+    /// 4096-byte string field. Safe helpers:
+    /// `nvapi::PhysicalGpu::vbios_security_info{,_v2,_v3,_ex}`.
     pub unsafe fn NvAPI_GPU_GetVbiosSecurityInfo;
 }
 
@@ -1291,4 +1489,636 @@ nvapi! {
     /// Valid GPU topologies as a bitmask (GPU-Z ctx +0x17c; pairs with
     /// `GetPerGpuTopologyStatus`).
     pub unsafe fn NvAPI_GetValidGpuTopologies(pTopologyMask: *mut u32) -> NvAPI_Status;
+}
+
+/// `NvAPI_GPU_PerfVfTablesGetInfo` V1 stamp (version 1, size 0xA0C = 2572).
+pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP: u32 = 0x0001_0A0C;
+/// Output buffer size for the V1 `PerfVfTablesGetInfo` stamp.
+pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE: usize = 0x0A0C;
+/// `NvAPI_GPU_PerfVfTablesGetInfo` V2 stamp (version 2, size 0x100C = 4108).
+pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP: u32 = 0x0002_100C;
+/// Output buffer size for the V2 `PerfVfTablesGetInfo` stamp.
+pub const NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE: usize = 0x100C;
+
+// ---------------------------------------------------------------------------
+// PCIe info / LTR / link-switch read-only wire layouts (Windows 621.40 audit)
+// ---------------------------------------------------------------------------
+
+/// `NvAPI_GPU_GetPCIEInfo` V1 stamp (version 1, size 0x64).
+pub const NV_GPU_PCIE_INFO_V1_STAMP: u32 = 0x0001_0064;
+/// `NvAPI_GPU_GetPCIEInfo` V1 buffer size.
+pub const NV_GPU_PCIE_INFO_V1_SIZE: usize = 0x64;
+/// `NvAPI_GPU_GetPCIEInfo` V2 stamp (version 2, size 0xA4).
+pub const NV_GPU_PCIE_INFO_V2_STAMP: u32 = 0x0002_00A4;
+/// `NvAPI_GPU_GetPCIEInfo` V2 buffer size.
+pub const NV_GPU_PCIE_INFO_V2_SIZE: usize = 0xA4;
+/// `NvAPI_GPU_GetPCIEInfo` V3 stamp (version 3, size 0xB0).
+pub const NV_GPU_PCIE_INFO_V3_STAMP: u32 = 0x0003_00B0;
+/// `NvAPI_GPU_GetPCIEInfo` V3 buffer size.
+pub const NV_GPU_PCIE_INFO_V3_SIZE: usize = 0xB0;
+/// `NvAPI_GPU_GetPCIEInfo` V4 stamp (version 4, size 0xB4).
+pub const NV_GPU_PCIE_INFO_V4_STAMP: u32 = 0x0004_00B4;
+/// `NvAPI_GPU_GetPCIEInfo` V4 buffer size.
+pub const NV_GPU_PCIE_INFO_V4_SIZE: usize = 0xB4;
+
+/// One V2/V3/V4 `NvAPI_GPU_GetPCIEInfo` link record (0x20 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_RECORD {
+    /// +0x00: speed code (0/2500/5000/8000/16000; overrides also 32000/64000).
+    pub speed_max: u32,
+    /// +0x04: raw B generation nibble, override value, or 0xFFFFFFFF sentinel.
+    pub gen_b: u32,
+    /// +0x08: lane count max (6-bit field).
+    pub width_max: u32,
+    /// +0x0C: opaque 2-bit B field.
+    pub flags_b: u32,
+    /// +0x10: side A speed code.
+    pub speed_a: u32,
+    /// +0x14: side A generation.
+    pub gen_a: u32,
+    /// +0x18: side A lane count (6-bit field).
+    pub width_a: u32,
+    /// +0x1C: opaque 2-bit A field.
+    pub flags_a: u32,
+}
+
+/// `NvAPI_GPU_GetPCIEInfo` V4 wire struct (0xB4 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_V4 {
+    pub version: u32,
+    pub records: [NV_GPU_PCIE_INFO_RECORD; 5],
+    pub trailer_a4: u32,
+    pub trailer_a8: u32,
+    pub flags_ac: u32,
+    pub link_state_b0: u32,
+}
+
+impl Default for NV_GPU_PCIE_INFO_V4 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_INFO_V4_STAMP,
+            records: [NV_GPU_PCIE_INFO_RECORD::default(); 5],
+            trailer_a4: 0,
+            trailer_a8: 0,
+            flags_ac: 0,
+            link_state_b0: 0,
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetPCIEInfo` V3 wire struct (0xB0 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_V3 {
+    pub version: u32,
+    pub records: [NV_GPU_PCIE_INFO_RECORD; 5],
+    pub trailer_a4: u32,
+    pub trailer_a8: u32,
+    pub flags_ac: u32,
+}
+
+impl Default for NV_GPU_PCIE_INFO_V3 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_INFO_V3_STAMP,
+            records: [NV_GPU_PCIE_INFO_RECORD::default(); 5],
+            trailer_a4: 0,
+            trailer_a8: 0,
+            flags_ac: 0,
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetPCIEInfo` V2 wire struct (0xA4 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_V2 {
+    pub version: u32,
+    pub records: [NV_GPU_PCIE_INFO_RECORD; 5],
+}
+
+impl Default for NV_GPU_PCIE_INFO_V2 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_INFO_V2_STAMP,
+            records: [NV_GPU_PCIE_INFO_RECORD::default(); 5],
+        }
+    }
+}
+
+/// Compressed V1 `NvAPI_GPU_GetPCIEInfo` record (0x18 bytes, no gen fields).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_RECORD_V1 {
+    pub speed_max: u32,
+    pub width_max: u32,
+    pub flags_b: u32,
+    pub speed_a: u32,
+    pub width_a: u32,
+    pub flags_a: u32,
+}
+
+/// `NvAPI_GPU_GetPCIEInfo` V1 wire struct (0x64 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_INFO_V1 {
+    pub version: u32,
+    pub records: [NV_GPU_PCIE_INFO_RECORD_V1; 4],
+}
+
+impl Default for NV_GPU_PCIE_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_INFO_V1_STAMP,
+            records: [NV_GPU_PCIE_INFO_RECORD_V1::default(); 4],
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetPCIELtrInfo` V1 stamp (version 1, size 0x10).
+pub const NV_GPU_PCIE_LTR_INFO_V1_STAMP: u32 = 0x0001_0010;
+/// `NvAPI_GPU_GetPCIELtrInfo` V1 buffer size.
+pub const NV_GPU_PCIE_LTR_INFO_V1_SIZE: usize = 0x10;
+
+/// `NvAPI_GPU_GetPCIELtrInfo` V1 wire struct (0x10 bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_LTR_INFO_V1 {
+    pub version: u32,
+    pub flags: u8,
+    pub _pad0: u8,
+    pub value_a: u16,
+    pub scale_a: u8,
+    pub _pad1: u8,
+    pub value_b: u16,
+    pub scale_b: u8,
+    pub _pad2: [u8; 3],
+}
+
+impl Default for NV_GPU_PCIE_LTR_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_LTR_INFO_V1_STAMP,
+            flags: 0,
+            _pad0: 0,
+            value_a: 0,
+            scale_a: 0,
+            _pad1: 0,
+            value_b: 0,
+            scale_b: 0,
+            _pad2: [0; 3],
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` V1 stamp (version 1, size 0x0C).
+pub const NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP: u32 = 0x0001_000C;
+/// `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` V1 buffer size.
+pub const NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_SIZE: usize = 0x0C;
+
+/// `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` V1 wire struct (0x0C bytes).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1 {
+    pub version: u32,
+    pub value_a: u32,
+    pub value_b: u32,
+}
+
+impl Default for NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1_STAMP,
+            value_a: 0,
+            value_b: 0,
+        }
+    }
+}
+
+/// `NvAPI_GPU_GetVbiosOemInfo` V1 stamp (version 1, size 0xC4).
+pub const NV_GPU_VBIOS_OEM_INFO_V1_STAMP: u32 = 0x0001_00C4;
+/// `NvAPI_GPU_GetVbiosOemInfo` V1 buffer size.
+pub const NV_GPU_VBIOS_OEM_INFO_V1_SIZE: usize = 0xC4;
+
+/// `NvAPI_GPU_GetVbiosOemInfo` V1 wire struct (0xC4 bytes).
+///
+/// 621.40 handler `0x1801AA3A0` requires the exact stamp
+/// [`NV_GPU_VBIOS_OEM_INFO_V1_STAMP`] and copies three 64-byte strings into
+/// `slot0`, `slot2`, and `slot3` (RM block slots 0, 2, 3; slot 1 is skipped).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct NV_GPU_VBIOS_OEM_INFO_V1 {
+    pub version: NvVersion,
+    pub slot0: NvAPI_ShortString,
+    pub slot2: NvAPI_ShortString,
+    pub slot3: NvAPI_ShortString,
+}
+
+impl Default for NV_GPU_VBIOS_OEM_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_VBIOS_OEM_INFO_V1_STAMP),
+            slot0: NvAPI_ShortString::default(),
+            slot2: NvAPI_ShortString::default(),
+            slot3: NvAPI_ShortString::default(),
+        }
+    }
+}
+
+nvapi! {
+    pub type GPU_GetPCIEInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIEInfo` (ID `0xe3795199`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0xb990`; accepted_stamps `0x10064|0x200A4|0x300B0|0x400B4`;
+    /// rm_cmd `0x7000023 -> RM 0x20801823 + gdi32!D3DKMTEscape`.
+    ///
+    /// ABI (Windows 621.40 handler `0x18019EE70`): `(hGpu, pParams)` with exact
+    /// stamp ladder V1 `0x10064` (0x64 B, 4 compressed records), V2 `0x200A4`
+    /// (0xA4 B), V3 `0x300B0` (0xB0 B), V4 `0x400B4` (0xB4 B, 5 records +
+    /// trailer + link state). Zero-init and pre-fill the intended stamp, one
+    /// call per tier. The handler masks widths to 6 bits and flags to 2 bits;
+    /// gen fields may carry `0xFFFFFFFF` sentinels. V3/V4 may return OK with a
+    /// zero trailer when the trailing D3DKMTEscape fails.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::pcie_info`
+    /// (`nvapi::hi::Gpu::pcie_info`). The `SetPCIELtrInfo` and Clear* siblings
+    /// remain raw-only mutating surfaces.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// buffer of the accepted versioned struct. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPCIEInfo;
+}
+
+nvapi! {
+    pub type GPU_GetPCIELinkSwitchErrorInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (ID `0xa96bddf9`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x100c0`; accepted_stamps `0x1000C`;
+    /// rm_cmd `0x7000023 -> RM 0x20801823 (subcmd 0x1A then 0x19)`.
+    ///
+    /// ABI (Windows 621.40 handler `0x18019FA00`): `(hGpu, pParams)`, exact
+    /// stamp `0x1000C` (12 B): version + two opaque u32 values. Zero-init the
+    /// 12-byte struct before calling; a non-OK status can leave a partial
+    /// `value_a` in the caller buffer, so discard partial output on error.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::pcie_link_switch_error_info`
+    /// (`nvapi::hi::Gpu::pcie_link_switch_error_info`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// `NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPCIELinkSwitchErrorInfo;
+}
+
+nvapi! {
+    pub type GPU_GetPCIELtrInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPCIELtrInfo` (ID `0xd662113a`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0xe770`; accepted_stamps `0x10010`;
+    /// rm_cmd `0x700018E -> RM 0x20801817 (0xC)`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801A0100`): `(hGpu, pParams)`, exact
+    /// stamp `0x10010` (16 B). The handler writes flags bits 0..2 and leaves
+    /// bits 3..7 and explicit padding untouched, so zero-init the full struct
+    /// before every call. The companion `NvAPI_GPU_SetPCIELtrInfo` is raw-only
+    /// and mutating.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::pcie_ltr_info`
+    /// (`nvapi::hi::Gpu::pcie_ltr_info`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// `NV_GPU_PCIE_LTR_INFO_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPCIELtrInfo;
+}
+
+nvapi! {
+    pub type GPU_GetPerfClockControlFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pOut0: *mut u32, pOut1: *mut u32, pOut2: *mut u32) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetPerfClockControl` (ID `0x77d8f573`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0x72890`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    ///
+    /// ABI (620.73.04 shim handler `0x72890`): `(hPhysicalGpu, pOut0, pOut1, pOut2)`.
+    /// All three output pointers are optional (NULL is skipped); there is no version
+    /// stamp gate. Live GB10 status 0 outputs `(out0=1, out1=1, out2=0)` from RM
+    /// control `0x2080a020` (response 3); field semantics are not decoded.
+    /// Safe read-only helper: `nvapi::PhysicalGpu::perf_clock_control`
+    /// (`nvapi::hi::Gpu::perf_clock_control`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
+    /// for the handler's expected versioned struct, and the handler accepts the
+    /// supplied stamp/layout. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetPerfClockControl;
+}
+
+nvapi! {
+    pub type GPU_GetVbiosMxmVersionFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosMxmVersion` (ID `0xe1d5daba`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0xd010`; accepted_stamps `Win621.40: none (raw u32 out)`;
+    /// rm_cmd `Win621.40: 0x70000020 -> RM 0x20800802 BIOS_GET_INFO index 6`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801AA0C0`): `(hGpu, pVersion*)` where
+    /// the second argument is a raw `*mut u32`, NOT a versioned struct and has
+    /// no stamp gate. The handler writes one LE dword (private BIOS_GET_INFO
+    /// index 6) and writes nothing on error. `0` does not prove non-MXM and
+    /// units/packing are unknown.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::vbios_mxm_version`
+    /// (`nvapi::hi::Gpu::vbios_mxm_version`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pVersion` points to a valid
+    /// 4-byte writable output. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetVbiosMxmVersion;
+}
+
+nvapi! {
+    pub type GPU_GetVbiosOemInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut c_void) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_GetVbiosOemInfo` (ID `0xbca92ad5`; family `Get`).
+    ///
+    /// Audit matrix: handler_va `0xcea0`; accepted_stamps `0x100C4`;
+    /// rm_cmd `0x70000DF -> RM 0x20800807 (0x100)`.
+    ///
+    /// ABI (Windows 621.40 handler `0x1801AA3A0`): `(hGpu, pParams)`, exact
+    /// stamp `0x100C4` (196 B): version + three 64-byte `NvAPI_ShortString`
+    /// fields at `+0x04` (slot0), `+0x44` (slot2), `+0x84` (slot3). The
+    /// handler does not clear the caller struct and `strncpy_s` leaves bytes
+    /// after the terminating NUL untouched, so zero-init the full
+    /// `NV_GPU_VBIOS_OEM_INFO_V1` before calling. Slot names remain neutral
+    /// until live comparison with the offline VBIOS parser.
+    ///
+    /// Safe read-only helper: `nvapi::PhysicalGpu::vbios_oem_info`
+    /// (`nvapi::hi::Gpu::vbios_oem_info`).
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, and `pParams` points to a zeroed
+    /// `NV_GPU_VBIOS_OEM_INFO_V1`. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_GetVbiosOemInfo;
+}
+
+nvstruct! {
+    /// `NvAPI_GPU_PerfVfTablesGetInfo` V1 wire struct (0x0A0C = 2572 bytes).
+    ///
+    /// Exact stamp [`NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP`] (`0x10A0C` /
+    /// version 1). The handler leaves the version dword as supplied, writes
+    /// the primary count at `+0x04` (capped at 64) and the secondary count
+    /// at `+0x408` (capped at 64 for V1), and fills two unmodeled entry
+    /// tables. `table0` (`+0x08..+0x408`) and `tail` (`+0x40C..end`) are
+    /// opaque; do not invent record offsets.
+    pub struct NV_GPU_PERF_VF_TABLES_GET_INFO_V1 {
+        pub version: NvVersion,
+        /// Primary table count written at `+0x04` (handler caps at 64).
+        pub count: u32,
+        /// Opaque primary table region (`+0x08..+0x408`), 1024 bytes.
+        pub table0: Padding<[u8; 0x400]>,
+        /// Secondary table count written at `+0x408` (<=64 for V1).
+        pub secondary_count: u32,
+        /// Opaque trailing region (`+0x40C..end`), 0x600 bytes.
+        pub tail: Array<[u8; 0x600]>,
+    }
+}
+
+impl Default for NV_GPU_PERF_VF_TABLES_GET_INFO_V1 {
+    fn default() -> Self {
+        Self {
+            version: NvVersion::with_version(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP),
+            count: 0,
+            table0: Padding::default(),
+            secondary_count: 0,
+            tail: Padding::default(),
+        }
+    }
+}
+
+nvstruct! {
+    /// `NvAPI_GPU_PerfVfTablesGetInfo` V2 wire struct (0x100C = 4108 bytes).
+    ///
+    /// Exact stamp [`NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP`] (`0x2100C` /
+    /// version 2), the preferred/default tier. Same header offsets as V1:
+    /// primary count at `+0x04` (<=64) and secondary count at `+0x408`
+    /// (<=128 for V2); entry tables remain opaque (`table0` is 1024 bytes,
+    /// `tail` is 0xC00 bytes).
+    pub struct NV_GPU_PERF_VF_TABLES_GET_INFO_V2 {
+        pub version: NvVersion,
+        /// Primary table count written at `+0x04` (handler caps at 64).
+        pub count: u32,
+        /// Opaque primary table region (`+0x08..+0x408`), 1024 bytes.
+        pub table0: Padding<[u8; 0x400]>,
+        /// Secondary table count written at `+0x408` (<=128 for V2).
+        pub secondary_count: u32,
+        /// Opaque trailing region (`+0x40C..end`), 0xC00 bytes.
+        pub tail: Array<[u8; 0xC00]>,
+    }
+}
+
+nvversion! { NV_GPU_PERF_VF_TABLES_GET_INFO_V1(1) = 0x0A0C }
+nvversion! { @=NV_GPU_PERF_VF_TABLES_GET_INFO NV_GPU_PERF_VF_TABLES_GET_INFO_V2(2) = 0x100C }
+
+nvapi! {
+    pub type GPU_PerfVfTablesGetInfoFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, pParams: *mut NV_GPU_PERF_VF_TABLES_GET_INFO) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_PerfVfTablesGetInfo` (ID `0x3f475f9b`; family `PerfVf`).
+    ///
+    /// 621.40 handler `0x1802B3FC0` (earlier 620.73.04 shim `0x6dfa0`):
+    /// `(hPhysicalGpu, pParams)`. The caller-struct stamp gate at `+0`
+    /// accepts exactly V1 `0x10A0C` (0x0A0C = 2572 B) or V2 `0x2100C`
+    /// (0x100C = 4108 B), otherwise returns `-9`. The output version dword
+    /// stays as supplied, the handler writes the primary count at `+0x04`
+    /// (<=64) and the secondary count at `+0x408` (<=64 V1 / <=128 V2);
+    /// the two entry-record tables are unmodeled opaque payload.
+    /// [`NV_GPU_PERF_VF_TABLES_GET_INFO`] is the V2 default alias and its
+    /// `Default` writes `0x2100C`; [`NV_GPU_PERF_VF_TABLES_GET_INFO_V1::default`]
+    /// writes `0x10A0C`. Live GB10: both stamps status 0 with empty output;
+    /// RM candidates `0x2080a0a0`, `0x2080a0a1`.
+    /// Safe structured read-only helper (raw counts + raw buffer):
+    /// `nvapi::PhysicalGpu::perf_vf_tables_info`.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` (when present) is a valid handle, `pParams` points to
+    /// a writable struct matching the supplied stamp/layout, and the handler
+    /// accepts the stamp. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_PerfVfTablesGetInfo;
+}
+
+// Compile-time layout pins for PCIe/VBIOS/VF wire structs staged in this module.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<NV_GPU_PCIE_INFO_RECORD>() == 0x20);
+    assert!(size_of::<NV_GPU_PCIE_INFO_V4>() == 0xB4);
+    assert!(size_of::<NV_GPU_PCIE_INFO_V3>() == 0xB0);
+    assert!(size_of::<NV_GPU_PCIE_INFO_V2>() == 0xA4);
+    assert!(size_of::<NV_GPU_PCIE_INFO_V1>() == 0x64);
+    assert!(size_of::<NV_GPU_PCIE_INFO_RECORD_V1>() == 0x18);
+    assert!(offset_of!(NV_GPU_PCIE_INFO_V4, records) == 0x04);
+    assert!(offset_of!(NV_GPU_PCIE_INFO_V4, trailer_a4) == 0xA4);
+    assert!(offset_of!(NV_GPU_PCIE_INFO_V4, trailer_a8) == 0xA8);
+    assert!(offset_of!(NV_GPU_PCIE_INFO_V4, flags_ac) == 0xAC);
+    assert!(offset_of!(NV_GPU_PCIE_INFO_V4, link_state_b0) == 0xB0);
+    assert!(size_of::<NV_GPU_PCIE_LTR_INFO_V1>() == 0x10);
+    assert!(offset_of!(NV_GPU_PCIE_LTR_INFO_V1, flags) == 4);
+    assert!(offset_of!(NV_GPU_PCIE_LTR_INFO_V1, value_a) == 6);
+    assert!(offset_of!(NV_GPU_PCIE_LTR_INFO_V1, scale_a) == 8);
+    assert!(offset_of!(NV_GPU_PCIE_LTR_INFO_V1, value_b) == 10);
+    assert!(offset_of!(NV_GPU_PCIE_LTR_INFO_V1, scale_b) == 12);
+    assert!(size_of::<NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1>() == 0x0C);
+    assert!(offset_of!(NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1, value_a) == 4);
+    assert!(offset_of!(NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1, value_b) == 8);
+    assert!(size_of::<NV_GPU_VBIOS_OEM_INFO_V1>() == 0xC4);
+    assert!(offset_of!(NV_GPU_VBIOS_OEM_INFO_V1, version) == 0x00);
+    assert!(offset_of!(NV_GPU_VBIOS_OEM_INFO_V1, slot0) == 0x04);
+    assert!(offset_of!(NV_GPU_VBIOS_OEM_INFO_V1, slot2) == 0x44);
+    assert!(offset_of!(NV_GPU_VBIOS_OEM_INFO_V1, slot3) == 0x84);
+    assert!(size_of::<NV_GPU_VBIOS_SECURITY_INFO>() == 0x0C);
+    assert!(size_of::<NV_GPU_VBIOS_SECURITY_INFO_V2>() == 0x1010);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, version) == 0x00);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, status) == 0x04);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, mode) == 0x05);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, day) == 0x06);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, month) == 0x07);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, year) == 0x08);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, reserved0) == 0x0A);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, second_day) == 0x0C);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, second_month) == 0x0D);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, second_year) == 0x0E);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V2, esc_data_oem_info) == 0x10);
+    assert!(size_of::<NV_GPU_VBIOS_SECURITY_INFO_V3>() == 0x1014);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, version) == 0x00);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, status) == 0x04);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, mode) == 0x05);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, day) == 0x06);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, month) == 0x07);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, year) == 0x08);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, second_day) == 0x0A);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, second_month) == 0x0B);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, second_year) == 0x0C);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, esc_data_oem_info) == 0x0E);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, subcmd11_low16) == 0x100E);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, aux_24_word) == 0x1010);
+    assert!(offset_of!(NV_GPU_VBIOS_SECURITY_INFO_V3, reserved0) == 0x1012);
+    assert!(size_of::<NV_GPU_VBIOS_IMAGE>() == 16);
+    assert!(offset_of!(NV_GPU_VBIOS_IMAGE, version) == 0x00);
+    assert!(offset_of!(NV_GPU_VBIOS_IMAGE, size) == 0x04);
+    assert!(offset_of!(NV_GPU_VBIOS_IMAGE, pImage) == 0x08);
+    assert!(size_of::<NV_GPU_PERF_VF_TABLES_GET_INFO_V1>() == 0x0A0C);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1, version) == 0x00);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1, count) == 0x04);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1, table0) == 0x08);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1, secondary_count) == 0x408);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1, tail) == 0x40C);
+    assert!(size_of::<NV_GPU_PERF_VF_TABLES_GET_INFO_V2>() == 0x100C);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2, version) == 0x00);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2, count) == 0x04);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2, table0) == 0x08);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2, secondary_count) == 0x408);
+    assert!(offset_of!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2, tail) == 0x40C);
+};
+
+#[cfg(test)]
+mod promoted_gpu_wire_tests {
+    use super::*;
+
+    #[test]
+    fn promoted_gpu_wire_defaults_pin_exact_stamps() {
+        assert_eq!(NV_GPU_PCIE_INFO_V4::default().version, 0x0004_00B4);
+        assert_eq!(NV_GPU_PCIE_INFO_V3::default().version, 0x0003_00B0);
+        assert_eq!(NV_GPU_PCIE_INFO_V2::default().version, 0x0002_00A4);
+        assert_eq!(NV_GPU_PCIE_INFO_V1::default().version, 0x0001_0064);
+        assert_eq!(NV_GPU_PCIE_LTR_INFO_V1::default().version, 0x0001_0010);
+        assert_eq!(
+            NV_GPU_PCIE_LINK_SWITCH_ERROR_INFO_V1::default().version,
+            0x0001_000C
+        );
+        assert_eq!(
+            NV_GPU_VBIOS_OEM_INFO_V1::default().version.data,
+            NV_GPU_VBIOS_OEM_INFO_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VBIOS_SECURITY_INFO_V2::default().version.data,
+            NV_GPU_VBIOS_SECURITY_INFO_V2_STAMP
+        );
+        assert_eq!(
+            NV_GPU_VBIOS_SECURITY_INFO_V3::default().version.data,
+            NV_GPU_VBIOS_SECURITY_INFO_V3_STAMP
+        );
+    }
+
+    #[test]
+    fn vbios_image_stamps_and_constructors_pin_literals() {
+        use crate::nvapi::{NvVersion, StructVersion};
+
+        assert_eq!(NV_GPU_VBIOS_IMAGE_V1_STAMP, 0x10008);
+        assert_eq!(NV_GPU_VBIOS_IMAGE_V1_SIZE, 0x10000);
+        assert_eq!(NV_GPU_VBIOS_IMAGE_V2_STAMP, 0x20010);
+        assert_eq!(NV_GPU_VBIOS_IMAGE_V2_SIZE, 0xFA000);
+
+        let v1 = NV_GPU_VBIOS_IMAGE::v1(0x10000, 0x1234);
+        assert_eq!(v1.version.data, 0x10008);
+        assert_eq!(v1.size, 0x10000);
+        assert_eq!(v1.pImage, 0x1234);
+        let v2 = NV_GPU_VBIOS_IMAGE::v2(0xFA000, 0x5678);
+        assert_eq!(v2.version.data, 0x20010);
+        assert_eq!(v2.size, 0xFA000);
+        assert_eq!(v2.pImage, 0x5678);
+        assert_eq!(NV_GPU_VBIOS_IMAGE::default().version.data, 0x20010);
+
+        // V1 is the anomalous literal stamp: the size|version formula
+        // yields 0x10010 (rejected by the handler), so the constant and
+        // constructors must not be derived from with_struct.
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_VBIOS_IMAGE>(1).data,
+            0x10010
+        );
+        assert_ne!(
+            NvVersion::with_struct::<NV_GPU_VBIOS_IMAGE>(1).data,
+            NV_GPU_VBIOS_IMAGE_V1_STAMP
+        );
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_VBIOS_IMAGE>(2).data,
+            0x20010
+        );
+        assert_eq!(
+            <NV_GPU_VBIOS_IMAGE as StructVersion<1>>::NVAPI_VERSION.data,
+            NV_GPU_VBIOS_IMAGE_V1_STAMP
+        );
+        assert_eq!(
+            <NV_GPU_VBIOS_IMAGE as StructVersion<2>>::NVAPI_VERSION.data,
+            NV_GPU_VBIOS_IMAGE_V2_STAMP
+        );
+        assert_eq!(
+            <NV_GPU_VBIOS_IMAGE as StructVersion>::NVAPI_VERSION.data,
+            NV_GPU_VBIOS_IMAGE_V2_STAMP
+        );
+    }
+
+    #[test]
+    fn perf_vf_tables_stamps_and_defaults_pin() {
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_STAMP, 0x10A0C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V1_SIZE, 0x0A0C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_STAMP, 0x2100C);
+        assert_eq!(NV_GPU_PERF_VF_TABLES_GET_INFO_V2_SIZE, 0x100C);
+        assert_eq!(
+            NV_GPU_PERF_VF_TABLES_GET_INFO_V1::default().version.data,
+            0x10A0C
+        );
+        assert_eq!(
+            NV_GPU_PERF_VF_TABLES_GET_INFO_V2::default().version.data,
+            0x2100C
+        );
+        assert_eq!(
+            NV_GPU_PERF_VF_TABLES_GET_INFO::default().version.data,
+            0x2100C
+        );
+    }
 }

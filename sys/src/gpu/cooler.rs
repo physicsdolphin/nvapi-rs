@@ -1165,25 +1165,122 @@ pub mod undocumented {
     // ------------------------------------------------------------------
     pub const NV_GPU_FAN_POLICY_CONTROL_SIZE: usize = 0x14AC;
     pub const NV_GPU_FAN_POLICY_CONTROL_MAGIC: u32 = 0x214AC;
-    /// Byte offset of the per-curve reset bitmask within the FanPolicy block.
+    /// V2 magic alias (`0x214AC`): matches
+    /// [`NV_GPU_FAN_POLICY_CONTROL_MAGIC`].
+    pub const NV_GPU_FAN_POLICY_CONTROL_V2_MAGIC: u32 = 0x214AC;
+    /// V2 block size (`0x14AC` bytes).
+    pub const NV_GPU_FAN_POLICY_CONTROL_V2_SIZE: usize = 0x14AC;
+    /// V1 magic (`0x10EAC` = size 0xEAC | version 1) accepted alongside V2
+    /// by the 621.40 `FanPolicy{Get,Set}Control` handlers.
+    pub const NV_GPU_FAN_POLICY_CONTROL_V1_MAGIC: u32 = 0x10EAC;
+    /// V1 block size (`0xEAC` bytes).
+    pub const NV_GPU_FAN_POLICY_CONTROL_V1_SIZE: usize = 0xEAC;
+    /// Byte offset of the per-curve reset bitmask within the V2 FanPolicy block.
     pub const NV_GPU_FAN_POLICY_OFF_RESET_MASK: usize = 0x04;
-    /// Byte offset of the flag dword (bit0 = apply/reset marker).
+    /// Byte offset of the flag dword (bit0 = apply/reset marker) within the V2
+    /// FanPolicy block.
     pub const NV_GPU_FAN_POLICY_OFF_FLAGS: usize = 0x08;
 
-    nvapi! {
-        pub type GPU_FanPolicyGetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPolicy: *mut u8) -> NvAPI_Status;
+    nvstruct! {
+        /// FanPolicy control V1 block (structure magic `0x10EAC`, `0xEAC` B).
+        ///
+        /// 621.40 handlers `0x1801F8E70` (GetControl) and `0x1801F9E80`
+        /// (SetControl) accept both V2 magic `0x214AC` and this V1 magic
+        /// `0x10EAC` at `+0`; other stamps return -9. The V1 branch differs
+        /// from V2 (the handler's extra field copies are V2-only). Only the
+        /// magic and total size are proven for V1; the payload is opaque.
+        pub struct NV_GPU_FAN_POLICY_CONTROL_V1 {
+            /// Structure magic — `0x10EAC`.
+            pub version: u32,
+            /// Opaque payload (`0xEA8` bytes); not decoded.
+            pub payload: Array<[u8; 0xEAC - 4]>,
+        }
+    }
 
-        /// Undocumented (NDA 0x0FE87B7F). Fills the full fan-policy block
-        /// (magic 0x214AC, 0x14AC bytes). RE'd from ref tool 2's resetFanCurve.
+    impl NV_GPU_FAN_POLICY_CONTROL_V1 {
+        /// The `0x10EAC` structure magic for the V1 FanPolicy block.
+        pub const MAGIC: u32 = NV_GPU_FAN_POLICY_CONTROL_V1_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_POLICY_CONTROL_V1 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    nvstruct! {
+        /// FanPolicy control V2 block (structure magic `0x214AC` = size
+        /// 0x14AC | version 2).
+        ///
+        /// Layout RE'd from ref tool 2's `resetFanCurve` and cross-checked
+        /// against the impl.dll fallback:
+        ///   `+0x00` magic `0x214AC`, `+0x04` reset bitmask (bit N = reset
+        ///   curve slot N), `+0x08` flag dword (bit0 = apply), `+0x0C..`
+        ///   opaque driver-filled policy data.
+        pub struct NV_GPU_FAN_POLICY_CONTROL_V2 {
+            /// Structure magic — `0x214AC`.
+            pub version: u32,
+            /// Reset bitmask at `+0x04`: bit N set = reset curve slot N.
+            pub reset_mask: u32,
+            /// Flag dword at `+0x08`: bit0 is the apply/reset marker.
+            pub flags: u32,
+            /// Opaque driver-filled policy data (`+0x0C..+0x14AC`, 0x14A0 B).
+            pub payload: Array<[u8; 0x14AC - 12]>,
+        }
+    }
+
+    impl NV_GPU_FAN_POLICY_CONTROL_V2 {
+        /// The `0x214AC` structure magic for the V2 FanPolicy block.
+        pub const MAGIC: u32 = NV_GPU_FAN_POLICY_CONTROL_V2_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_POLICY_CONTROL_V2 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Default versionless alias used by the FanPolicy function signatures;
+    /// pins the preferred V2 layout (`0x214AC`). Callers using the V1 stamp
+    /// cast to `NV_GPU_FAN_POLICY_CONTROL_V1`.
+    pub type NV_GPU_FAN_POLICY_CONTROL = NV_GPU_FAN_POLICY_CONTROL_V2;
+
+    nvapi! {
+        pub type GPU_FanPolicyGetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPolicy: *mut NV_GPU_FAN_POLICY_CONTROL) -> NvAPI_Status;
+
+        /// Undocumented (NDA 0x0FE87B7F). Fills the full fan-policy block.
+        ///
+        /// 621.40 handler `0x1801F8E70` accepts structure magic `0x214AC`
+        /// (`NV_GPU_FAN_POLICY_CONTROL_V2_MAGIC`, V2, 0x14AC B) and V1 magic
+        /// `0x10EAC` (`NV_GPU_FAN_POLICY_CONTROL_V1_MAGIC`, V1, 0xEAC B) at
+        /// `+0`; other stamps return -9. V1 branch differs from V2 (extra
+        /// fields are copied only for V2). RE'd from ref tool 2's resetFanCurve.
         pub unsafe fn NvAPI_GPU_FanPolicyGetControl;
     }
 
     nvapi! {
-        pub type GPU_FanPolicySetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPolicy: *const u8) -> NvAPI_Status;
+        pub type GPU_FanPolicySetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pPolicy: *const NV_GPU_FAN_POLICY_CONTROL) -> NvAPI_Status;
 
         /// Undocumented (NDA 0x2B2A2A45). Writes the full fan-policy block;
-        /// a set bit in the +0x04 bitmask resets that curve slot to factory.
-        /// RE'd from ref tool 2's resetFanCurve.
+        /// a set bit in the V2 `+0x04` bitmask resets that curve slot to
+        /// factory.
+        ///
+        /// 621.40 handler `0x1801F9E80` accepts both V2 magic `0x214AC`
+        /// (`0x14AC` B) and V1 magic `0x10EAC` (`0xEAC` B) at `+0`; other
+        /// stamps return -9. V1 branch differs from V2. RE'd from ref tool 2's
+        /// resetFanCurve.
         pub unsafe fn NvAPI_GPU_FanPolicySetControl;
     }
 
@@ -1234,14 +1331,26 @@ pub mod undocumented {
     // ------------------------------------------------------------------
     pub const NV_GPU_FAN_COOLER_INFO_MAGIC: u32 = 0x108A8;
     pub const NV_GPU_FAN_COOLER_INFO_SIZE: usize = 0x8A8;
+    /// V1 alias for the FanCooler info magic (`0x108A8`).
+    pub const NV_GPU_FAN_COOLER_INFO_V1_MAGIC: u32 = 0x108A8;
+    /// V1 FanCooler info size (`0x8A8` bytes).
+    pub const NV_GPU_FAN_COOLER_INFO_V1_SIZE: usize = 0x8A8;
     pub const NV_GPU_FAN_COOLER_STATUS_MAGIC: u32 = 0x210A8;
     pub const NV_GPU_FAN_COOLER_STATUS_SIZE: usize = 0x10A8;
+    /// V2 status magic alias (`0x210A8`).
+    pub const NV_GPU_FAN_COOLER_STATUS_V2_MAGIC: u32 = 0x210A8;
+    /// V2 FanCooler status size (`0x10A8` bytes).
+    pub const NV_GPU_FAN_COOLER_STATUS_V2_SIZE: usize = 0x10A8;
     /// V1 status stamp (0x108A8, 2216 B) — version-pass only on fanless
     /// GB10 (-104); same per-cooler dword geometry within buffer bounds.
     pub const NV_GPU_FAN_COOLER_STATUS_V1_MAGIC: u32 = 0x108A8;
     pub const NV_GPU_FAN_COOLER_STATUS_V1_SIZE: usize = 0x8A8;
     pub const NV_GPU_FAN_COOLER_CONTROL_MAGIC: u32 = 0x210AC;
     pub const NV_GPU_FAN_COOLER_CONTROL_SIZE: usize = 0x10AC;
+    /// V2 control magic alias (`0x210AC`).
+    pub const NV_GPU_FAN_COOLER_CONTROL_V2_MAGIC: u32 = 0x210AC;
+    /// V2 FanCooler control size (`0x10AC` bytes).
+    pub const NV_GPU_FAN_COOLER_CONTROL_V2_SIZE: usize = 0x10AC;
     /// V1 control stamp (0x10A2C, 2604 B) — version-pass then -104 on
     /// fanless GB10; capacity limited by the 2604-byte buffer.
     pub const NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC: u32 = 0x10A2C;
@@ -1271,44 +1380,360 @@ pub mod undocumented {
     pub const NV_GPU_FAN_COOLER_OFF_ST_CURRENT: usize = 19 * 4; // dword 19 (current speed)
     pub const NV_GPU_FAN_COOLER_OFF_ST_PWM: usize = 24 * 4; // dword 24 (current PWM Q16)
 
+    nvstruct! {
+        /// Private FanCooler info block (structure magic `0x108A8`,
+        /// `0x8A8` = 2216 B).
+        ///
+        /// 621.40 handler `0x1801F74E0` gates on magic `0x108A8` at `+0`
+        /// (else -9). `+0x04` is a 32-bit cooler presence mask (bit i = cooler
+        /// i exists, NOT a count); the remaining payload is opaque.
+        pub struct NV_GPU_FAN_COOLER_INFO_V1 {
+            /// Structure magic — `0x108A8`.
+            pub version: u32,
+            /// Cooler presence mask at `+0x04`.
+            pub cooler_mask: u32,
+            /// Opaque payload (`+0x08..+0x8A8`, 0x8A0 B); not decoded.
+            pub payload: Array<[u8; 0x8A8 - 8]>,
+        }
+    }
+
+    impl NV_GPU_FAN_COOLER_INFO_V1 {
+        /// The `0x108A8` structure magic for `FanCoolerGetInfo`.
+        pub const MAGIC: u32 = NV_GPU_FAN_COOLER_INFO_V1_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_COOLER_INFO_V1 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Default alias for the FanCooler info block (V1 only).
+    pub type NV_GPU_FAN_COOLER_INFO = NV_GPU_FAN_COOLER_INFO_V1;
+
+    nvstruct! {
+        /// Private FanCooler control V1 block (structure magic `0x10A2C`,
+        /// `0xA2C` = 2604 B).
+        ///
+        /// 621.40 handlers `0x1801F6F60` (GetControl) and `0x1801F7F90`
+        /// (SetControl) accept both V2 magic `0x210AC` and this V1 magic
+        /// `0x10A2C` at `+0`; other stamps return -9. The V1 branch skips the
+        /// extra field copies done for V2. Only magic and size are proven for
+        /// V1; the payload is opaque.
+        pub struct NV_GPU_FAN_COOLER_CONTROL_V1 {
+            /// Structure magic — `0x10A2C`.
+            pub version: u32,
+            /// Second header dword at `+4`; not decoded for V1.
+            pub header: u32,
+            /// Opaque payload (`+0x08..+0xA2C`, 0xA24 B); not decoded.
+            pub payload: Array<[u8; 0xA2C - 8]>,
+        }
+    }
+
+    impl NV_GPU_FAN_COOLER_CONTROL_V1 {
+        /// The `0x10A2C` structure magic for the V1 FanCooler control block.
+        pub const MAGIC: u32 = NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_COOLER_CONTROL_V1 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    nvstruct! {
+        /// Private FanCooler control V2 block (structure magic `0x210AC`,
+        /// `0x10AC` = 4268 B).
+        ///
+        /// 621.40 handlers `0x1801F6F60` (GetControl) and `0x1801F7F90`
+        /// (SetControl) gate on `0x210AC` at `+0` (V1 `0x10A2C` is also
+        /// accepted). `+0x04` is the cooler mask copied from info `+0x04`;
+        /// per-cooler fields use the 33-dword (`0x84`) stride documented by
+        /// the `NV_GPU_FAN_COOLER_OFF_*` constants, which overlaps the header
+        /// (ref tool 2 arithmetic). The payload after the mask is opaque here;
+        /// use the offset constants to address fields.
+        pub struct NV_GPU_FAN_COOLER_CONTROL_V2 {
+            /// Structure magic — `0x210AC`.
+            pub version: u32,
+            /// Cooler mask at `+0x04` (copied from info `+0x04`).
+            pub cooler_mask: u32,
+            /// Opaque payload (`+0x08..+0x10AC`, 0x10A4 B); per-cooler
+            /// fields are addressed through `NV_GPU_FAN_COOLER_OFF_*` from the
+            /// struct base (the header overlaps entry 0's first two dwords).
+            pub payload: Array<[u8; 0x10AC - 8]>,
+        }
+    }
+
+    impl NV_GPU_FAN_COOLER_CONTROL_V2 {
+        /// The `0x210AC` structure magic for the V2 FanCooler control block.
+        pub const MAGIC: u32 = NV_GPU_FAN_COOLER_CONTROL_V2_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_COOLER_CONTROL_V2 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Default versionless alias used by the FanCooler control signatures;
+    /// pins the preferred V2 layout (`0x210AC`). Callers using the V1 stamp
+    /// cast to `NV_GPU_FAN_COOLER_CONTROL_V1`.
+    pub type NV_GPU_FAN_COOLER_CONTROL = NV_GPU_FAN_COOLER_CONTROL_V2;
+
+    nvstruct! {
+        /// Private FanCooler status V1 block (structure magic `0x108A8`,
+        /// `0x8A8` = 2216 B).
+        ///
+        /// 621.40 handler `0x1801F7A60` accepts both V2 magic `0x210A8` and
+        /// V1 magic `0x108A8` at `+0`; other stamps return -9. The V1 branch
+        /// differs from V2 at `0x1801F7E61`/`0x1801F7E84`. Only magic and size
+        /// are proven for V1; the payload is opaque.
+        pub struct NV_GPU_FAN_COOLER_STATUS_V1 {
+            /// Structure magic — `0x108A8`.
+            pub version: u32,
+            /// Second header dword at `+4`; not decoded for V1.
+            pub header: u32,
+            /// Opaque payload (`+0x08..+0x8A8`, 0x8A0 B); not decoded.
+            pub payload: Array<[u8; 0x8A8 - 8]>,
+        }
+    }
+
+    impl NV_GPU_FAN_COOLER_STATUS_V1 {
+        /// The `0x108A8` structure magic for the V1 FanCooler status block.
+        pub const MAGIC: u32 = NV_GPU_FAN_COOLER_STATUS_V1_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_COOLER_STATUS_V1 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    nvstruct! {
+        /// Private FanCooler status V2 block (structure magic `0x210A8`,
+        /// `0x10A8` = 4264 B).
+        ///
+        /// 621.40 handler `0x1801F7A60` gates on `0x210A8` at `+0` (V1
+        /// `0x108A8` is also accepted). The per-cooler fields use the same
+        /// 33-dword (`0x84`) stride as the control block: dword 10 tach type,
+        /// dword 19 current speed (driver scale), dword 24 current PWM (Q16).
+        /// The payload after the header is opaque here; use the
+        /// `NV_GPU_FAN_COOLER_OFF_ST_*` constants from the struct base.
+        pub struct NV_GPU_FAN_COOLER_STATUS_V2 {
+            /// Structure magic — `0x210A8`.
+            pub version: u32,
+            /// Second header dword at `+4`; semantics not decoded.
+            pub header: u32,
+            /// Opaque payload (`+0x08..+0x10A8`, 0x10A0 B); per-cooler fields
+            /// are addressed through `NV_GPU_FAN_COOLER_OFF_ST_*` from the
+            /// struct base.
+            pub payload: Array<[u8; 0x10A8 - 8]>,
+        }
+    }
+
+    impl NV_GPU_FAN_COOLER_STATUS_V2 {
+        /// The `0x210A8` structure magic for the V2 FanCooler status block.
+        pub const MAGIC: u32 = NV_GPU_FAN_COOLER_STATUS_V2_MAGIC;
+
+        pub fn new() -> Self {
+            let mut value = Self::zeroed();
+            value.version = Self::MAGIC;
+            value
+        }
+    }
+
+    impl Default for NV_GPU_FAN_COOLER_STATUS_V2 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Default versionless alias used by the FanCooler status signature;
+    /// pins the preferred V2 layout (`0x210A8`). Callers using the V1 stamp
+    /// cast to `NV_GPU_FAN_COOLER_STATUS_V1`.
+    pub type NV_GPU_FAN_COOLER_STATUS = NV_GPU_FAN_COOLER_STATUS_V2;
+
     nvapi! {
-        pub type GPU_FanCoolerGetInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pInfo: *mut u8) -> NvAPI_Status;
+        pub type GPU_FanCoolerGetInfoFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pInfo: *mut NV_GPU_FAN_COOLER_INFO) -> NvAPI_Status;
 
         /// Undocumented (NDA 0x65CE5BFC). Fills the private cooler info
         /// struct (magic 0x108A8): per-cooler type + min/max RPM range.
         /// RE'd from ref tool 2's setFanSim.
+        ///
+        /// 621.40 handler `0x1801F74E0` accepts only magic `0x108A8`
+        /// (`NV_GPU_FAN_COOLER_INFO_V1_MAGIC`, `0x8A8` B) at `+0`; other magic
+        /// returns -9. The typed struct carries magic at `+0` and cooler mask
+        /// at `+4`; `Default` writes `0x108A8`.
         pub unsafe fn NvAPI_GPU_FanCoolerGetInfo;
     }
 
     nvapi! {
-        pub type GPU_FanCoolerGetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *mut u8) -> NvAPI_Status;
+        pub type GPU_FanCoolerGetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *mut NV_GPU_FAN_COOLER_CONTROL) -> NvAPI_Status;
 
         /// Undocumented (NDA 0xCF86B990). Fills the private cooler control
-        /// struct (magic 0x210AC): per-cooler enable/level snapshot.
-        /// RE'd from ref tool 2's setFanSim (RMW baseline).
+        /// struct: per-cooler enable/level snapshot. RE'd from ref tool 2's
+        /// setFanSim (RMW baseline).
+        ///
+        /// 621.40 handler `0x1801F6F60` accepts V2 magic `0x210AC`
+        /// (`NV_GPU_FAN_COOLER_CONTROL_V2_MAGIC`, 0x10AC B) and V1 magic
+        /// `0x10A2C` (`NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC`, 0xA2C B) at `+0`;
+        /// other magic returns -9. The V1 branch skips the extra field copies
+        /// at `0x1801F7390`/`0x1801F73DA` that the V2 path performs. The
+        /// default type alias pins V2.
         pub unsafe fn NvAPI_GPU_FanCoolerGetControl;
     }
 
     nvapi! {
-        pub type GPU_FanCoolerGetStatusFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pStatus: *mut u8) -> NvAPI_Status;
+        pub type GPU_FanCoolerGetStatusFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pStatus: *mut NV_GPU_FAN_COOLER_STATUS) -> NvAPI_Status;
 
         /// Undocumented (NDA 0x3CC2D181). Fills the private cooler status
         /// struct (magic 0x210A8): per-cooler current speed (dword 19,
         /// driver scale) + current PWM (dword 24, Q16). RE'd from ref tool 2
         /// pollFanSpeed.
         ///
-        /// Stamp ladder (live Linux 620): V2 0x210A8 (4264 B) and V1
-        /// 0x108A8 (2216 B) both pass the version gate (fanless GB10 then
-        /// returns -104); the GPU-Z-reported alternate 0x20AB0 (2736 B) is
-        /// REJECTED with -9 on Linux 620, contradicting the older GPU-Z note.
+        /// Stamp ladder (live Linux 620 + 621.40 handler `0x1801F7A60`): V2
+        /// 0x210A8 (`NV_GPU_FAN_COOLER_STATUS_V2_MAGIC`, 4264 B) and V1
+        /// 0x108A8 (`NV_GPU_FAN_COOLER_STATUS_V1_MAGIC`, 2216 B) both pass
+        /// the version gate (fanless GB10 then returns -104); the V1 branch
+        /// differs at `0x1801F7E61`/`0x1801F7E84`. The GPU-Z-reported
+        /// alternate 0x20AB0 (2736 B) is REJECTED with -9 on Linux 620,
+        /// contradicting the older GPU-Z note. The default type alias pins V2.
         pub unsafe fn NvAPI_GPU_FanCoolerGetStatus;
     }
 
     nvapi! {
-        pub type GPU_FanCoolerSetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *const u8) -> NvAPI_Status;
+        pub type GPU_FanCoolerSetControlFn = extern "C" fn(hPhysicalGPU: NvPhysicalGpuHandle, pControl: *const NV_GPU_FAN_COOLER_CONTROL) -> NvAPI_Status;
 
         /// Undocumented (NDA 0xEB44E8AA). Writes the private cooler control
         /// struct. RE'd from ref tool 2's setFanSim (RMW write-back).
+        ///
+        /// 621.40 handler `0x1801F7F90` accepts V2 magic `0x210AC`
+        /// (`NV_GPU_FAN_COOLER_CONTROL_V2_MAGIC`, 0x10AC B) and V1 magic
+        /// `0x10A2C` (`NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC`, 0xA2C B) at `+0`;
+        /// other magic returns -9. The V1 branch differs at
+        /// `0x1801F8415`/`0x1801F8446`. The default type alias pins V2.
         pub unsafe fn NvAPI_GPU_FanCoolerSetControl;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::mem::{offset_of, size_of};
+
+        #[test]
+        fn fan_policy_control_tiers_sizes_magic_and_defaults() {
+            assert_eq!(size_of::<NV_GPU_FAN_POLICY_CONTROL_V1>(), 0xEAC);
+            assert_eq!(size_of::<NV_GPU_FAN_POLICY_CONTROL_V2>(), 0x14AC);
+            assert_eq!(size_of::<NV_GPU_FAN_POLICY_CONTROL>(), 0x14AC);
+            assert_eq!(offset_of!(NV_GPU_FAN_POLICY_CONTROL_V2, version), 0);
+            assert_eq!(
+                offset_of!(NV_GPU_FAN_POLICY_CONTROL_V2, reset_mask),
+                NV_GPU_FAN_POLICY_OFF_RESET_MASK
+            );
+            assert_eq!(
+                offset_of!(NV_GPU_FAN_POLICY_CONTROL_V2, flags),
+                NV_GPU_FAN_POLICY_OFF_FLAGS
+            );
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V1_MAGIC, 0x10EAC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V2_MAGIC, 0x214AC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_MAGIC, 0x214AC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V1_SIZE, 0xEAC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V2_SIZE, 0x14AC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V1::MAGIC, 0x10EAC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V2::MAGIC, 0x214AC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V1::default().version, 0x10EAC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL_V2::default().version, 0x214AC);
+            assert_eq!(NV_GPU_FAN_POLICY_CONTROL::default().version, 0x214AC);
+        }
+
+        #[test]
+        fn fan_cooler_info_control_status_tiers_sizes_magic_and_defaults() {
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_INFO_V1>(), 0x8A8);
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_INFO>(), 0x8A8);
+            assert_eq!(offset_of!(NV_GPU_FAN_COOLER_INFO_V1, version), 0);
+            assert_eq!(offset_of!(NV_GPU_FAN_COOLER_INFO_V1, cooler_mask), 4);
+            assert_eq!(NV_GPU_FAN_COOLER_INFO_MAGIC, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_INFO_V1_MAGIC, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_INFO_V1::MAGIC, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_INFO_V1::default().version, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_INFO::default().version, 0x108A8);
+
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_CONTROL_V1>(), 0xA2C);
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_CONTROL_V2>(), 0x10AC);
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_CONTROL>(), 0x10AC);
+            assert_eq!(offset_of!(NV_GPU_FAN_COOLER_CONTROL_V2, version), 0);
+            assert_eq!(offset_of!(NV_GPU_FAN_COOLER_CONTROL_V2, cooler_mask), 4);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_MAGIC, 0x210AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V1_MAGIC, 0x10A2C);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V2_MAGIC, 0x210AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_SIZE, 0x10AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V1_SIZE, 0xA2C);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V2_SIZE, 0x10AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V1::MAGIC, 0x10A2C);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V2::MAGIC, 0x210AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V1::default().version, 0x10A2C);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL_V2::default().version, 0x210AC);
+            assert_eq!(NV_GPU_FAN_COOLER_CONTROL::default().version, 0x210AC);
+
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_STATUS_V1>(), 0x8A8);
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_STATUS_V2>(), 0x10A8);
+            assert_eq!(size_of::<NV_GPU_FAN_COOLER_STATUS>(), 0x10A8);
+            assert_eq!(offset_of!(NV_GPU_FAN_COOLER_STATUS_V2, version), 0);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_MAGIC, 0x210A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V1_MAGIC, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V2_MAGIC, 0x210A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_SIZE, 0x10A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V1_SIZE, 0x8A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V2_SIZE, 0x10A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V1::MAGIC, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V2::MAGIC, 0x210A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V1::default().version, 0x108A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS_V2::default().version, 0x210A8);
+            assert_eq!(NV_GPU_FAN_COOLER_STATUS::default().version, 0x210A8);
+        }
+
+        #[test]
+        fn fan_cooler_and_policy_wrapper_signatures_are_typed() {
+            let _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_FAN_COOLER_INFO) -> NvAPI_Status =
+                NvAPI_GPU_FanCoolerGetInfo;
+            let _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_FAN_COOLER_CONTROL) -> NvAPI_Status =
+                NvAPI_GPU_FanCoolerGetControl;
+            let _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_FAN_COOLER_STATUS) -> NvAPI_Status =
+                NvAPI_GPU_FanCoolerGetStatus;
+            let _: unsafe fn(
+                NvPhysicalGpuHandle,
+                *const NV_GPU_FAN_COOLER_CONTROL,
+            ) -> NvAPI_Status = NvAPI_GPU_FanCoolerSetControl;
+            let _: unsafe fn(NvPhysicalGpuHandle, *mut NV_GPU_FAN_POLICY_CONTROL) -> NvAPI_Status =
+                NvAPI_GPU_FanPolicyGetControl;
+            let _: unsafe fn(
+                NvPhysicalGpuHandle,
+                *const NV_GPU_FAN_POLICY_CONTROL,
+            ) -> NvAPI_Status = NvAPI_GPU_FanPolicySetControl;
+        }
     }
 }
