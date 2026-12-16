@@ -3345,11 +3345,14 @@ pub struct NV_GPU_VOLT_POLICIES_STATUS_HEADER {
 
 impl Default for NV_GPU_VOLT_POLICIES_STATUS_HEADER {
     fn default() -> Self {
-        // The newest accepted tier, so a raw header/`Fn` caller gets a valid
-        // default stamp instead of the rejected zero stamp. V1/V2 callers set
-        // `version` explicitly (their tier defaults already do).
+        // Deliberately NOT an accepted tier stamp: this struct is only the
+        // 72-byte shared header, while the handler sizes its output from the
+        // stamp (V1 0x1248 / V2 0x1B48 / V3 0x5248 bytes). Stamping a valid
+        // tier here would let a header-sized buffer pass the gate and be
+        // overrun when the handler writes entries. Callers must pass a full
+        // `NV_GPU_VOLT_POLICIES_STATUS_V1/V2/V3::default()` buffer instead.
         Self {
-            version: NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
+            version: 0,
             mask: 0,
             _pad: [0; 64],
         }
@@ -3580,10 +3583,9 @@ mod volt_policies_wire_tests {
             NV_GPU_VOLT_POLICIES_INFO_V1::default().version,
             NV_GPU_VOLT_POLICIES_INFO_V1_STAMP
         );
-        assert_eq!(
-            NV_GPU_VOLT_POLICIES_STATUS_HEADER::default().version,
-            NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP
-        );
+        // Header-only buffers are 72 B, smaller than every accepted wire
+        // layout; the default must stay rejected rather than stamping a tier.
+        assert_eq!(NV_GPU_VOLT_POLICIES_STATUS_HEADER::default().version, 0);
         assert_eq!(
             NV_GPU_VOLT_POLICIES_STATUS_V1::default().header.version,
             NV_GPU_VOLT_POLICIES_STATUS_V1_STAMP
