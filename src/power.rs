@@ -1469,8 +1469,10 @@ impl VoltPoliciesInfoEntry {
     /// Raw payload viewed as 33 little/native-endian dwords; no semantic labels.
     pub fn payload_dwords(&self) -> Vec<u32> {
         self.payload
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
             .collect()
     }
 }
@@ -1696,11 +1698,10 @@ impl VoltPoliciesStatus {
         }
         let mask = wire.header.mask;
         let mut entries = Vec::new();
-        for slot in 0..32 {
+        for (slot, raw) in wire.entries.iter().enumerate() {
             if mask & (1u32 << slot) == 0 {
                 continue;
             }
-            let raw = &wire.entries[slot];
             entries.push(decode_status_entry(
                 VoltStatusLayout::V1,
                 slot,
@@ -1722,11 +1723,10 @@ impl VoltPoliciesStatus {
         }
         let mask = wire.header.mask;
         let mut entries = Vec::new();
-        for slot in 0..32 {
+        for (slot, raw) in wire.entries.iter().enumerate() {
             if mask & (1u32 << slot) == 0 {
                 continue;
             }
-            let raw = &wire.entries[slot];
             entries.push(decode_status_entry(
                 VoltStatusLayout::V2,
                 slot,
@@ -1748,11 +1748,10 @@ impl VoltPoliciesStatus {
         }
         let mask = wire.header.mask;
         let mut entries = Vec::new();
-        for slot in 0..32 {
+        for (slot, raw) in wire.entries.iter().enumerate() {
             if mask & (1u32 << slot) == 0 {
                 continue;
             }
-            let raw = &wire.entries[slot];
             let mut payload = Vec::with_capacity(VoltStatusLayout::V3.payload_len());
             payload.extend_from_slice(&raw.a.to_ne_bytes());
             payload.extend_from_slice(&raw.b.to_ne_bytes());

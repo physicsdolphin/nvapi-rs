@@ -15,6 +15,14 @@
 use crate::gpu::pstate::{NV_GPU_PSTATES_EX_V1, NV_GPU_PSTATES_EX_V1_STAMP};
 use crate::prelude_::*;
 
+// NvAPI_GPU_SetClocks is consumed by nvoc-core's legacy clock path, so its
+// typed definitions live in the always-compiled `gpu::clock` module; keep
+// re-exporting them here for the standalone `sys::unwrapped` surface.
+pub use crate::gpu::clock::{
+    GPU_SetClocksFn, NV_GPU_SET_CLOCKS, NV_GPU_SET_CLOCKS_V1, NV_GPU_SET_CLOCKS_V1_STAMP,
+    NV_GPU_SET_CLOCKS_V2, NV_GPU_SET_CLOCKS_V2_STAMP, NvAPI_GPU_SetClocks,
+};
+
 /// Defines an opaque, non-default versioned task struct: total size `size`
 /// bytes (4-byte `NvVersion` at +0 plus opaque payload), a public accepted
 /// stamp constant, a compile-time stamp-encoding check, a size assertion via
@@ -1391,56 +1399,6 @@ nvapi! {
     /// for the handler's expected versioned struct, and the handler accepts the
     /// supplied stamp/layout. No safe write contract is provided.
     pub unsafe fn NvAPI_GPU_PerfVpstatesSetControl;
-}
-
-// ---------------------------------------------------------------------------
-// NvAPI_GPU_SetClocks (0x6F151055) — 3-arg ABI correction
-// ---------------------------------------------------------------------------
-
-opaque_tier! {
-    /// Opaque V1 SetClocks params (stamp `0x10104`, 260 B).
-    NV_GPU_SET_CLOCKS_V1,
-    NV_GPU_SET_CLOCKS_V1_STAMP,
-    1,
-    0x104,
-    0x0001_0104
-}
-
-opaque_default_tier! {
-    /// Opaque V2 SetClocks params (stamp `0x20484`, 1156 B).
-    NV_GPU_SET_CLOCKS_V2,
-    NV_GPU_SET_CLOCKS_V2_STAMP,
-    NV_GPU_SET_CLOCKS,
-    2,
-    0x0484,
-    0x0002_0484
-}
-
-nvapi! {
-    pub type GPU_SetClocksFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, flags: u32, pParams: *mut NV_GPU_SET_CLOCKS) -> NvAPI_Status;
-
-    /// Raw ABI wrapper for `NvAPI_GPU_SetClocks` (ID `0x6f151055`; family `Set`).
-    ///
-    /// 621.40 audit (handler `0x180227200`): handler prologue maps `rsi = r8`
-    /// (params pointer), `edi = edx` (scalar/flags), and `rbp = rcx` (handle)
-    /// at `0x180227225`/`0x180227228`/`0x18022722A`. The legacy 2-arg generic
-    /// placeholder passed `pParams` in `RDX`, so the handler read the pointer
-    /// from the wrong register. This wrapper restores the 3-arg ABI
-    /// `(hPhysicalGpu, flags: u32, pParams: *mut NV_GPU_SET_CLOCKS)` with the
-    /// struct pointer in `R8`; the scalar/flags semantics are not pinned by the
-    /// audit.
-    ///
-    /// Caller-struct stamp gate at `[rsi]` (+0): `0x1802272DB`/`0x1802272DD`
-    /// against `0x10104`, `0x1802272E4` against `0x20484`; mismatch returns
-    /// `-9`. Accepted tiers: `0x10104` (V1, 0x104 B = 260 B) and `0x20484`
-    /// (V2, 0x0484 B = 1156 B). Layout beyond the stamped size is opaque.
-    /// Mutating surface.
-    ///
-    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
-    /// `hPhysicalGpu` is a valid handle, `pParams` is a valid pointer to the
-    /// expected versioned struct, and the handler accepts the supplied
-    /// stamp/layout. No safe write contract is provided.
-    pub unsafe fn NvAPI_GPU_SetClocks;
 }
 
 // ---------------------------------------------------------------------------

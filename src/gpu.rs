@@ -8194,9 +8194,11 @@ impl PhysicalGpu {
             .ok()
             .filter(|_| read_u32(&big, 0) == vfe_equ_control::MAGIC_MAX)
             .map(|_| {
-                big.chunks_exact(4)
+                big.as_chunks::<4>()
+                    .0
+                    .iter()
                     .skip(1)
-                    .filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0)
+                    .filter(|c| u32::from_le_bytes(**c) != 0)
                     .count()
             })
             .unwrap_or(0);
@@ -8509,8 +8511,10 @@ impl PhysicalGpu {
             return Ok(None);
         }
         let dwords: Vec<u32> = buf[4..]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let plausible =
             |v: u32| (5_000..=1_500_000).contains(&v) && !power_limit_raw_is_sentinel(v);
@@ -15536,8 +15540,10 @@ fn parse_vfe_equ_control(stamp: u32, buf: &[u8]) -> Option<crate::clock::VfeEquC
         return None;
     }
     let payload_nz = buf[geo.entries_base..]
-        .chunks_exact(4)
-        .any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| u32::from_le_bytes(*c) != 0);
     if !payload_nz {
         return None;
     }

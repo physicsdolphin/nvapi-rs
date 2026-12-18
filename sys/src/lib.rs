@@ -37,7 +37,8 @@ pub mod gsync;
 
 /// Raw ABI wrappers for the 400 Linux-shim-resolved NVAPI IDs that had no
 /// sys wrapper at the time of the 620.73.04 QI coverage audit. See
-/// [`unwrapped`] for the raw-ABI contract, signature policy, and inventory.
+/// `unwrapped` for the raw-ABI contract, signature policy, and inventory.
+#[cfg(feature = "unwrapped")]
 pub mod unwrapped;
 
 /// I2C API - Provides ability to read or write data using I2C protocol.
@@ -79,6 +80,7 @@ pub mod api {
     pub use crate::i2c::*;
     pub use crate::nvapi::*;
     pub use crate::sysgeneral::*;
+    #[cfg(feature = "unwrapped")]
     pub use crate::unwrapped::*;
     pub use crate::vidio::*;
 
@@ -92,6 +94,7 @@ pub mod api {
         pub use crate::gpu::thermal::undocumented::*;
         pub use crate::gpu::undocumented::*;
         pub use crate::i2c::undocumented::*;
+        #[cfg(feature = "unwrapped")]
         pub use crate::unwrapped::*;
     }
 }

@@ -6799,6 +6799,93 @@ pub mod undocumented {
     }
 }
 
+// ---------------------------------------------------------------------------
+// NvAPI_GPU_SetClocks (0x6F151055) — 3-arg ABI correction
+// ---------------------------------------------------------------------------
+
+nvstruct! {
+    /// Opaque V1 SetClocks params (stamp `0x10104`, 260 B).
+    pub struct NV_GPU_SET_CLOCKS_V1 {
+        /// NVAPI structure version/stamp at +0.
+        pub version: NvVersion,
+        /// Opaque payload (+4..total size); layout not decoded.
+        pub rest: Array<[u8; 0x100]>,
+    }
+}
+
+/// Accepted caller-stamp constant for [`NV_GPU_SET_CLOCKS_V1`].
+pub const NV_GPU_SET_CLOCKS_V1_STAMP: u32 = 0x0001_0104;
+
+nvversion! { NV_GPU_SET_CLOCKS_V1(1) = 0x104 }
+
+impl Default for NV_GPU_SET_CLOCKS_V1 {
+    fn default() -> Self {
+        let mut value = Self::zeroed();
+        value.version = NvVersion::with_version(NV_GPU_SET_CLOCKS_V1_STAMP);
+        value
+    }
+}
+
+impl NV_GPU_SET_CLOCKS_V1 {
+    /// Returns a zeroed instance stamped with this tier's accepted stamp.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+nvstruct! {
+    /// Opaque V2 SetClocks params (stamp `0x20484`, 1156 B).
+    pub struct NV_GPU_SET_CLOCKS_V2 {
+        /// NVAPI structure version/stamp at +0.
+        pub version: NvVersion,
+        /// Opaque payload (+4..total size); layout not decoded.
+        pub rest: Array<[u8; 0x480]>,
+    }
+}
+
+/// Accepted caller-stamp constant for [`NV_GPU_SET_CLOCKS_V2`].
+pub const NV_GPU_SET_CLOCKS_V2_STAMP: u32 = 0x0002_0484;
+
+// Marked tier: alias `NV_GPU_SET_CLOCKS` + Default pinned to V2.
+nvversion! { @=NV_GPU_SET_CLOCKS NV_GPU_SET_CLOCKS_V2(2) = 0x484 }
+
+impl NV_GPU_SET_CLOCKS_V2 {
+    /// Returns a zeroed instance stamped with this tier's accepted stamp.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+nvapi! {
+    pub type GPU_SetClocksFn = extern "C" fn(hPhysicalGpu: NvPhysicalGpuHandle, flags: u32, pParams: *mut NV_GPU_SET_CLOCKS) -> NvAPI_Status;
+
+    /// Raw ABI wrapper for `NvAPI_GPU_SetClocks` (ID `0x6f151055`; family `Set`).
+    ///
+    /// 621.40 audit (handler `0x180227200`): handler prologue maps `rsi = r8`
+    /// (params pointer), `edi = edx` (scalar/flags), and `rbp = rcx` (handle)
+    /// at `0x180227225`/`0x180227228`/`0x18022722A`. The legacy 2-arg generic
+    /// placeholder passed `pParams` in `RDX`, so the handler read the pointer
+    /// from the wrong register. This wrapper restores the 3-arg ABI
+    /// `(hPhysicalGpu, flags: u32, pParams: *mut NV_GPU_SET_CLOCKS)` with the
+    /// struct pointer in `R8`; the scalar/flags semantics are not pinned by the
+    /// audit.
+    ///
+    /// Caller-struct stamp gate at `[rsi]` (+0): `0x1802272DB`/`0x1802272DD`
+    /// against `0x10104`, `0x1802272E4` against `0x20484`; mismatch returns
+    /// `-9`. Accepted tiers: `0x10104` (V1, 0x104 B = 260 B) and `0x20484`
+    /// (V2, 0x0484 B = 1156 B). Layout beyond the stamped size is opaque.
+    /// Mutating surface.
+    ///
+    /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
+    /// `hPhysicalGpu` is a valid handle, `pParams` is a valid pointer to the
+    /// expected versioned struct, and the handler accepts the supplied
+    /// stamp/layout. No safe write contract is provided.
+    pub unsafe fn NvAPI_GPU_SetClocks;
+}
+
+const _: unsafe fn(NvPhysicalGpuHandle, u32, *mut NV_GPU_SET_CLOCKS) -> NvAPI_Status =
+    NvAPI_GPU_SetClocks;
+
 #[cfg(test)]
 mod perf_clocks_stamp_tests {
     use super::*;

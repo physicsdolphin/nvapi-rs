@@ -37,7 +37,13 @@ nvapi-macros = { version = "0.1", path = "../macros" }
 serde_json = "1"
 
 [features]
-default = ["serde"]
+default = ["serde", "unwrapped"]
 serde = ["dep:serde", "bitflags/serde"]
+# Raw ABI wrappers for the 400 Linux-shim-resolved IDs (plus their ~355
+# versioned structs). Default-on to preserve the standalone nvapi-sys API;
+# NVOC's root workspace opts out (its high-level wrappers have typed
+# replacements), keeping half of this crate's macro surface out of every
+# `nvoc-cli` build.
+unwrapped = []
 log = ["dep:log"]
 log-kv = ["log?/kv_unstable", "log?/kv_unstable_std"]
