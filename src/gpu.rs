@@ -9980,9 +9980,15 @@ impl PhysicalGpu {
             NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_MAGIC, NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE,
             NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC, NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
         };
-        // Accepted Info stamp ladder: V4 0x48FC0 (255 x 144 B records) ->
-        // V3 0x33650 (96 x 144 B) -> V2 0x20AB0 (32 x 84 B + LUT) ->
-        // V1 0x101CC (5 x 84 B). Each rung validates the echoed stamp.
+        // Baseline-first Info stamp ladder: V2 0x20AB0 (32 x 84 B + LUT)
+        // -> V3 0x33650 (96 x 144 B) -> V4 0x48FC0 (255 x 144 B) ->
+        // V1 0x101CC (5 x 84 B). Every verified driver accepts V2 (Pascal,
+        // Turing, Ampere, GB10/Linux 620, Windows 621, H100), so starting
+        // here avoids probing unsupported newer stamps. Rejected stamps make
+        // NVAPI print a diagnostic to stderr (H100 allows only Info
+        // V1/V2/V3 and Status V1/V2/V3); V3/V4 remain fallbacks for newer
+        // drivers and V1 for legacy ones. Each rung validates the echoed
+        // stamp.
         enum Tier {
             V4,
             V3,
@@ -9991,9 +9997,9 @@ impl PhysicalGpu {
         }
         let tiers = [
             (
-                Tier::V4,
-                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC,
-                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
+                Tier::V2,
+                0x20AB0,
+                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2>(),
             ),
             (
                 Tier::V3,
@@ -10001,9 +10007,9 @@ impl PhysicalGpu {
                 NV_GPU_THERMAL_THERM_CHANNEL_INFO_V3_SIZE,
             ),
             (
-                Tier::V2,
-                0x20AB0,
-                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_INFO_PARAMS_V2>(),
+                Tier::V4,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_INFO_V4_SIZE,
             ),
             (Tier::V1, 0x101CC, 460),
         ];
@@ -10088,8 +10094,12 @@ impl PhysicalGpu {
             NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC,
             NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE,
         };
-        // Accepted Status ladder: V5 0x5F258 (124 x 500 B records) ->
-        // V3 0x334C8 (96 x 140 B) -> V2 0x200A8 (168 B) -> V1 0x1003C (60 B).
+        // Baseline-first Status ladder: V2 0x200A8 (168 B, mask@+4) ->
+        // V3 0x334C8 (96 x 140 B, mask@+8) -> V5 0x5F258 (124 x 500 B,
+        // mask@+8) -> V1 0x1003C (60 B, mask@+4). V2 is accepted on every
+        // verified driver (H100 allows Status V1/V2/V3; Linux 620 and
+        // Windows 621 accept it too), so starting here avoids noisy
+        // rejected-stamp diagnostics from the newer V3/V5 probes.
         //
         // Mask seeding is platform-dependent: Windows/Turing accepts V5/V3
         // only with the caller's `channel_mask` (e.g. 0x7C00FF) and returns
@@ -10097,8 +10107,11 @@ impl PhysicalGpu {
         // Linux 620 (GB10) accepts V5/V3 only with 0xFFFF (smaller masks ->
         // -121 DATA_NOT_FOUND). Try the caller mask first, then 0xFFFF for
         // V5/V3, and treat any rejection (including generic Error -1) as
-        // "try next seed/tier" rather than aborting the whole ladder. If
-        // every rung fails, surface the last error.
+        // "try next seed/tier" rather than aborting the whole ladder. A
+        // version-level rejection (-9/-104/-3) skips the remaining seed(s)
+        // for that stamp: the mask cannot fix an unsupported version and a
+        // second call would only duplicate the driver diagnostic. If every
+        // rung fails, surface the last error.
         enum Tier {
             V5,
             V3,
@@ -10107,10 +10120,10 @@ impl PhysicalGpu {
         }
         let tiers = [
             (
-                Tier::V5,
-                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC,
-                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE,
-                8usize,
+                Tier::V2,
+                0x200A8,
+                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2>(),
+                4usize,
             ),
             (
                 Tier::V3,
@@ -10119,10 +10132,10 @@ impl PhysicalGpu {
                 8usize,
             ),
             (
-                Tier::V2,
-                0x200A8,
-                size_of::<NV_GPU_THERMAL_THERM_CHANNEL_STATUS_PARAMS_V2>(),
-                4usize,
+                Tier::V5,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_MAGIC,
+                NV_GPU_THERMAL_THERM_CHANNEL_STATUS_V5_SIZE,
+                8usize,
             ),
             (
                 Tier::V1,
@@ -10135,7 +10148,7 @@ impl PhysicalGpu {
             sys::Api::NvAPI_GPU_ThermChannelGetStatus,
             Status::IncompatibleStructVersion,
         );
-        for (tier, stamp, size, mask_off) in tiers {
+        'tiers: for (tier, stamp, size, mask_off) in tiers {
             let seeds =
                 thermal_status_seed_masks(matches!(tier, Tier::V5 | Tier::V3), channel_mask);
             for seed_mask in seeds {
@@ -10154,7 +10167,7 @@ impl PhysicalGpu {
                                 sys::Api::NvAPI_GPU_ThermChannelGetStatus,
                                 Status::IncompatibleStructVersion,
                             );
-                            continue;
+                            continue 'tiers;
                         }
                         let decoded = match tier {
                             Tier::V5 => {
@@ -10183,9 +10196,16 @@ impl PhysicalGpu {
                         };
                         return decoded.map_err(crate::Error::from);
                     }
+                    Err(e) if thermal_status_stamp_rejected(&e) => {
+                        trace!(
+                            "thermal_channel_status: stamp {stamp:#x} rejected ({e:?}); trying next tier"
+                        );
+                        last = e;
+                        continue 'tiers;
+                    }
                     Err(e) => {
                         trace!(
-                            "thermal_channel_status: stamp {stamp:#x} seed {seed_mask:#x} rejected ({e:?}); trying next"
+                            "thermal_channel_status: stamp {stamp:#x} seed {seed_mask:#x} rejected ({e:?}); trying next seed/tier"
                         );
                         last = e;
                     }
@@ -14881,6 +14901,18 @@ fn clk_domains_v1_prefill_ok(version: u32, prefilled_mask: u32, seed: u32) -> bo
     version == 0x10964 && prefilled_mask == seed
 }
 
+/// Version-level rejection for the ThermChannel Status ladder: the handler
+/// refused the struct stamp itself, so re-calling with another seed mask
+/// cannot succeed and would only duplicate the driver's stderr diagnostic.
+/// `DataNotFound`/generic `Error` remain seed-level failures (Linux 620
+/// returns -121 for a wrong V3/V5 mask; Windows/Turing returns -1 for 0xFFFF).
+fn thermal_status_stamp_rejected(err: &crate::NvapiError) -> bool {
+    matches!(
+        err.status,
+        Status::IncompatibleStructVersion | Status::NotSupported | Status::NoImplementation
+    )
+}
+
 /// Candidate seed masks for the ThermChannel Status ladder. V5/V3 seed the
 /// caller mask first (Windows/Turing accepts e.g. 0x7C00FF and rejects
 /// 0xFFFF with -1), then the historical full mask (Linux 620/GB10 accepts
@@ -18435,6 +18467,31 @@ mod fixer_regression_tests {
         assert_eq!(thermal_status_seed_masks(true, 0), vec![FULL]);
         assert_eq!(thermal_status_seed_masks(false, 0x7C00FF), vec![0x7C00FF]);
         assert_eq!(thermal_status_seed_masks(false, 0), vec![0]);
+    }
+
+    #[test]
+    fn thermal_status_version_rejection_skips_remaining_seed() {
+        let err = |status| {
+            crate::NvapiError::new(crate::sys::Api::NvAPI_GPU_ThermChannelGetStatus, status)
+        };
+        for status in [
+            Status::IncompatibleStructVersion,
+            Status::NotSupported,
+            Status::NoImplementation,
+        ] {
+            assert!(
+                thermal_status_stamp_rejected(&err(status)),
+                "{status:?} rejects the stamp regardless of seed mask"
+            );
+        }
+        // Wrong-mask / transport failures may succeed with the alternate
+        // seed mask, so they must keep the seed retry alive.
+        for status in [Status::DataNotFound, Status::Error, Status::InvalidArgument] {
+            assert!(
+                !thermal_status_stamp_rejected(&err(status)),
+                "{status:?} must still try the alternate seed/tier"
+            );
+        }
     }
 
     #[test]
