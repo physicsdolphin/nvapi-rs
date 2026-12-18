@@ -732,11 +732,14 @@ nvenum! {
         NV_GPU_ARCHITECTURE_GV110 / GV110 = 0x00000150,
         NV_GPU_ARCHITECTURE_TU100 / TU100 = 0x00000160,
         NV_GPU_ARCHITECTURE_GA100 / GA100 = 0x00000170,
-        // Hopper (GH) — H100/H200/H800. 0x180 is the RM/NVAPI architecture
-        // slot between Ampere GA100 (0x170) and Ada AD100 (0x190); the local
-        // 580 shim's GetArchInfo handler copies the RM dwords through raw.
-        // H100 is the first live target; implementation 0x0 is the expected
-        // GH100 baseline, with GH100Raw covering unenumerated values.
+        // Hopper (GH) — H100/H200/H800. 0x180 is a HYPOTHESIS filling the
+        // slot between Ampere GA100 (0x170) and Ada AD100 (0x190); public
+        // NVIDIA nvapi.h has no GH100 enum (only GA100/AD100/GB200), so this
+        // constant must not be treated as header-verified. The local 580
+        // shim's GetArchInfo handler copies the RM dwords through raw; the
+        // ignored live test `hopper_h100_identity_live.rs` must confirm the
+        // raw id/implementation/revision. Implementation 0x0 is likewise an
+        // unverified expected baseline, with GH100Raw covering other values.
         NV_GPU_ARCHITECTURE_GH100 / GH100 = 0x00000180,
         // Ada Lovelace (AD). NOTE: the authoritative NVIDIA nvapi.h assigns
         // AD100 = 0x190 (NOT 0x180 — that was a stale assumption). Ada GPUs
@@ -985,7 +988,8 @@ nvenum_display! {
 
 nvenum! {
     pub enum NV_GPU_ARCH_IMPLEMENTATION_ID_GH100 / ArchitectureImplementationGH100 {
-        /// GH100 baseline (expected H100 implementation value).
+        /// GH100 baseline (unverified expected H100 implementation value;
+        /// not present in public nvapi.h — confirm with live GetArchInfo).
         NV_GPU_ARCH_IMPLEMENTATION_GH100 / GH100 = 0x00000000,
     }
 }

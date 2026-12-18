@@ -80,6 +80,9 @@ pub enum Error {
     /// string carries the concrete failure so callers can refuse to write or
     /// patch a truncated image instead of receiving bare bytes.
     InvalidVbiosImage(String),
+    /// An undocumented API path is refused by an architecture safety gate
+    /// before any FFI call is issued (e.g. FreqsEnum on GB10/Hopper/unknown).
+    UnsafeArchitecture(String),
 }
 
 impl Error {
@@ -176,7 +179,8 @@ impl StdError for Error {
             // the Display output, no underlying status to chain
             Error::RetainMismatch { .. }
             | Error::VerifyMissing(_)
-            | Error::InvalidVbiosImage(_) => None,
+            | Error::InvalidVbiosImage(_)
+            | Error::UnsafeArchitecture(_) => None,
         }
     }
 }
@@ -197,6 +201,7 @@ impl fmt::Display for Error {
             Error::VerifyMissing(what) => write!(f, "verification readback missing {what}"),
             Error::RollbackFailed(e) => write!(f, "rollback failed after write verification: {e}"),
             Error::InvalidVbiosImage(msg) => write!(f, "invalid VBIOS image: {msg}"),
+            Error::UnsafeArchitecture(msg) => write!(f, "unsafe architecture gate: {msg}"),
         }
     }
 }

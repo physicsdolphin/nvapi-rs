@@ -62,16 +62,88 @@ fn hopper_h100_identity_live() {
             }
         }
         if let Some(nvml) = nvml.as_ref() {
-            match nvml.device_by_index(idx as u32) {
-                Ok(dev) => {
-                    println!("  NVML architecture = {:?}", dev.architecture());
-                    println!("  NVML clocks.mem    = {:?}", dev.clock_info(Clock::Memory));
+            // Never assume NVAPI and NVML enumerate in the same order on a
+            // multi-GPU host: pair by PCI bus/device first, then UUID. Print
+            // every NVML row so the pairing is auditable in the live log.
+            let nvapi_uuid = gpu.uuid().ok();
+            let nvapi_bus = gpu.bus_info().ok().map(|bus| (bus.id, bus.slot_id));
+            let count = nvml.device_count().unwrap_or(0);
+            let mut rows: Vec<(u32, Option<String>, Option<(u32, u32, u32)>)> = Vec::new();
+            for index in 0..count {
+                match nvml.device_by_index(index) {
+                    Ok(dev) => {
+                        let pci = dev
+                            .pci_info()
+                            .ok()
+                            .map(|pci| (pci.domain, pci.bus, pci.device));
+                        let uuid = dev.uuid().ok();
+                        println!(
+                            "  NVML[{index}] pci={:?} uuid={:?}",
+                            pci.map(|(d, b, dev)| format!("{d:04x}:{b:02x}:{dev:02x}.0")),
+                            uuid
+                        );
+                        rows.push((index, uuid, pci));
+                    }
+                    Err(err) => println!("  NVML[{index}] ERR {err}"),
+                }
+            }
+
+            let mut matched: Option<u32> = None;
+            if let Some((bus, device)) = nvapi_bus {
+                let hits: Vec<u32> = rows
+                    .iter()
+                    .filter(|(_, _, pci)| pci.is_some_and(|(_, b, d)| b == bus && d == device))
+                    .map(|(index, _, _)| *index)
+                    .collect();
+                if let [index] = hits.as_slice() {
+                    matched = Some(*index);
+                    if *index != idx as u32 {
+                        println!(
+                            "  NVAPI/NVML index order differs: NVAPI {idx} paired with NVML {index} via PCI bus={bus} device={device}"
+                        );
+                    }
+                } else if hits.len() > 1 {
                     println!(
-                        "  NVML clocks.graphics = {:?}",
-                        dev.clock_info(Clock::Graphics)
+                        "  NVML PCI match ambiguous for bus={bus} device={device}: indices {hits:?}"
                     );
                 }
-                Err(err) => println!("  NVML device_by_index({idx}) ERR {err}"),
+            }
+            if matched.is_none() {
+                if let Some(uuid) = nvapi_uuid.as_deref() {
+                    let hits: Vec<u32> = rows
+                        .iter()
+                        .filter(|(_, nvml_uuid, _)| {
+                            nvml_uuid
+                                .as_deref()
+                                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(uuid))
+                        })
+                        .map(|(index, _, _)| *index)
+                        .collect();
+                    if let [index] = hits.as_slice() {
+                        matched = Some(*index);
+                        println!("  NVAPI {idx} paired with NVML {index} via UUID {uuid}");
+                    } else if hits.len() > 1 {
+                        println!("  NVML UUID match ambiguous for {uuid}: indices {hits:?}");
+                    }
+                }
+            }
+
+            match matched {
+                Some(index) => match nvml.device_by_index(index) {
+                    Ok(dev) => {
+                        println!("  NVML paired index = {index}");
+                        println!("  NVML architecture = {:?}", dev.architecture());
+                        println!("  NVML clocks.mem    = {:?}", dev.clock_info(Clock::Memory));
+                        println!(
+                            "  NVML clocks.graphics = {:?}",
+                            dev.clock_info(Clock::Graphics)
+                        );
+                    }
+                    Err(err) => println!("  NVML device_by_index({index}) ERR {err}"),
+                },
+                None => println!(
+                    "  NVML pairing FAILED for NVAPI {idx} (bus={nvapi_bus:?}, uuid={nvapi_uuid:?}); refusing index-order guess"
+                ),
             }
         }
     }

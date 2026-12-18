@@ -717,6 +717,38 @@ fn pci_ids_match_gb10(device_id: u32, subsystem_id: u32) -> bool {
 /// Otherwise an authoritative negative (non-zero PCI product != 0x2E12,
 /// non-GB200 arch, GB202 implementation 0x02, or a non-matching name) marks
 /// it NotSoc; all-absent/unknown stays Unknown for fail-closed handling.
+pub(crate) fn env_value_enabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    env_value_enabled(std::env::var(name).ok().as_deref())
+}
+
+/// Pure FreqsEnum architecture gate: GB10/GB20B, Hopper/GH100, Unknown and
+/// unreadable architecture (None) are refused. GB10 must be passed explicitly
+/// because its ArchInfo is GB200:0x0B.
+pub fn freqs_enum_architecture_blocked(
+    is_gb10_soc: bool,
+    architecture: Option<&Architecture>,
+) -> bool {
+    if is_gb10_soc {
+        return true;
+    }
+    match architecture {
+        Some(
+            Architecture::GH100(..) | Architecture::GH100Raw(..) | Architecture::Unknown { .. },
+        )
+        | None => true,
+        Some(_) => false,
+    }
+}
+
 pub fn classify_gb10_soc_identity(
     short_name: Option<&str>,
     full_name: Option<&str>,
@@ -3497,7 +3529,7 @@ impl PhysicalGpu {
         match self.gb10_soc_identity() {
             Gb10SocIdentity::Soc => true,
             Gb10SocIdentity::NotSoc => false,
-            Gb10SocIdentity::Unknown => std::env::var_os("NVOC_GB10_DISABLE_GUARD").is_none(),
+            Gb10SocIdentity::Unknown => !env_flag_enabled("NVOC_GB10_DISABLE_GUARD"),
         }
     }
 
@@ -3536,6 +3568,34 @@ impl PhysicalGpu {
         identity
     }
 
+    /// Pure architecture classifier for the FreqsEnum safety gate. GB10
+    /// (unified-memory SoC whose ArchInfo is GB200:0x0B, so architecture alone
+    /// is not enough), Hopper/GH100, unknown architecture, and unreadable
+    /// architecture are all fail-closed.
+    pub fn freqs_enum_architecture_blocked(&self) -> bool {
+        freqs_enum_architecture_blocked(
+            self.is_gb10_soc(),
+            self.architecture().ok().as_ref().map(|info| &info.arch),
+        )
+    }
+
+    /// Explicit diagnostic opt-in for the FreqsEnum gate. Numeric
+    /// `NVOC_FREQ_ENUM_SWEEP=<0..255>` also acts as the CLI sweep opt-in;
+    /// `NVOC_ALLOW_FREQS_ENUM=1` is the generic truthy switch.
+    pub fn freqs_enum_opt_in(&self) -> bool {
+        env_flag_enabled("NVOC_ALLOW_FREQS_ENUM")
+            || std::env::var("NVOC_FREQ_ENUM_SWEEP")
+                .ok()
+                .is_some_and(|raw| raw.trim().parse::<u8>().is_ok())
+    }
+
+    /// True when the FreqsEnum sweep/API must be refused for this GPU unless
+    /// explicitly opted in. Mirrors [`Self::counter_measure_blocked`] but is a
+    /// distinct gate because the hazardous paths differ.
+    pub fn freqs_enum_blocked(&self) -> bool {
+        self.freqs_enum_architecture_blocked() && !self.freqs_enum_opt_in()
+    }
+
     /// True when the counter-based MEASURE family (ID `0xFB8F61EC`, RM
     /// `0x20809018`: single, detail and batch fallback) must be avoided on
     /// this GPU.
@@ -3550,11 +3610,11 @@ impl PhysicalGpu {
     /// opt-in; `NVOC_GB10_ALLOW_COUNTER_MEASURE=1` remains supported for
     /// post-reboot GB10 bisection. The audit runner strips all `NVOC_*` vars.
     pub fn counter_measure_blocked(&self) -> bool {
-        if std::env::var_os("NVOC_ALLOW_COUNTER_MEASURE").is_some() {
+        if env_flag_enabled("NVOC_ALLOW_COUNTER_MEASURE") {
             return false;
         }
         if self.is_gb10_soc() {
-            return std::env::var_os("NVOC_GB10_ALLOW_COUNTER_MEASURE").is_none();
+            return !env_flag_enabled("NVOC_GB10_ALLOW_COUNTER_MEASURE");
         }
         match self.architecture() {
             Ok(info) => matches!(
@@ -3914,7 +3974,7 @@ impl PhysicalGpu {
         // 0x20809006) ever proves unsafe on a fragile SoC, suppress it here
         // as well as in the batch wrapper. Direct callers (pynvoc, TUI,
         // core) all route through this function.
-        if self.is_gb10_soc() && std::env::var_os("NVOC_GB10_DISABLE_DIRECT_MEASURE").is_some() {
+        if self.is_gb10_soc() && env_flag_enabled("NVOC_GB10_DISABLE_DIRECT_MEASURE") {
             return Err(crate::Error::Nvapi(crate::NvapiError::new(
                 sys::Api::NvAPI_GPU_ClockClkDomainsMeasureFreq,
                 Status::NotSupported,
@@ -3945,7 +4005,10 @@ impl PhysicalGpu {
         //     design, no live sample).
         //   A100 HBM2e / H100 HBM3           ÷4  presumed, UNVERIFIED — if
         //     a live H100/A100 sample disagrees, adjust here (the bus-width
-        //     gate below already covers them).
+        //     gate below already covers them). The ignored read-only probe
+        //     `hopper_h100_identity_live.rs` prints direct MEM raw/divisor
+        //     beside NVML clocks.mem; trust the measured comparison over the
+        //     presumed ÷4 table until confirmed.
         //   GDDR parts (Pascal consumer → Ada) ÷1  (Ada 4060 census:
         //     AllClocks M(4) 7993 kHz tracks NVML 8000 — no scaling).
         //   GPC / XBAR / SYS / every other domain: ÷1 on ALL generations
@@ -3986,7 +4049,7 @@ impl PhysicalGpu {
         domains: &[u32],
     ) -> crate::Result<Vec<crate::clock::ClockDomainFreq>> {
         trace!("gpu.clk_domain_freqs_direct({domains:?})");
-        if self.is_gb10_soc() && std::env::var_os("NVOC_GB10_DISABLE_DIRECT_MEASURE").is_some() {
+        if self.is_gb10_soc() && env_flag_enabled("NVOC_GB10_DISABLE_DIRECT_MEASURE") {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -10086,6 +10149,7 @@ impl PhysicalGpu {
                         e.status,
                         Status::IncompatibleStructVersion
                             | Status::NotSupported
+                            | Status::NoImplementation
                             | Status::DataNotFound
                     ) =>
                 {
@@ -14014,6 +14078,27 @@ impl PhysicalGpu {
         trace!("gpu.clk_domain_freqs_enum(selector={selector})");
         use clock::undocumented::NV_GPU_CLOCK_CLK_DOMAIN_FREQS_ENUM;
 
+        let arch = self.architecture();
+        let blocked = freqs_enum_architecture_blocked(
+            self.is_gb10_soc(),
+            arch.as_ref().ok().map(|info| &info.arch),
+        );
+        if blocked && !self.freqs_enum_opt_in() {
+            let arch_label = match arch {
+                Ok(info) => format!("{:?}", info.arch),
+                Err(err) => format!("unreadable architecture ({err})"),
+            };
+            return Err(crate::Error::UnsafeArchitecture(format!(
+                concat!(
+                    "ClockClkDomainFreqsEnum (0x40BDDB36, selector {selector}) is blocked on ",
+                    "{arch_label} (GB10/Hopper/unknown/unreadable architecture); set ",
+                    "NVOC_ALLOW_FREQS_ENUM=1 or NVOC_FREQ_ENUM_SWEEP=<max> to opt in"
+                ),
+                selector = selector,
+                arch_label = arch_label
+            )));
+        }
+
         let mut raw = NV_GPU_CLOCK_CLK_DOMAIN_FREQS_ENUM::default();
         raw.set_selector(selector);
         let st = unsafe {
@@ -14312,9 +14397,10 @@ pub enum Architecture {
     GV110(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     TU100(sys::gpu::ArchitectureImplementationTU100),
     GA100(sys::gpu::ArchitectureImplementationGA100),
-    // Hopper (GH) — H100/H200/H800. 0x180; GH100Raw keeps any unenumerated
-    // implementation in the Hopper family so it never falls into Unknown or
-    // the pre-Ampere denylist.
+    // Hopper (GH) — H100/H200/H800. 0x180 is a HYPOTHESIS (public nvapi.h
+    // has no GH100 enum; live GetArchInfo still pending); GH100Raw keeps any
+    // unenumerated implementation in the Hopper family so it never falls into
+    // Unknown or the pre-Ampere denylist.
     GH100(sys::gpu::ArchitectureImplementationGH100),
     GH100Raw(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     // Ada Lovelace (AD) — RTX 40 / RTX 50 consumer, L4/L40 server. The
@@ -17514,6 +17600,68 @@ mod gb10_remediation_tests {
             classify_gb10_soc_identity(None, None, None, Some(0x180), Some(0)),
             Gb10SocIdentity::NotSoc
         );
+    }
+
+    #[test]
+    fn freqs_enum_gate_covers_gb10_hopper_unknown_and_unreadable() {
+        let gh100 = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GH100,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        );
+        assert!(
+            freqs_enum_architecture_blocked(false, Some(&gh100)),
+            "GH100 must be blocked"
+        );
+        let gh100_raw = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GH100,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(9),
+        );
+        assert!(freqs_enum_architecture_blocked(false, Some(&gh100_raw)));
+
+        let gb202 = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GB200,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0x02),
+        );
+        assert!(
+            !freqs_enum_architecture_blocked(false, Some(&gb202)),
+            "verified Blackwell desktop must not be blocked by architecture alone"
+        );
+        // GB10/GB20B reports GB200:0x0B, so it needs the explicit SoC signal.
+        let gb20b = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GB200,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0x0B),
+        );
+        assert!(freqs_enum_architecture_blocked(true, Some(&gb20b)));
+        assert!(freqs_enum_architecture_blocked(true, Some(&gb202)));
+        let unknown = Architecture::from_raw(
+            0x9999i32.into(),
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        );
+        assert!(
+            matches!(unknown, Architecture::Unknown { .. }),
+            "{unknown:?}"
+        );
+        assert!(freqs_enum_architecture_blocked(false, Some(&unknown)));
+        // Unreadable architecture query (None) stays fail-closed.
+        assert!(freqs_enum_architecture_blocked(false, None));
+    }
+
+    #[test]
+    fn env_truthy_parser_rejects_empty_zero_and_false() {
+        for raw in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(env_value_enabled(Some(raw)), "{raw}");
+        }
+        for raw in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+        ] {
+            assert!(!env_value_enabled(raw), "{raw:?}");
+        }
     }
 
     #[test]
