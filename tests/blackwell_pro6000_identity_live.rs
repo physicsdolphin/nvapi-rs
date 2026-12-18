@@ -7,14 +7,17 @@
 //! extended from evidence instead of guesses. See
 //! docs/reverse-engineering/nvapi/blackwell-pro6000-580-173-02-audit.md T1.
 //!
-//! The out-pointer is an `&mut i32` cast to the generated `*mut NvValue<_>` —
-//! the wrappers are repr(i32), and casting keeps out-of-range values visible
-//! instead of tripping TryFrom validation.
+//! The single-dword getters use an `&mut i32` cast to the generated
+//! `*mut NvValue<_>` — the wrappers are repr(i32), and casting keeps
+//! out-of-range values visible instead of tripping TryFrom validation.
+//! `NvAPI_GPU_GetArchInfo` takes a versioned `NV_GPU_ARCH_INFO_V1` struct
+//! (the handler reads the version from the first dword), so it must use a
+//! properly initialized struct rather than a bare i32.
 
 use nvapi::PhysicalGpu;
 use nvapi::sys::gpu::{
-    NvAPI_GPU_GetArchInfo, NvAPI_GPU_GetBusId, NvAPI_GPU_GetBusSlotId, NvAPI_GPU_GetBusType,
-    NvAPI_GPU_GetGPUType, NvAPI_GPU_GetIRQ, NvAPI_GPU_GetSystemType,
+    NV_GPU_ARCH_INFO_V1, NvAPI_GPU_GetArchInfo, NvAPI_GPU_GetBusId, NvAPI_GPU_GetBusSlotId,
+    NvAPI_GPU_GetBusType, NvAPI_GPU_GetGPUType, NvAPI_GPU_GetIRQ, NvAPI_GPU_GetSystemType,
     undocumented::{NvAPI_GPU_GetFoundry, NvAPI_GPU_GetRamType},
 };
 
@@ -42,9 +45,12 @@ fn blackwell_identity_raw() {
             let mut v = -1i32;
             let rc = NvAPI_GPU_GetBusType(h, &mut v as *mut i32 as *mut _);
             println!("  GetBusType rc={rc} raw={v} ({v:#x})");
-            let mut v = -1i32;
-            let rc = NvAPI_GPU_GetArchInfo(h, &mut v as *mut i32 as *mut _);
-            println!("  GetArchInfo rc={rc} raw={v} ({v:#x})");
+            let mut arch = NV_GPU_ARCH_INFO_V1::default();
+            let rc = NvAPI_GPU_GetArchInfo(h, std::ptr::from_mut(&mut arch).cast());
+            println!(
+                "  GetArchInfo rc={rc} version={:#x} raw={arch:?}",
+                arch.version.data
+            );
             // bus_info() sub-calls — find which one hard-fails on Linux
             let mut v = -1i32;
             let rc = NvAPI_GPU_GetIRQ(h, &mut v as *mut i32 as *mut _);

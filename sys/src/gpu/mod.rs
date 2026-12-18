@@ -732,6 +732,12 @@ nvenum! {
         NV_GPU_ARCHITECTURE_GV110 / GV110 = 0x00000150,
         NV_GPU_ARCHITECTURE_TU100 / TU100 = 0x00000160,
         NV_GPU_ARCHITECTURE_GA100 / GA100 = 0x00000170,
+        // Hopper (GH) — H100/H200/H800. 0x180 is the RM/NVAPI architecture
+        // slot between Ampere GA100 (0x170) and Ada AD100 (0x190); the local
+        // 580 shim's GetArchInfo handler copies the RM dwords through raw.
+        // H100 is the first live target; implementation 0x0 is the expected
+        // GH100 baseline, with GH100Raw covering unenumerated values.
+        NV_GPU_ARCHITECTURE_GH100 / GH100 = 0x00000180,
         // Ada Lovelace (AD). NOTE: the authoritative NVIDIA nvapi.h assigns
         // AD100 = 0x190 (NOT 0x180 — that was a stale assumption). Ada GPUs
         // (RTX 40 / RTX 50 consumer, L4/L40 server) report architecture_id
@@ -975,6 +981,16 @@ nvenum! {
 }
 nvenum_display! {
     ArchitectureImplementationGA100 => _
+}
+
+nvenum! {
+    pub enum NV_GPU_ARCH_IMPLEMENTATION_ID_GH100 / ArchitectureImplementationGH100 {
+        /// GH100 baseline (expected H100 implementation value).
+        NV_GPU_ARCH_IMPLEMENTATION_GH100 / GH100 = 0x00000000,
+    }
+}
+nvenum_display! {
+    ArchitectureImplementationGH100 => _
 }
 
 nvenum! {

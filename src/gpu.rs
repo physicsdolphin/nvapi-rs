@@ -3536,12 +3536,38 @@ impl PhysicalGpu {
         identity
     }
 
-    /// True when the counter-based MEASURE family must be avoided on this
-    /// GPU. Scoped to the V3 batch + single-domain counter paths only;
-    /// `NVOC_GB10_ALLOW_COUNTER_MEASURE=1` re-enables them for deliberate
-    /// post-reboot bisection (live: they halt the GB10 PMU).
+    /// True when the counter-based MEASURE family (ID `0xFB8F61EC`, RM
+    /// `0x20809018`: single, detail and batch fallback) must be avoided on
+    /// this GPU.
+    ///
+    /// Only architectures with live verification are allowed: GB10/GB20B
+    /// halts the PMU (Xid 62), Hopper/GH100 has never been verified against
+    /// RM `0x20809018`, and unknown/unreadable architecture identity stays
+    /// fail-closed. The direct one-call path (`0x527FC458`, RM `0x20809006`)
+    /// remains available as the safe substitute.
+    ///
+    /// `NVOC_ALLOW_COUNTER_MEASURE=1` is the cross-architecture diagnostic
+    /// opt-in; `NVOC_GB10_ALLOW_COUNTER_MEASURE=1` remains supported for
+    /// post-reboot GB10 bisection. The audit runner strips all `NVOC_*` vars.
+    pub fn counter_measure_blocked(&self) -> bool {
+        if std::env::var_os("NVOC_ALLOW_COUNTER_MEASURE").is_some() {
+            return false;
+        }
+        if self.is_gb10_soc() {
+            return std::env::var_os("NVOC_GB10_ALLOW_COUNTER_MEASURE").is_none();
+        }
+        match self.architecture() {
+            Ok(info) => matches!(
+                info.arch,
+                Architecture::GH100(..) | Architecture::GH100Raw(..) | Architecture::Unknown { .. }
+            ),
+            Err(_) => true,
+        }
+    }
+
+    /// Backward-compatible alias for [`Self::counter_measure_blocked`].
     pub fn gb10_counter_measure_blocked(&self) -> bool {
-        self.is_gb10_soc() && std::env::var_os("NVOC_GB10_ALLOW_COUNTER_MEASURE").is_none()
+        self.counter_measure_blocked()
     }
 
     /// Is this GPU a Blackwell/GB generation whose private VFP records may
@@ -3726,8 +3752,9 @@ impl PhysicalGpu {
     /// sequential domain INDEX (GPC=0, XBAR=1, SYS=2, MCLK=4).
     pub fn clk_domain_freq(&self, domain_bit: u32) -> crate::Result<crate::clock::ClockDomainFreq> {
         trace!("gpu.clk_domain_freq({domain_bit})");
-        if self.gb10_counter_measure_blocked() {
-            // RM 0x20809018 halts the GB10 PMU (live Xid 62) — the direct
+        if self.counter_measure_blocked() {
+            // RM 0x20809018 halts the GB10 PMU (live Xid 62) and is
+            // unverified on Hopper/unknown architectures — the direct
             // MEASURE path (clk_domain_freq_direct / freqs_direct) is the
             // supported substitute. Env override exists for bisection only.
             return Err(crate::Error::Nvapi(crate::NvapiError::new(
@@ -3800,8 +3827,8 @@ impl PhysicalGpu {
         domain_bit: u32,
     ) -> crate::Result<crate::clock::ClockDomainFreqDetail> {
         trace!("gpu.clk_domain_freq_detail({domain_bit})");
-        if self.gb10_counter_measure_blocked() {
-            // Same GB10 PMU hazard as clk_domain_freq.
+        if self.counter_measure_blocked() {
+            // Same PMU/RM-stall hazard as clk_domain_freq for blocked arches.
             return Err(crate::Error::Nvapi(crate::NvapiError::new(
                 sys::Api::NvAPI_GPU_ClockCounterMeasureAvgFreq,
                 Status::NotSupported,
@@ -3991,10 +4018,11 @@ impl PhysicalGpu {
     ///
     /// Order:
     /// 1. Safe direct one-call MEASURE (`0x527FC458`, RM `0x20809006`) for
-    ///    every requested domain. On GB10/GB20B RM `0x20809018` is forbidden
-    ///    (PMU halt), so this is the only allowed path — return its result.
-    /// 2. For non-GB10 domains the direct path could not read, fall back to
-    ///    the per-domain V1/V2 counter measure (`0x10020`/`0x20020`, 50 ms
+    ///    every requested domain. On GB10/GB20B and unverified Hopper/unknown
+    ///    architectures RM `0x20809018` is forbidden, so this is the only
+    ///    allowed path — return its result.
+    /// 2. For verified architectures the direct path could not read, fall back
+    ///    to the per-domain V1/V2 counter measure (`0x10020`/`0x20020`, 50 ms
     ///    Δcounter/Δtimestamp), skipping domains the driver refuses.
     pub fn clk_domain_freqs_batch(
         &self,
@@ -4006,8 +4034,9 @@ impl PhysicalGpu {
             return Ok(Vec::new());
         }
         let mut out = self.clk_domain_freqs_direct(domains)?;
-        if self.gb10_counter_measure_blocked() {
-            // GB10: never touch the counter handler — return direct results.
+        if self.counter_measure_blocked() {
+            // GB10/Hopper/unknown: never touch the counter handler — return
+            // whatever the safe direct path produced.
             return Ok(out);
         }
         for &bit in domains {
@@ -14283,6 +14312,11 @@ pub enum Architecture {
     GV110(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     TU100(sys::gpu::ArchitectureImplementationTU100),
     GA100(sys::gpu::ArchitectureImplementationGA100),
+    // Hopper (GH) — H100/H200/H800. 0x180; GH100Raw keeps any unenumerated
+    // implementation in the Hopper family so it never falls into Unknown or
+    // the pre-Ampere denylist.
+    GH100(sys::gpu::ArchitectureImplementationGH100),
+    GH100Raw(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     // Ada Lovelace (AD) — RTX 40 / RTX 50 consumer, L4/L40 server. The
     // authoritative NVIDIA nvapi.h assigns AD100 = 0x190 (Ada was previously
     // assumed to be 0x180). AD106/AD107 are reported by the driver even
@@ -14356,6 +14390,12 @@ impl Architecture {
             ),
             sys::gpu::NV_GPU_ARCHITECTURE_TU100 => Architecture::TU100(implementation.try_into()?),
             sys::gpu::NV_GPU_ARCHITECTURE_GA100 => Architecture::GA100(implementation.try_into()?),
+            sys::gpu::NV_GPU_ARCHITECTURE_GH100 => match implementation.try_into() {
+                Ok(impl_id) => Architecture::GH100(impl_id),
+                Err(_) => Architecture::GH100Raw(
+                    sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(implementation),
+                ),
+            },
             sys::gpu::NV_GPU_ARCHITECTURE_AD100 => Architecture::AD100(implementation.try_into()?),
             sys::gpu::NV_GPU_ARCHITECTURE_GB200 => match implementation.try_into() {
                 Ok(impl_id) => Architecture::GB200(impl_id),
@@ -14388,6 +14428,7 @@ impl Architecture {
             Architecture::GV110(..) => ArchitectureId::GV110,
             Architecture::TU100(..) => ArchitectureId::TU100,
             Architecture::GA100(..) => ArchitectureId::GA100,
+            Architecture::GH100(..) | Architecture::GH100Raw(..) => ArchitectureId::GH100,
             Architecture::AD100(..) => ArchitectureId::AD100,
             Architecture::GB200(..) | Architecture::GB200Raw(..) => ArchitectureId::GB200,
             Architecture::Unknown { id, .. } => return id.try_into().map_err(|_| id),
@@ -14419,6 +14460,8 @@ impl Architecture {
             Architecture::GV110(i) => i,
             Architecture::TU100(i) => i.repr().into(),
             Architecture::GA100(i) => i.repr().into(),
+            Architecture::GH100(i) => i.repr().into(),
+            Architecture::GH100Raw(i) => i,
             Architecture::AD100(i) => i.repr().into(),
             Architecture::GB200(i) => i.repr().into(),
             Architecture::GB200Raw(i) => i,
@@ -14438,6 +14481,8 @@ impl Architecture {
         !matches!(
             self,
             Architecture::GA100(..)
+                | Architecture::GH100(..)
+                | Architecture::GH100Raw(..)
                 | Architecture::AD100(..)
                 | Architecture::GB200(..)
                 | Architecture::GB200Raw(..)
@@ -14464,6 +14509,10 @@ impl fmt::Display for Architecture {
             Architecture::GV100(i) => fmt::Display::fmt(i, f),
             Architecture::TU100(i) => fmt::Display::fmt(i, f),
             Architecture::GA100(i) => fmt::Display::fmt(i, f),
+            Architecture::GH100(i) => fmt::Display::fmt(i, f),
+            Architecture::GH100Raw(implementation) => {
+                write!(f, "{}:{}", ArchitectureId::GH100, implementation)
+            }
             Architecture::AD100(i) => fmt::Display::fmt(i, f),
             Architecture::GB200(i) => fmt::Display::fmt(i, f),
             Architecture::GB200Raw(implementation) => {
@@ -17324,6 +17373,7 @@ mod pre_ampere_tests {
     fn ampere_and_later_are_not_pre_ampere() {
         let cases = [
             (gpu::NV_GPU_ARCHITECTURE_GA100, 2i32), // GA102
+            (gpu::NV_GPU_ARCHITECTURE_GH100, 0),    // GH100
             (gpu::NV_GPU_ARCHITECTURE_AD100, 7),    // AD107 (RTX 4060 Laptop)
             (gpu::NV_GPU_ARCHITECTURE_GB200, 2),    // GB202
         ];
@@ -17337,6 +17387,33 @@ mod pre_ampere_tests {
                 "{arch} must classify Ampere-or-later"
             );
         }
+    }
+
+    #[test]
+    fn hopper_gh100_is_arch_not_unknown_or_pre_ampere() {
+        let arch = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GH100,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        );
+        assert_eq!(
+            arch,
+            Architecture::GH100(gpu::ArchitectureImplementationGH100::GH100)
+        );
+        assert_eq!(arch.id().unwrap(), gpu::ArchitectureId::GH100);
+        assert_eq!(arch.raw_id(), gpu::NV_GPU_ARCHITECTURE_GH100);
+        assert_eq!(arch.raw_implementation().repr(), 0);
+        assert_eq!(format!("{arch}"), "GH100");
+        assert!(!arch.is_pre_ampere());
+
+        let raw = Architecture::from_raw(
+            gpu::NV_GPU_ARCHITECTURE_GH100,
+            gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(1),
+        );
+        assert!(matches!(raw, Architecture::GH100Raw(_)), "{raw:?}");
+        assert_eq!(raw.id().unwrap(), gpu::ArchitectureId::GH100);
+        assert_eq!(raw.raw_implementation().repr(), 1);
+        assert_eq!(format!("{raw}"), "GH100:1");
+        assert!(!raw.is_pre_ampere());
     }
 }
 
@@ -17430,6 +17507,12 @@ mod gb10_remediation_tests {
         assert_eq!(
             classify_gb10_soc_identity(None, None, None, Some(0x1B0), Some(3)),
             Gb10SocIdentity::Unknown
+        );
+        // Known GH100 (Hopper) architecture is an authoritative non-SoC
+        // negative even when all other identity queries are absent.
+        assert_eq!(
+            classify_gb10_soc_identity(None, None, None, Some(0x180), Some(0)),
+            Gb10SocIdentity::NotSoc
         );
     }
 

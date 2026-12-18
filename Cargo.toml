@@ -23,6 +23,7 @@ include = [
 
 [dev-dependencies]
 serde_json = "1"
+nvml-wrapper = "0.13"
 
 [dependencies]
 nvapi-sys = { version = "0.3", path = "sys", default-features = false }
