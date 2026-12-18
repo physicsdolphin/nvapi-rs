@@ -1402,7 +1402,6 @@ use crate::sys::gpu::power::{
     NV_GPU_VOLT_POLICIES_STATUS_V3, NV_GPU_VOLT_POLICIES_STATUS_V3_STAMP,
 };
 use crate::{PhysicalGpu, sys};
-use log::trace;
 /// Three raw output dwords from `NvAPI_GPU_GetPowerConnectorStatus`
 /// (0xBF739FFF).
 ///

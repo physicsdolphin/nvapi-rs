@@ -2,7 +2,6 @@ use crate::sys;
 use crate::sys::gpu::{cooler, thermal};
 use crate::sys::types::counted;
 use crate::types::{Celsius, CelsiusShifted, Kilohertz, Percentage, Range, RawConversion, Rpm};
-use log::trace;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

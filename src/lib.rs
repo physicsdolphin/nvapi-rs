@@ -3,6 +3,26 @@
 
 pub use nvapi_sys as sys;
 
+// Logging is optional: NVOC builds without the `log` crate so the hundreds
+// of trace!/warn! sites expand to no-ops instead of pulling `log` into the
+// pynvoc/CLI dependency graph. Enable `--features log` for standalone users.
+#[cfg(feature = "log")]
+#[macro_use]
+extern crate log;
+
+#[cfg(not(feature = "log"))]
+macro_rules! trace {
+    ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
+}
+#[cfg(not(feature = "log"))]
+macro_rules! debug {
+    ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
+}
+#[cfg(not(feature = "log"))]
+macro_rules! warn {
+    ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
+}
+
 /// High-level aggregate API (the former `nvapi-hi` crate): the `Gpu` wrapper,
 /// `GpuInfo`/`GpuStatus`/`GpuSettings` aggregates, and the
 /// `allowable_result*` error-tolerating helpers.

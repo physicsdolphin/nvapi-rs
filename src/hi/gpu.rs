@@ -522,9 +522,7 @@ impl Gpu {
         let therm_info = match self.thermal_channel_info() {
             Ok(info) => Some(info),
             Err(e) if thermal_channel_absent(&e) => {
-                log::warn!(
-                    "ThermChannelGetInfo unavailable; falling back to thermal_settings: {e}"
-                );
+                warn!("ThermChannelGetInfo unavailable; falling back to thermal_settings: {e}");
                 None
             }
             Err(e) => return Err(e),
@@ -533,7 +531,7 @@ impl Gpu {
             Some(i) if i.channel_mask != 0 => match self.thermal_channel_status(i.channel_mask) {
                 Ok(status) => Some(status),
                 Err(e) if thermal_channel_absent(&e) => {
-                    log::warn!(
+                    warn!(
                         "ThermChannelGetStatus unavailable for mask {:#x}; falling back to thermal_settings: {e}",
                         i.channel_mask
                     );
@@ -683,7 +681,7 @@ impl Gpu {
             performance_decrease: match allowable_result(self.gpu.performance_decrease())? {
                 Ok(v) => Some(v),
                 Err(e) => {
-                    log::warn!("performance_decrease unavailable: {e}");
+                    warn!("performance_decrease unavailable: {e}");
                     None
                 }
             },
@@ -1569,7 +1567,7 @@ impl Gpu {
                         | crate::Status::Error
                 ) =>
             {
-                log::warn!("vfe_equ_info: degrading NVAPI error to None: {e}");
+                warn!("vfe_equ_info: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1594,7 +1592,7 @@ impl Gpu {
                         | crate::Status::Error
                 ) =>
             {
-                log::warn!("vfe_equ_control: degrading NVAPI error to None: {e}");
+                warn!("vfe_equ_control: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1618,7 +1616,7 @@ impl Gpu {
                         | crate::Status::Error
                 ) =>
             {
-                log::warn!("vfe_var_info: degrading NVAPI error to None: {e}");
+                warn!("vfe_var_info: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1642,7 +1640,7 @@ impl Gpu {
                         | crate::Status::Error
                 ) =>
             {
-                log::warn!("vfe_var_control: degrading NVAPI error to None: {e}");
+                warn!("vfe_var_control: degrading NVAPI error to None: {e}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -2891,14 +2889,14 @@ where
         // data, not corruption — so a mismatch logs and keeps going instead
         // of panicking (debug_assert killed CI on real dual-gen hardware).
         if v.configured().voltage != v.current.voltage {
-            log::debug!("vfp planes: configured voltage != current voltage");
+            debug!("vfp planes: configured voltage != current voltage");
         }
         if !v.overclocked.is_empty() {
             if v.overclocked.voltage != v.current.voltage {
-                log::debug!("vfp planes: overclocked voltage != current voltage");
+                debug!("vfp planes: overclocked voltage != current voltage");
             }
             if v.current.frequency != v.overclocked.frequency {
-                log::debug!(
+                debug!(
                     "vfp planes: current frequency != overclocked frequency \
                      (legacy-generation divergence)"
                 );

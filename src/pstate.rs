@@ -6,7 +6,6 @@ use crate::sys::value::NvValueData;
 use crate::types::{
     Delta, Kilohertz, KilohertzDelta, Microvolts, MicrovoltsDelta, Percentage, Range, RawConversion,
 };
-use log::trace;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 

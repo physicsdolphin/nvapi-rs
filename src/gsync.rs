@@ -2,7 +2,6 @@ use crate::PhysicalGpu;
 use crate::sys::types::counted;
 use crate::sys::{gsync, handles::NvGSyncDeviceHandle};
 use crate::types::RawConversion;
-use log::trace;
 use std::convert::Infallible;
 
 #[derive(Debug)]

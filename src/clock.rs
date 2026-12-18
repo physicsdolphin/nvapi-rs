@@ -8,7 +8,6 @@ use crate::types::{
     Kilohertz, Kilohertz2Delta, KilohertzDelta, Microvolts, Percentage, Percentage1000, Range,
     RawConversion,
 };
-use log::trace;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

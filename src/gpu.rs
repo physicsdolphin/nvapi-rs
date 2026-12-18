@@ -9,7 +9,6 @@ use crate::sys::{self, driverapi, i2c};
 use crate::types::{
     Kibibytes, Kilohertz2Delta, KilohertzDelta, Percentage, Percentage1000, RawConversion,
 };
-use log::{trace, warn};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,6 +1,5 @@
 use crate::sys;
 use crate::types::RawConversion;
-use log::trace;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
