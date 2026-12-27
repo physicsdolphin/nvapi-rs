@@ -41,6 +41,11 @@ pub mod gsync;
 #[cfg(feature = "unwrapped")]
 pub mod unwrapped;
 
+/// Legacy 620.70.10-only QI exports (4 `NvAPI_Unnamed_*` IDs) that are not
+/// part of the 620.73.04 matrix or the 400-entry unwrapped inventory.
+#[cfg(feature = "unwrapped")]
+pub mod legacy_620;
+
 /// I2C API - Provides ability to read or write data using I2C protocol.
 /// These APIs allow I2C access only to DDC monitors
 pub mod i2c;
@@ -78,6 +83,8 @@ pub mod api {
     pub use crate::gsync::*;
     pub use crate::handles::*;
     pub use crate::i2c::*;
+    #[cfg(feature = "unwrapped")]
+    pub use crate::legacy_620::*;
     pub use crate::nvapi::*;
     pub use crate::sysgeneral::*;
     #[cfg(feature = "unwrapped")]

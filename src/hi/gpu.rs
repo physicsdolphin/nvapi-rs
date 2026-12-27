@@ -22,14 +22,14 @@ pub use crate::{
     CoolerInfo, CoolerPolicy, CoolerSettings, CoolerStatus, CoolerTarget, CoolerType, DisplayId,
     DriverModel, EccErrors, EffectiveClocks, FanArbiterControl, FanArbiterStatus, FanCoolerId,
     FanCurve, FanCurvePoint, Foundry, GpuType, Kibibytes, Kilohertz, KilohertzDelta, MemoryInfo,
-    Microvolts, MicrovoltsDelta, PState, PStateNativeLock, PciIdentifiers, Percentage,
-    PerfClockControlStatus, PerfFreqCap, PerfFreqCapEntry, PerfInfo, PerfLimitId, PerfStatus,
-    PerfVfTablesInfo, PerformanceDecreaseReason, PffCurve, PffPoint, PhysicalGpu,
-    PowerConnectorStatus, PowerMonitor, PowerRails, PowerTopologyChannelId, PrivateCoolerInfo,
-    RamMaker, RamType, Range, Rpm, SetFanRpmResult, SystemType, ThermalChannelInfo,
-    ThermalChannelStatus, ThermalController, ThermalTarget, UtilizationDomain, Utilizations,
-    VbiosImage, VbiosImageValidation, Vendor, VfPointType, VoltageDomain, VoltageStatus,
-    VoltageTable,
+    Microvolts, MicrovoltsDelta, PState, PStateLockEntry, PStateLockStatusInfo, PStateNativeLock,
+    PciIdentifiers, Percentage, PerfClockControlStatus, PerfFreqCap, PerfFreqCapEntry, PerfInfo,
+    PerfLimitId, PerfStatus, PerfVfTablesInfo, PerformanceDecreaseReason, PffCurve, PffPoint,
+    PhysicalGpu, PowerConnectorStatus, PowerMonitor, PowerRails, PowerTopologyChannelId,
+    PrivateCoolerInfo, RamMaker, RamType, Range, Rpm, SetFanRpmResult, SystemType,
+    ThermalChannelInfo, ThermalChannelStatus, ThermalController, ThermalTarget, UtilizationDomain,
+    Utilizations, VbiosImage, VbiosImageValidation, Vendor, VfPointType, VoltageDomain,
+    VoltageStatus, VoltageTable,
 };
 use crate::{
     BaseVoltage, ClockEntry, ClockFrequencyType, ClockRange, ClockTable, PStates, PffStatus,
@@ -88,6 +88,21 @@ pub struct GpuInfo {
     pub driver_model: Option<DriverModel>,
     pub bus: BusInfo,
     pub memory: Option<MemoryInfo>,
+    /// Provenance of `memory`: `"nvapi"` (GetMemoryInfo) or `"nvml"`
+    /// (core fallback when the NVAPI interface is absent on Linux); absent
+    /// when no memory information is available.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub memory_source: Option<String>,
+    /// Native GetMemoryInfo refusal/error, preserved even when a fallback
+    /// filled `memory` (and the only explanation when `memory` is None).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub memory_error: Option<String>,
     pub system_type: SystemType,
     pub gpu_type: GpuType,
     pub arch: ArchInfo,
@@ -108,6 +123,17 @@ pub struct GpuInfo {
     /// framebuffer oriented, not virtualization. One-shot descriptor (zero = no caps / not
     /// reported), appropriate for `get-info`. See [ComputeCapabilities].
     pub compute_capabilities: ComputeCapabilities,
+    /// False when `GetComputeCapabilities` is absent/refused (Linux QI NULL
+    /// returns NVAPI_NO_IMPLEMENTATION -3): `compute_capabilities.flags` is
+    /// then the default zero word, NOT a measured capability mask.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub compute_capabilities_supported: bool,
+    /// Native GetComputeCapabilities error when unsupported/failed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub compute_capabilities_error: Option<String>,
     pub base_clocks: ClockFrequencies,
     pub boost_clocks: ClockFrequencies,
     pub sensors: Vec<SensorDesc>,
@@ -171,6 +197,34 @@ impl VfpRange {
 impl From<ClockRange> for VfpRange {
     fn from(c: ClockRange) -> Self {
         Self::from_clock_range(c, false)
+    }
+}
+
+/// One capability counter probe: value when the NVAPI call succeeded, or
+/// the refusal status/error when it failed. `status_code == -3`
+/// (NoImplementation) is a QI-absent interface on Linux; `-104`
+/// (NotSupported) is a driver refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeCapProbe {
+    pub value: Option<u32>,
+    pub status_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+impl From<crate::NvapiResult<u32>> for ComputeCapProbe {
+    fn from(result: crate::NvapiResult<u32>) -> Self {
+        match result {
+            Ok(value) => Self {
+                value: Some(value),
+                status_code: None,
+                error: None,
+            },
+            Err(e) => Self {
+                value: None,
+                status_code: Some(e.raw_status.unwrap_or_else(|| e.status.raw())),
+                error: Some(e.to_string()),
+            },
+        }
     }
 }
 
@@ -374,6 +428,19 @@ impl Gpu {
             Err(..) => (Default::default(), Default::default()),
         };
 
+        // Capture native refusal/error provenance for the two cap surfaces
+        // whose NVAPI IDs are Linux-absent (GetMemoryInfo / GetCompute
+        // Capabilities) instead of silently serializing None / zero flags.
+        let (memory, memory_error) = match allowable_result(self.gpu.memory_info())? {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let memory_source = memory.as_ref().map(|_| "nvapi".to_string());
+        let (compute_capabilities, compute_capabilities_supported, compute_capabilities_error) =
+            match allowable_result(self.gpu.compute_capabilities())? {
+                Ok(c) => (c, true, None),
+                Err(e) => (Default::default(), false, Some(e.to_string())),
+            };
         Ok(GpuInfo {
             id: self.id(),
             uuid: allowable_result(self.gpu.uuid())?.ok(),
@@ -385,7 +452,9 @@ impl Gpu {
             // allowable_result since the -6 addition; see hi/mod.rs.
             driver_model: allowable_result(self.gpu.driver_model())?.ok(),
             bus: allowable_result_fallback(self.gpu.bus_info(), Default::default())?,
-            memory: allowable_result(self.gpu.memory_info())?.ok(),
+            memory,
+            memory_source,
+            memory_error,
             ecc: EccInfo {
                 enabled_by_default: allowable_result_fallback(
                     self.gpu
@@ -395,10 +464,9 @@ impl Gpu {
                 )?,
                 info: allowable_result_fallback(self.gpu.ecc_status(), Default::default())?,
             },
-            compute_capabilities: allowable_result_fallback(
-                self.gpu.compute_capabilities(),
-                Default::default(),
-            )?,
+            compute_capabilities,
+            compute_capabilities_supported,
+            compute_capabilities_error,
             system_type: allowable_result_fallback(self.gpu.system_type(), SystemType::Unknown)?,
             gpu_type: allowable_result_fallback(self.gpu.gpu_type(), GpuType::Unknown)?,
             arch: allowable_result_fallback(self.gpu.architecture(), Default::default())?,
@@ -1699,35 +1767,35 @@ impl Gpu {
     /// Each entry is the raw u32, `None` where this board/driver refuses
     /// that counter (-100/-104 class).
     pub fn compute_caps(&self) -> crate::Result<BTreeMap<&'static str, Option<u32>>> {
-        let ok = |r: crate::NvapiResult<u32>| -> Option<u32> {
-            match r {
-                Ok(v) => Some(v),
-                Err(e)
-                    if matches!(
-                        e.status,
-                        crate::Status::NotSupported | crate::Status::NoImplementation
-                    ) =>
-                {
-                    None
-                }
-                Err(_) => None,
-            }
-        };
-        let mut m: BTreeMap<&'static str, Option<u32>> = BTreeMap::new();
-        m.insert("vpe_count", ok(self.gpu.vpe_count()));
-        m.insert("raster_backend_count", ok(self.gpu.raster_backend_count()));
-        m.insert("total_tpc_count", ok(self.gpu.total_tpc_count()));
-        m.insert("total_sm_count", ok(self.gpu.total_sm_count()));
-        m.insert("total_sp_count", ok(self.gpu.total_sp_count()));
-        m.insert("core_count", ok(self.gpu.core_count()));
-        m.insert("shader_pipe_count", ok(self.gpu.shader_pipe_count()));
+        Ok(self
+            .compute_caps_detailed()
+            .into_iter()
+            .map(|(name, probe)| (name, probe.value))
+            .collect())
+    }
+
+    /// Per-counter version of [`Self::compute_caps`]: keeps the NVAPI status
+    /// code and error text for refused/absent interfaces instead of
+    /// collapsing every failure to `None`.
+    pub fn compute_caps_detailed(&self) -> BTreeMap<&'static str, crate::hi::ComputeCapProbe> {
+        let mut m: BTreeMap<&'static str, crate::hi::ComputeCapProbe> = BTreeMap::new();
+        m.insert("vpe_count", self.gpu.vpe_count().into());
+        m.insert(
+            "raster_backend_count",
+            self.gpu.raster_backend_count().into(),
+        );
+        m.insert("total_tpc_count", self.gpu.total_tpc_count().into());
+        m.insert("total_sm_count", self.gpu.total_sm_count().into());
+        m.insert("total_sp_count", self.gpu.total_sp_count().into());
+        m.insert("core_count", self.gpu.core_count().into());
+        m.insert("shader_pipe_count", self.gpu.shader_pipe_count().into());
         m.insert(
             "shader_sub_pipe_count",
-            ok(self.gpu.shader_sub_pipe_count()),
+            self.gpu.shader_sub_pipe_count().into(),
         );
-        m.insert("partition_count", ok(self.gpu.partition_count()));
-        m.insert("active_outputs", ok(self.gpu.active_outputs()));
-        Ok(m)
+        m.insert("partition_count", self.gpu.partition_count().into());
+        m.insert("active_outputs", self.gpu.active_outputs().into());
+        m
     }
 
     /// Write a signed kHz offset into one clock-domain's control record via
@@ -1960,6 +2028,12 @@ impl Gpu {
     /// nothing is locked. `Ok(None)` if the driver doesn't expose it.
     pub fn pstate_lock_status(&self) -> crate::Result<Option<Vec<u8>>> {
         self.gpu.pstate_lock_status().map_err(Into::into)
+    }
+
+    /// Detailed ClientPStateLimitStatus: filtered locked set plus raw
+    /// `{type, pstate, locked}` entries for diagnostics.
+    pub fn pstate_lock_status_detailed(&self) -> crate::Result<Option<PStateLockStatusInfo>> {
+        self.gpu.pstate_lock_status_detailed().map_err(Into::into)
     }
 
     /// Set the native NVAPI P-State lock (NDA 0x39442CFB, the the ref tool

@@ -2536,30 +2536,37 @@ pub mod undocumented {
     // ------------------------------------------------------------------
     // PowerMonitor V4 — the deployed driver's richest GetInfo layout.
     //
-    // RE'd 2026-07-27 from the live driver on RTX 4060 Laptop: GetInfo
-    // (0xC12EB19E) accepts magic (4<<16)|6312 = 268456, returning a 6312-byte
-    // buffer whose first 0x34 bytes are the header below and whose remaining
-    // 6260 bytes hold a VARIABLE-LENGTH, SPARSELY-PACKED per-channel
-    // descriptor table. Each descriptor's length depends on its channel_type
-    // (type 5/7 carry VF-estimation LUT tables; type 1/8 are small), so the
-    // records are NOT a fixed-stride array — observed descriptor offsets were
-    // 0x34, 0x74, 0xE8, 0x160, 0x28C, ... (irregular strides).
-    //
-    // Because of that, this struct exposes the descriptor region as a raw
-    // byte buffer (`descriptors`); the hi layer parses it by signature scan
-    // (channel_type in 1..=8 + a plausible PowerRail), reusing the exact logic
-    // proven in core/tests/gpu_readonly.rs::nvapi_power_monitor_raw. Each
-    // descriptor's decoded header is: [pwr_device_mask, channel_type,
-    // pwr_rail, volt_fixed_uv, pwr_corr_slope(4096=Q12), curr_corr_slope, ...].
+    // Live 620.70.10 (RTX 2080 Ti) and the RTSS V2 layout agree: after the
+    // 0x1C-byte header + 11-byte padding, the 32 per-channel descriptors
+    // start at byte offset 0x28 and are fixed 0x3C-byte records (matching
+    // NV_GPU_POWER_MONITOR_POWER_CHANNEL_INFO_V2 exactly):
+    //   +0x00 pwr_device_mask, +0x04 pwr_offset_mw, +0x08 pwr_limit_mw,
+    //   +0x0C channel_type, +0x10 pwr_rail, +0x14 volt_fixed_uv,
+    //   +0x18 pwr_corr_slope, +0x1C curr_corr_slope,
+    //   +0x20 curr_corr_offset_ma, +0x24 rsvd[8], +0x2C data[16].
+    // Channel bit N in channel_mask maps to descriptor slot N.
     //
     // VERSION ALIGNMENT: v1|2728 (magic 68264), v3|3240 (199848), and v4|6312
-    // (268456) share an IDENTICAL header + descriptor-offset layout — they
-    // differ ONLY in where the type=5 VF-LUT records truncate (smaller magic
-    // = less VF-curve detail, but the same channel identity). v1|404 (65940)
-    // is header-only (just channel_mask, no descriptors). The hi-layer reader
-    // tries v4 -> v3 -> v1|2728 in order so older drivers that reject v4
-    // still get descriptors. See `nvapi_rs::power` for the fallback chain.
+    // (268456) share an IDENTICAL header + descriptor-offset layout. v1|404
+    // (65940) is the header-only fallback.
     // ------------------------------------------------------------------
+
+    /// Byte offset of the first per-channel descriptor in the versioned
+    /// GetInfo layouts (0x28, not 0x34: the old 0x34 offset skipped
+    /// descriptor0's pwr_device_mask/pwr_offset/pwr_limit fields and the
+    /// 11-byte padding after total_gpu_channel_idx).
+    pub const NV_GPU_POWER_MONITOR_DESCRIPTOR_BASE: usize = 0x28;
+    /// Fixed stride of one descriptor (RTSS
+    /// `NV_GPU_POWER_MONITOR_POWER_CHANNEL_INFO_V2`).
+    pub const NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE: usize = 0x3C;
+    /// Descriptor slots in the table (one per channel-mask bit).
+    pub const NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT: usize = 32;
+    /// V1 GetStatus stamp (392 bytes = 8-byte header + 32 × 12-byte slots).
+    pub const NV_GPU_POWER_MONITOR_STATUS_V1_STAMP: u32 = 0x0001_0188;
+    /// V1 GetStatus per-channel slot offset: 0x08 + 12 × channel_bit.
+    pub fn power_monitor_status_v1_slot_offset(bit: u32) -> Option<usize> {
+        (bit < 32).then_some(8 + 12 * bit as usize)
+    }
 
     /// Shared header fields for the v1|2728 / v3|3240 / v4|6312 GetInfo
     /// layouts (identical across all three). The descriptor region that
@@ -2577,12 +2584,12 @@ pub mod undocumented {
                     pub ch_rel_mask: u32,
                     pub total_gpu_power_channel_mask: u32,
                     pub total_gpu_channel_idx: u8,
-                    /// Header padding to byte offset 0x34 (first descriptor).
-                    pub header_rsvd: Array<[u8; 0x34 - 0x1D]>,
-                    /// Variable-length, sparsely-packed per-channel descriptors.
-                    /// Parsed by signature scan (channel_type 1..=8 + plausible
-                    /// PowerRail); record length varies with channel_type.
-                    pub descriptors: Array<[u8; $magic_size - 0x34]>,
+                    /// Header padding to byte offset 0x28 (first descriptor):
+                    /// 11 bytes after total_gpu_channel_idx (matches the V2
+                    /// struct's `rsvd: Padding<[u8; 11]>`).
+                    pub header_rsvd: Array<[u8; 0x28 - 0x1D]>,
+                    /// 32 fixed 0x3C-byte per-channel descriptor records.
+                    pub descriptors: Array<[u8; $magic_size - 0x28]>,
                 }
             }
 
@@ -2612,7 +2619,7 @@ pub mod undocumented {
 
     // Additional accepted GetInfo stamps (Linux 620): V5 0x5C428 =
     // (5<<16)|50216 and header-only V1 0x10194 = (1<<16)|404 (no relmask /
-    // totmask). V5 shares the 0x34-byte header + descriptor region format.
+    // totmask). V5 shares the 0x28-byte header + descriptor region format.
     powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V5, 50216);
     powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V1_404, 404);
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V5(5) = 50216 }
@@ -2621,7 +2628,7 @@ pub mod undocumented {
     /// Accepted `NvAPI_GPU_PowerMonitorGetInfo` stamps (handler 0x45c10):
     /// header-only V1 0x10194 (404 B), V1 0x10AA8 (2728 B), V3 0x30CA8
     /// (3240 B), V4 0x418A8 (6312 B), V5 0x5C428 (50216 B). All share the
-    /// 0x34-byte header + descriptor-region format; 0x10194 has no rel/tot
+    /// 0x28-byte header + descriptor-region format; 0x10194 has no rel/tot
     /// masks.
     pub const NV_GPU_POWER_MONITOR_INFO_ACCEPTED_STAMPS: [u32; 5] =
         [0x10194, 0x10AA8, 0x30CA8, 0x418A8, 0x5C428];

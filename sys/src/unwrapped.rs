@@ -143,14 +143,14 @@ pub const UNKNOWN_API_ENTRIES: [UnknownApiEntry; 5] = [
         id: 0x2ad3dbab,
         name: "Unknown_2AD3DBAB_PowerMonitorGetStatusV45",
         handler_va: 0x75fb0,
-        note: "PowerMonitor GetStatus V4/V5 sibling (v4|392 / v5|392); no new data vs wrapped 0xF40238EF",
+        note: "Name is historical: local 620.70.10 handler 0x83750 accepts ONLY stamp 0x50188 (0x40188 rejected -9); RM 0x2080A036; not a V4/V5 sibling of 0xF40238EF",
     },
     UnknownApiEntry {
         api: crate::nvid::Api::Unknown_4E0B05ED,
         id: 0x4e0b05ed,
         name: "Unknown_4E0B05ED",
         handler_va: 0x56ee0,
-        note: "Linux-only, dispatcher-dead on 610 -> -23",
+        note: "Linux-only GET-shaped 610 selector 0xC4; 620.70.10 main dispatcher -23 then fallback dispatcher 0x9d8e0 implements 0xC4 (0x9da20), so may be live; local handler VA 0x61ca0; keep QI-only until ABI verified",
     },
     UnknownApiEntry {
         api: crate::nvid::Api::Unknown_7457CAB5,
@@ -164,7 +164,7 @@ pub const UNKNOWN_API_ENTRIES: [UnknownApiEntry; 5] = [
         id: 0x7b9681da,
         name: "Unknown_7B9681DA",
         handler_va: 0x111d0,
-        note: "Linux-only, dispatcher-dead on 610 -> -23",
+        note: "Linux-only SET/action 610 selector 0xC0; 620.70.10 main dispatcher -23 then fallback dispatcher 0x9d8e0 implements 0xC0 (0x9dc00); local handler VA 0x12ff0; do not call",
     },
     UnknownApiEntry {
         api: crate::nvid::Api::Unknown_F9D60904,
@@ -259,7 +259,8 @@ pub struct UnwrappedApi {
     pub api: crate::nvid::Api,
     /// Audit family label.
     pub family: &'static str,
-    /// Linux 620.73.04 shim handler VA.
+    /// Reference Linux 620.73.04 shim handler VA (local x86_64 620.70.10
+    /// handler addresses differ; do not treat as portable).
     pub handler_va: u32,
     /// Audit matrix `accepted_stamps` field.
     pub accepted_stamps: &'static str,
@@ -301,8 +302,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_DIAG_ModeRestrictInfo,
         family: "DIAG",
         handler_va: 0x7c700,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "620.70.10: 0x50188 only (0x40188 -9)",
+        rm_cmd: "0x2080A036",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -361,7 +362,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_Diag_ResetPexCounters,
         family: "Diag_",
         handler_va: 0x7c8e0,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (h, w1 scalar)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -371,7 +372,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_EnumPhysicalGPUsInternal,
         family: "EnumPhysicalGPUsInternal",
         handler_va: 0xb430,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (pHandles, pCount)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -401,7 +402,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_GetPM1Available,
         family: "GPS",
         handler_va: 0x7da00,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (single *mut u32 out)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -431,7 +432,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPS_SetPM1Available,
         family: "GPS",
         handler_va: 0x7da90,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (single u32)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -1121,8 +1122,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPerfClockControl,
         family: "Get",
         handler_va: 0x72890,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (h, out0*, out1*, out2*)",
+        rm_cmd: "0x2080A020",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -1171,7 +1172,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_GetPowerConnectorStatus,
         family: "Get",
         handler_va: 0x54a60,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (h, out0*, out1*, out2*)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2711,7 +2712,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_GPU_SetPerfClockControl,
         family: "Set",
         handler_va: 0x72800,
-        accepted_stamps: "undecoded",
+        accepted_stamps: "none (h, u32 x3)",
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -2921,8 +2922,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_CheckIfDriverHackedForSLI,
         family: "SYS_",
         handler_va: 0x7cdf0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (single output byte*)",
+        rm_cmd: "0xaf",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2931,8 +2932,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetChipSetTopologyStatus,
         family: "SYS_",
         handler_va: 0x7ce70,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 bare stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -2951,8 +2952,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_GetDisplayPowerSavingState,
         family: "SYS_",
         handler_va: 0x7d2f0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 bare stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3001,8 +3002,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SYS_SpbControl,
         family: "SYS_",
         handler_va: 0x7d8f0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none ((u32, u32, *mut c_void))",
+        rm_cmd: "0x7f",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3011,8 +3012,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_CloseCaptureSession,
         family: "SwInstr",
         handler_va: 0xb650,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3021,8 +3022,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_GetCapabilities,
         family: "SwInstr",
         handler_va: 0xb630,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3031,8 +3032,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_GetCaptureData,
         family: "SwInstr",
         handler_va: 0xb680,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3041,8 +3042,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_GetInterfaceRevision,
         family: "SwInstr",
         handler_va: 0xb610,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3051,8 +3052,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_GetSensorPoints,
         family: "SwInstr",
         handler_va: 0xb620,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3061,8 +3062,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_GetSnapshot,
         family: "SwInstr",
         handler_va: 0xb690,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3071,8 +3072,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_OpenCaptureSession,
         family: "SwInstr",
         handler_va: 0xb640,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3081,8 +3082,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_StartCaptureSession,
         family: "SwInstr",
         handler_va: 0xb660,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -3091,8 +3092,8 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_SwInstr_StopCaptureSession,
         family: "SwInstr",
         handler_va: 0xb670,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "none (-104 stub)",
+        rm_cmd: "none (-104 stub)",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -4321,7 +4322,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_DIAG_ModeRestrictInfo` (ID `0x361bf51c`; family `DIAG`).
     ///
-    /// Audit matrix: handler_va `0x7c700`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7c700`; accepted_stamps `620.70.10: 0x50188 only (0x40188 -9)`; rm_cmd `0x2080A036`.
     ///
     /// ABI (620.73.04 shim handler `0x7c700`): `(hPhysicalGpu, pInfo)`; RM
     /// control `0x26` (12 B internal) writes bit0 into pInfo dword +4.
@@ -4338,7 +4339,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_Diag_ResetPexCounters` (ID `0x9e724364`; family `Diag_`).
     ///
-    /// Audit matrix: handler_va `0x7c8e0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7c8e0`; accepted_stamps `none (h, w1 scalar)`; rm_cmd `undecoded`.
     ///
     /// ABI (620.73.04 shim handler `0x7c8e0`): `(hPhysicalGpu, w1)`; the second
     /// argument is a 32-bit scalar stored in the RM request (+12), not a pointer.
@@ -4356,7 +4357,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_EnumPhysicalGPUsInternal` (ID `0x264c5763`; family `EnumPhysicalGPUsInternal`).
     ///
-    /// Audit matrix: handler_va `0xb430`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb430`; accepted_stamps `none (pHandles, pCount)`; rm_cmd `undecoded`.
     ///
     /// ABI (620.73.04 shim handler `0xb430`): `(pHandles, pCount)`, same shape as
     /// `NvAPI_EnumPhysicalGPUs`: writes 8-byte opaque handles into the array and
@@ -4374,7 +4375,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_GPS_GetPM1Available` (ID `0x7a2d309e`; family `GPS`).
     ///
-    /// Audit matrix: handler_va `0x7da00`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7da00`; accepted_stamps `none (single *mut u32 out)`; rm_cmd `undecoded`.
     ///
     /// ABI (620.73.04 shim handler `0x7da00`): single output `*mut u32`, no
     /// version stamp. Live GB10: `NVAPI_NOT_SUPPORTED (-104)`. No GPU handle
@@ -4395,7 +4396,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_GPS_SetPM1Available` (ID `0xe262027c`; family `GPS`).
     ///
-    /// Audit matrix: handler_va `0x7da90`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7da90`; accepted_stamps `none (single u32)`; rm_cmd `undecoded`.
     ///
     /// ABI (620.73.04 shim handler `0x7da90`): single 32-bit value in w0
     /// (RM selector `0x2e` with value). Mutating / action entry point: raw
@@ -4818,7 +4819,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_GPU_SetPerfClockControl` (ID `0xfe0e5187`; family `Set`).
     ///
-    /// Audit matrix: handler_va `0x72800`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x72800`; accepted_stamps `none (h, u32 x3)`; rm_cmd `undecoded`.
     ///
     /// ABI (620.73.04 shim handler `0x72800`): `(hPhysicalGpu, w1, w2, w3)`.
     /// The three scalar dwords are packed with the handle into an RM control
@@ -4878,7 +4879,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SYS_CheckIfDriverHackedForSLI` (ID `0x79e4d097`; family `SYS_`).
     ///
-    /// Audit matrix: handler_va `0x7cdf0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7cdf0`; accepted_stamps `none (single output byte*)`; rm_cmd `0xaf`.
     ///
     /// ABI (620.73.04 shim handler `0x7cdf0`): single output byte pointer; no
     /// version stamp. Issues RM control `0xaf` (8 B) and writes the low byte of
@@ -4896,7 +4897,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SYS_GetChipSetTopologyStatus` (ID `0x8a50f126`; family `SYS_`).
     ///
-    /// Audit matrix: handler_va `0x7ce70`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7ce70`; accepted_stamps `none (-104 bare stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 handler `0x7ce70` is a bare
     /// `mov w0, #-104; ret` (NVAPI_NOT_SUPPORTED) stub with no argument access.
@@ -4915,7 +4916,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SYS_GetDisplayPowerSavingState` (ID `0xd8bf768c`; family `SYS_`).
     ///
-    /// Audit matrix: handler_va `0x7d2f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7d2f0`; accepted_stamps `none (-104 bare stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 handler `0x7d2f0` is a bare
     /// `mov w0, #-104; ret` (NVAPI_NOT_SUPPORTED) stub with no argument access.
@@ -4934,7 +4935,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SYS_SpbControl` (ID `0x60a56701`; family `SYS_`).
     ///
-    /// Audit matrix: handler_va `0x7d8f0`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0x7d8f0`; accepted_stamps `none ((u32, u32, *mut c_void))`; rm_cmd `0x7f`.
     ///
     /// ABI (620.73.04 shim handler `0x7d8f0`): `(w0, w1, x2)`; the handler
     /// checks `selector <= 0x1ff`, `param` bounds and non-NULL `pData`, reads an
@@ -4954,7 +4955,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_CloseCaptureSession` (ID `0x7def8998`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb650`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb650`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -4974,7 +4975,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_GetCapabilities` (ID `0xc0c4c680`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb630`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb630`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -4994,7 +4995,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_GetCaptureData` (ID `0xfb90bdc1`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb680`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb680`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5014,7 +5015,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_GetInterfaceRevision` (ID `0x55a45ad2`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb610`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb610`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5034,7 +5035,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_GetSensorPoints` (ID `0x8b8c90e4`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb620`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb620`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5054,7 +5055,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_GetSnapshot` (ID `0xfa66ed29`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb690`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb690`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5074,7 +5075,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_OpenCaptureSession` (ID `0xacce03f4`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb640`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb640`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5094,7 +5095,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_StartCaptureSession` (ID `0x29e0a109`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb660`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb660`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare
@@ -5114,7 +5115,7 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_SwInstr_StopCaptureSession` (ID `0x25abda26`; family `SwInstr`).
     ///
-    /// Audit matrix: handler_va `0xb670`; accepted_stamps `undecoded`; rm_cmd `undecoded`.
+    /// Audit matrix: handler_va `0xb670`; accepted_stamps `none (-104 stub)`; rm_cmd `none (-104 stub)`.
     ///
     /// ABI placeholder: the Linux 620.73.04 shim handlers for all 9
     /// `NvAPI_SwInstr_*` IDs (`0xb610`..`0xb690`) are bare

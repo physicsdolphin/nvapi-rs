@@ -1229,9 +1229,11 @@ mod thermal_tier_tests {
     #[test]
     fn thermal_policy_status_v3_decodes_policy_id_zero() {
         use thermal::undocumented::*;
-        let mut raw = NV_GPU_CLIENT_THERMAL_POLICY_STATUS_V3::default();
-        raw.temp_limit_C = 83 * 256;
-        raw.remove_tdp_limit = false.into();
+        let raw = NV_GPU_CLIENT_THERMAL_POLICY_STATUS_V3 {
+            temp_limit_C: 83 * 256,
+            remove_tdp_limit: false.into(),
+            ..Default::default()
+        };
         // Default policy_id is 0 = Unspecified (live 621.40 AD107 status
         // table entry 0); conversion must not fail the whole vector.
         let limit: ThermalLimit = raw.convert_raw().expect("policy_id 0 must decode");

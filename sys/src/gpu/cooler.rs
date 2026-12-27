@@ -1321,7 +1321,17 @@ pub mod undocumented {
     // Status struct (0x210A8, per-cooler stride 33 dword — same indexing):
     //   dword 10   u32 tach-type (0=active → dword 19 is current RPM)
     //   dword 19   u32 current speed (driver scale, same unit as min/max)
-    //   dword 24   u32 current PWM level (×100/65536 → percent)
+    //   dword 20   u32 current fan level (Q16.16, 65536 = 100%); live
+    //              Turing 620.70.10: 26569 → 40.54%, matching the public
+    //              ClientFanCoolersGetStatus level (41%) and NVML fan.speed.
+    //   dword 21   u32 level ceiling (same Q16.16 scale; live 65536 = 100%)
+    //   dword 22   u32 second level copy / target (live 26551 ≈ 40.51%)
+    //   dword 23   u32 mirrored current level (live 26569 ≈ 40.54%)
+    //   dword 24   u32 current PWM duty (Q16.16, ×100/65536 → percent);
+    //              live Turing 620.70.10: 20382/21365 → 31.11/32.60%, a
+    //              distinct PWM-duty value from the fan-speed level above.
+    //   dword 25   u32 V2-only extra PWM field (V1 handler branch skips it;
+    //              live 20414 ≈ 31.15%)
     //
     // IMPORTANT: the "RPM" fields are in the DRIVER's scale. On the 2070
     // desktop the scale is the normalized 0..65536 duty grid (set v =
@@ -1378,7 +1388,20 @@ pub mod undocumented {
     // Status-struct field offsets (dword index × 4, same 33-dword stride):
     pub const NV_GPU_FAN_COOLER_OFF_ST_TYPE: usize = 10 * 4; // dword 10 (tach kind)
     pub const NV_GPU_FAN_COOLER_OFF_ST_CURRENT: usize = 19 * 4; // dword 19 (current speed)
-    pub const NV_GPU_FAN_COOLER_OFF_ST_PWM: usize = 24 * 4; // dword 24 (current PWM Q16)
+    /// Status dword 20: current fan level on the Q16.16 0..65536 scale
+    /// (65536 = 100%). Matches public ClientFanCoolersGetStatus level and
+    /// NVML fan speed on live Turing 620.70.10; distinct from PWM duty
+    /// (ST_PWM). Convert with exact `raw * 100 / 65536`, clamped to 100.
+    pub const NV_GPU_FAN_COOLER_OFF_ST_LEVEL: usize = 20 * 4; // dword 20 (current level Q16)
+    /// Status dword 21: level ceiling on the same Q16.16 scale (live 65536).
+    pub const NV_GPU_FAN_COOLER_OFF_ST_LEVEL_MAX: usize = 21 * 4; // dword 21 (max level Q16)
+    /// Status dword 24: current PWM duty on the Q16.16 0..65536 scale
+    /// (not the tach/public fan-speed percentage). Convert with exact
+    /// `raw * 100 / 65536`, clamped to 100.
+    pub const NV_GPU_FAN_COOLER_OFF_ST_PWM: usize = 24 * 4; // dword 24 (current PWM duty Q16)
+    /// Status dword 25 (V2 layouts only): extra PWM field skipped by the V1
+    /// handler branch; not decoded by callers.
+    pub const NV_GPU_FAN_COOLER_OFF_ST_PWM_V2: usize = 25 * 4; // dword 25 (V2-only PWM Q16)
 
     nvstruct! {
         /// Private FanCooler info block (structure magic `0x108A8`,
@@ -1612,8 +1635,8 @@ pub mod undocumented {
 
         /// Undocumented (NDA 0x3CC2D181). Fills the private cooler status
         /// struct (magic 0x210A8): per-cooler current speed (dword 19,
-        /// driver scale) + current PWM (dword 24, Q16). RE'd from ref tool 2
-        /// pollFanSpeed.
+        /// driver scale), fan level (dword 20, Q16.16) and PWM duty
+        /// (dword 24, Q16.16). RE'd from ref tool 2 pollFanSpeed.
         ///
         /// Stamp ladder (live Linux 620 + 621.40 handler `0x1801F7A60`): V2
         /// 0x210A8 (`NV_GPU_FAN_COOLER_STATUS_V2_MAGIC`, 4264 B) and V1

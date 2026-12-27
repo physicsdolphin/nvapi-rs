@@ -668,7 +668,7 @@ pub struct VfeVarControlEntry {
 pub struct VfeVarControl {
     /// stamp the driver accepted/echoed for this table
     pub stamp: u32,
-    /// header count-ish u32 @+8 (live 0x46) / @+0x24 (large tier live 20)
+    /// header count-ish u32 @+8 (small tier live 200) / @+0x24 (large tier live 200)
     pub count: u32,
     /// entries whose first dwords are nonzero
     pub entries: Vec<VfeVarControlEntry>,
@@ -800,17 +800,30 @@ pub struct ClkVfPointPrivate {
     /// renderer keeps the single-voltage form).
     pub volt_current_uV: u32,
     /// EXTENDED-section per-domain current frequency (MHz), POSITIONAL
-    /// slot 0..=3 (record+0x74+0x10*k). Present only when the record's
-    /// +0x2C/+0x40 extension markers are non-zero. Attribution is
-    /// layout-derived: the roster [XBAR, SYS, MSD, HOST] minus every
+    /// slot 0..=3 (record+0x74+0x10*k) — V/F-CURVE records only. The
+    /// +0x74+ region is part of the non-small record layout on every
+    /// generation; the +0x2C/+0x40 dwords are Q16.16 payload fields, NOT
+    /// extension-presence markers (they are non-zero on Turing type-3
+    /// pstate-bin records too). Pstate-bin records route their slot-0 pair
+    /// to [`Self::pstate_bin_ext`] and leave these arrays zero. Attribution
+    /// is layout-derived: the roster [XBAR, SYS, MSD, HOST] minus every
     /// domain that has its own main vf_curve block — Turing (only gpc
-    /// main): XBAR/SYS/MSD/HOST; Ampere (xbar main): SYS/MSD/HOST; Ada
-    /// (msd main too): SYS/HOST (live A/B: the 35-distinct 225..1335
+    /// main): XBAR/SYS/MSD/HOST (slot labels unverified on Turing, so the
+    /// fabric relation fails closed); Ampere (xbar main): SYS/MSD/HOST;
+    /// Ada (msd main too): SYS/HOST (live A/B: the 35-distinct 225..1335
     /// slot is HOST, not MSD). Never a generation table.
     pub domain_freqs_mhz: [u32; 4],
     /// EXTENDED-section per-domain current voltage (µV), same indexing
-    /// and presence rule as domain_freqs_mhz (record+0x78+0x10*k).
+    /// and curve-only rule as domain_freqs_mhz (record+0x78+0x10*k).
     pub domain_volts_uV: [u32; 4],
+    /// Pstate-bin record extension pair `[+0x74, +0x78]` (Turing/Ampere/
+    /// Ada type-3/7 bins). NOT a domain V/F current pair: live-certified
+    /// semantics are mem bins = PCIe gen mode per pstate (1/2/3) and disp
+    /// bins = Hub frequency (MHz), with +0x78 echoing the bin voltage.
+    /// Zero on V/F-curve records. Kept out of `domain_freqs_mhz` so bin
+    /// rows never masquerade as fabric domain currents.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pstate_bin_ext: [u32; 2],
     /// per-point V/F-curve voltage offset (µV, signed). Blackwell only
     /// (+0x64 as i32); 0 on every generation whose +0x64 slot is the
     /// current-frequency term.

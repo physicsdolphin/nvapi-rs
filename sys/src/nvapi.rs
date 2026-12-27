@@ -286,13 +286,15 @@ impl NvVersion {
     }
 
     pub const fn new(size: usize, version: u16) -> Self {
-        // NVAPI packs size into the low 16 bits of the version dword. For
-        // structs >64 KiB (the RE'd private mega-structs: pstates private V4,
-        // clk-vf-points V3, power-policies V1) the size bits are TRUNCATED —
-        // this is fine in practice because the driver builds its expected
-        // dword from its own struct the same way, so the lossy encoding
-        // compares equal on both sides. Layout drift is pinned separately by
-        // the `= size` literals in nvversion! and the layout tests.
+        // NVAPI packs the version in the high 16 bits and the struct size in
+        // the low 16 bits, built with a bitwise OR. For structs <=64 KiB the
+        // fields are disjoint. For the RE'd >64 KiB private mega-structs
+        // (pstates private V4 = 0x432D0, clk-vf-points V3, power-policies V1
+        // = 0x54BF4) the size's high bits overlap the version field: OR
+        // merges them (e.g. size 0x54BF4 | version 15<<16 = 0xF4BF4), which
+        // matches the driver's own expected stamp. Do NOT change this to a
+        // mask without checking `nvversion!` stamp literals; layout drift is
+        // pinned separately by the `= size` literals and layout tests.
         Self {
             data: size as u32 | (version as u32) << 16,
         }
@@ -413,11 +415,22 @@ mod nvversion_tests {
     }
 
     #[test]
-    fn size_truncation_documented() {
-        // >64 KiB structs truncate the size field by design: the driver builds
-        // the same lossy dword from its own struct, so both sides compare
-        // equal. Pin it so a change here is a conscious one.
+    fn size_overlap_with_version_is_documented() {
+        // >64 KiB structs OR the size's high bits into the version field:
+        // the driver builds the same merged dword from its own struct, so
+        // both sides compare equal. Pin both the aligned and overlapping
+        // forms so a mask/truncation change is conscious.
         assert_eq!(NvVersion::new(0x10000, 1).size(), 0);
         assert_eq!(NvVersion::new(0x10000, 1).data, 0x10000);
+        // 347124 B = 0x54BF4; version 15 -> 0xF4BF4 (matches power-policies V1).
+        assert_eq!(NvVersion::new(0x54BF4, 15).data, 0xF4BF4);
+        assert_eq!(NvVersion::new(0x54BF4, 15).version(), 0xF);
+        assert_eq!(NvVersion::new(0x54BF4, 15).size(), 0x4BF4);
+        // 275152 B = 0x432D0; version 4 -> 0x432D0 (pstates private V4).
+        assert_eq!(NvVersion::new(0x432D0, 4).data, 0x432D0);
+        // Public VFP V3: 0x15B0C | 3<<16 = 0x35B0C (live-accepted; raw
+        // 0x15B0C is rejected -9 by the driver).
+        assert_eq!(NvVersion::new(0x15B0C, 3).data, 0x35B0C);
+        assert_eq!(NvVersion::new(0x15B0C, 3).version(), 3);
     }
 }

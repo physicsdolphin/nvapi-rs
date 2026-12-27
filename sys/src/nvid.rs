@@ -1211,16 +1211,14 @@ NvAPI_GPU_PowerMonitorGetInfo = 0xc12eb19e,
 /// collapsed) but that was because ch0 is an input/16-pin summation channel,
 /// not the board total — resolved by GPU-Z cross-validation.
 NvAPI_GPU_PowerMonitorGetStatus = 0xf40238ef,
-/// PowerMonitor GetStatus V4/V5 sibling entry point (NDA, ID 0x2AD3DBAB).
-/// Distinct handler @0x1802A14F0 (the wrapped `0xF40238EF` is @0x180258170)
-/// that accepts version magics `0x50188` (v5|392) and `0x40188` (v4|392) —
-/// alternate version negotiations of the SAME 392-byte per-rail power
-/// struct. nvoc already reads per-rail power live via `0xF40238EF`
-/// (which accepts v1|392..v5|9072), so this sibling offers no new data —
-/// kept registered so the IID is reserved/documented. Found by triaging the
-/// 229 unregistered non-stub IIDs in nvapi64_impl.dll's QI table (R610.74):
-/// it was the ONLY OC-relevant ID among them; the rest are display/D3D/
-/// migration/grid/system subsystems nvoc does not call.
+/// PowerMonitor GetStatus entry point historically named
+/// `PowerMonitorGetStatusV45` (NDA, ID 0x2AD3DBAB). The Windows handler was
+/// described as a V4/V5 sibling accepting `0x50188`/`0x40188`; however the
+/// local x86_64 Linux 620.70.10 handler (`0x83750`) accepts ONLY stamp
+/// `0x50188` (V5, 392 B) and rejects `0x40188` with -9, issuing RM command
+/// `0x2080A036`. Name retained for API compatibility; treat it as
+/// 0x50188-only on Linux. nvoc reads per-rail power via `0xF40238EF`, so
+/// this surface remains QI-only/reserved until its ABI is modeled.
 Unknown_2AD3DBAB_PowerMonitorGetStatusV45 = 0x2ad3dbab,
 /// Internal NVAPI unload/cleanup function — the sibling of `NvAPI_Unload`
 /// (`0xD22BDD7E`). MSI Afterburner's RTHAL.dll `CNVAPIInterface::Uninit`
@@ -1650,8 +1648,12 @@ NvAPI_SYS_GetDriverAndBranchVersionEx = 0xbf75a81e,
 /// (0x20801832/0x20801836) and FB carveout (0x20801360) — i.e. the
 /// device/platform housekeeping cluster, NOT the clock/perf/power/fan
 /// families nvoc drives. Best-supported reading: an NDA platform-status
-/// GET companion to [[Unknown_7B9681DA]]'s SET, whose RM backend this
-/// Linux build never wired up. Do not probe it expecting data.
+/// GET companion to [[Unknown_7B9681DA]]'s SET, whose 610 RM backend never
+/// wired up. Update for x86_64 Linux 620.70.10: the main dispatcher still
+/// returns -23, but fallback dispatcher `0x9d8e0` implements selector 0xC4
+/// (`0x9da20`) and the local handler is at `0x61ca0` (not the 620.73.04
+/// reference `0x56ee0`). It may be live; still kept QI-only until its ABI is
+/// verified and authorized for read-only probing.
 Unknown_4E0B05ED = 0x4e0b05ed,
 /// Linux-only SET/action-side of the pair with [[Unknown_4E0B05ED]]
 /// (610.57.04 QI table idx 211, handler @0x12D10). Absent from Windows
@@ -1663,10 +1665,13 @@ Unknown_4E0B05ED = 0x4e0b05ed,
 /// (sub_997F0). No output copy — a pure apply/action call taking a mode
 /// enum, mirroring the GET-shaped 0xC4 partner.
 ///
-/// Same fate as its partner: dispatcher case 0xC0 is unimplemented in
-/// 610.57.04 (single call site, falls to `NVAPI_NOT_SUPPORTED (-23)`).
-/// Selector neighbourhood and family reading identical — NDA platform
-/// housekeeping cluster; kept as a documentation-only reservation.
+/// Same fate as its partner on 610.57.04: dispatcher case 0xC0 is
+/// unimplemented (single call site, falls to `NVAPI_NOT_SUPPORTED (-23)`).
+/// Update for x86_64 Linux 620.70.10: the main dispatcher still returns
+/// -23, but a fallback dispatcher (`0x9d8e0`) implements selector 0xC0
+/// (`0x9dc00`), and the local handler is at `0x12ff0` (not the 620.73.04
+/// reference `0x111d0`). It may therefore be live on 620.70.10; do NOT call
+/// this SET/action entry point. Kept as a QI-only documentation reservation.
 Unknown_7B9681DA = 0x7b9681da,
 
 // ============================================================

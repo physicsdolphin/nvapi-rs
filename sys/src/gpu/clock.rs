@@ -1569,16 +1569,45 @@ pub mod undocumented {
         }
     }
 
+    /// Entry type codes known to represent a locked P-State. The reference
+    /// tool renders `0x1A`; `0x7B`/`0x7E` are the P0 max/min lock codes seen
+    /// on current drivers. Other codes (notably `0x54` on Turing
+    /// 620.70.10, returned as a single `{0x54, P0}` row while
+    /// PerfClientLimits reports every lock mode 0) are active-limit/status
+    /// rows, not locks and must not be reported as locked P-States.
+    pub const PSTATE_LIMIT_TYPE_LOCKED: u8 = 0x1A;
+    pub const PSTATE_LIMIT_TYPE_P0_MAX_LOCK: u8 = 0x7B;
+    pub const PSTATE_LIMIT_TYPE_P0_MIN_LOCK: u8 = 0x7E;
+
     impl NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
-        /// The set of P-State numbers currently locked, in entry order. Each
-        /// entry is `{type:u8, pstate:u8}`; the ref tool's pollPState only renders
-        /// type==0x1A, but on current drivers the locked entries carry other
-        /// type codes (e.g. 0x7B/0x7E for a P0 max/min lock) — so we treat
-        /// EVERY entry as a locked pstate (count is authoritative). Empty when
-        /// nothing is locked (the cleared state).
+        /// True when `entry_type` is a verified P-State lock marker.
+        pub fn is_lock_entry_type(entry_type: u8) -> bool {
+            matches!(
+                entry_type,
+                PSTATE_LIMIT_TYPE_LOCKED
+                    | PSTATE_LIMIT_TYPE_P0_MAX_LOCK
+                    | PSTATE_LIMIT_TYPE_P0_MIN_LOCK
+            )
+        }
+
+        /// Raw `{type, pstate}` entries, in driver order (for diagnostics).
+        pub fn raw_entries(&self) -> Vec<(u8, u8)> {
+            let n = (self.count as usize).min(self.entries.len() / 2);
+            (0..n)
+                .map(|i| (self.entries[i * 2], self.entries[i * 2 + 1]))
+                .collect()
+        }
+
+        /// The set of P-State numbers currently locked, in entry order.
+        /// Only verified lock entry types are included; non-lock status rows
+        /// (e.g. type `0x54`) are ignored instead of being promoted to a
+        /// phantom P0 lock. Empty when nothing is locked.
         pub fn locked_pstates(&self) -> Vec<u8> {
             let n = (self.count as usize).min(self.entries.len() / 2);
-            (0..n).map(|i| self.entries[i * 2 + 1]).collect()
+            (0..n)
+                .filter(|&i| Self::is_lock_entry_type(self.entries[i * 2]))
+                .map(|i| self.entries[i * 2 + 1])
+                .collect()
         }
     }
 
@@ -2042,6 +2071,9 @@ pub mod undocumented {
         pub const FREQ_SLOT_LEGACY: usize = 0;
         /// voltage-demand slot, non-0x0F record, privateId != 0
         pub const VOLT_SLOT_LEGACY: usize = 1;
+        /// voltage-demand slot, non-0x0F record, privateId == 0: the whole
+        /// map shifts down one dword, so voltage demand is VALUES[0].
+        pub const VOLT_SLOT_LEGACY_PID0: usize = 0;
         /// freq slot, type 0x0F record, privateId == 0
         pub const FREQ_SLOT_BLACKWELL_PID0: usize = 1;
         /// voltage-demand slot, type 0x0F record, privateId == 0
@@ -2161,9 +2193,9 @@ pub mod undocumented {
         /// GPC-class shifted map (pass `true` only when the 0x57B5A5DF
         /// routing resolved this domain's private id to 0); `None` = record
         /// absent. The privateId==0 / non-0x0F combo (freq at rec+264) has
-        /// no VALUES[] slot — reported as `volt` only via
-        /// `(usize::MAX, VOLT_SLOT_LEGACY)`; use
-        /// [`clk_ctrl_entry_v2_semantics::FREQ_OFF_PID0_PREVALUES`] for it.
+        /// no VALUES[] slot — reported as `(usize::MAX, VOLT_SLOT_LEGACY_PID0)`
+        /// (volt = VALUES[0]); use
+        /// [`clk_ctrl_entry_v2_semantics::FREQ_OFF_PID0_PREVALUES`] for freq.
         pub fn xocd_semantic_slots(
             &self,
             bit: u32,
@@ -2177,7 +2209,7 @@ pub mod undocumented {
                 (true, false) => (sem::FREQ_SLOT_BLACKWELL, sem::VOLT_SLOT_BLACKWELL),
                 (true, true) => (sem::FREQ_SLOT_BLACKWELL_PID0, sem::VOLT_SLOT_BLACKWELL_PID0),
                 (false, false) => (sem::FREQ_SLOT_LEGACY, sem::VOLT_SLOT_LEGACY),
-                (false, true) => (usize::MAX, sem::VOLT_SLOT_LEGACY),
+                (false, true) => (usize::MAX, sem::VOLT_SLOT_LEGACY_PID0),
             })
         }
 
@@ -2421,6 +2453,18 @@ pub mod undocumented {
             )
         }
 
+        /// Full 32-byte (256-bit) populated-relation mask @+8. This is the
+        /// seed GET_CONTROL requires (handler 0x38db0 copies 32 bytes from
+        /// user+4..+0x24); it must be a subset of GetInfo's mask.
+        pub fn relation_mask_bytes(&self) -> [u8; 32] {
+            let off = clk_top_rels_info::MASK - 4;
+            let mut out = [0u8; 32];
+            if let Some(s) = self.rest.get(off..off + 32) {
+                out.copy_from_slice(s);
+            }
+            out
+        }
+
         /// Is record `i` claimed by the 256-bit populated mask (bit i)?
         pub fn relation_masked(&self, i: usize) -> Option<bool> {
             if i >= 255 {
@@ -2484,17 +2528,20 @@ pub mod undocumented {
     pub mod clk_top_rels_control {
         /// literal magic dword (full-size family: 0x1075C = 0x64 + 255×0x108)
         pub const MAGIC: u32 = 0x1075C;
-        /// 32B (256-bit) seeded relation mask (462/610 layout; 616.92 seeds
-        /// a first dword at +4 — [`NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::seed_mask`]
-        /// writes both)
-        pub const MASK: usize = 8;
-        /// record 0 base (record i at +i×0x108)
+        /// 32B (256-bit) seeded relation mask at absolute struct offset +4
+        /// (live handler 0x38db0 copies 32 bytes from user+4..+0x24).
+        pub const MASK: usize = 4;
+        /// record 0 base (record i at +i×0x108; live handler 0x38db0 writes
+        /// record i's tag at user+0x64+i*0x108)
         pub const RECORDS: usize = 0x64;
         /// per-record stride
         pub const RECORD_STRIDE: usize = 0x108;
-        /// record+0x64: translated relation tag enum (tag 3 on GPC→XBAR)
-        pub const REC_TAG: usize = 0x64;
-        /// record+0x68: tag-3 payload — the U16.16 GPC→XBAR clock ratio.
+        /// record+0: translated relation tag enum (tag 3 on GPC→XBAR).
+        /// The record base already includes 0x64; REC_TAG is an offset
+        /// *within* a record (previously 0x64 here double-counted the base
+        /// and read record i's 0xC8 plane).
+        pub const REC_TAG: usize = 0;
+        /// record+4: tag-3 payload — the U16.16 GPC→XBAR clock ratio.
         /// Absolute offset for record 0 = 0x68 (the NvpwrControl read slot).
         pub const REC_RATIO: usize = 0x68;
         /// Blackwell default ratio raw 0xE660 (≈0.9001). Write this literal
@@ -2521,17 +2568,21 @@ pub mod undocumented {
         NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1;
 
     impl NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1 {
-        /// Seed the relation mask before GET_CONTROL. Layout split by
-        /// generation: 462/610 IDA reads a 256-bit input mask at +8 (32B);
-        /// the 616.92 live capture (NvpwrControl) seeds a first dword 0xFF
-        /// at +4. Write BOTH so either generation accepts (each location is
-        /// don't-care under the other's layout).
+        /// Seed the relation mask before GET_CONTROL. Live handler 0x38db0
+        /// copies the 32-byte 256-bit seed mask from user+4..+0x24, so the
+        /// mask occupies rest[0..32] (buffer-absolute +4..+0x24). The old
+        /// implementation wrote 0xFF at +4, filled +8..+0x28, and also
+        /// overwrote record0's tag at +0x64; this writes the exact 32-byte
+        /// mask region without touching any record.
         pub fn seed_mask(&mut self) {
-            self.rest[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
-            let rec0 = clk_top_rels_control::RECORDS - 4;
-            self.rest[rec0..rec0 + 4].copy_from_slice(&0xFFu32.to_le_bytes());
-            let mask = clk_top_rels_control::MASK - 4;
-            self.rest[mask..mask + 32].fill(0xFF);
+            self.rest[0..32].fill(0xFF);
+        }
+
+        /// Seed an arbitrary 256-bit relation mask (GetInfo's populated
+        /// mask is a subset and is accepted by RM). The 32 bytes are copied
+        /// verbatim to user+4..+0x24.
+        pub fn seed_mask_bytes(&mut self, mask: &[u8; 32]) {
+            self.rest[0..32].copy_from_slice(mask);
         }
 
         fn u32_abs(&self, abs: usize) -> Option<u32> {
@@ -2547,7 +2598,7 @@ pub mod undocumented {
             self.u32_abs(abs)
         }
 
-        /// Record `i` translated tag enum (rec+0x64).
+        /// Record `i` translated tag enum (rec+0, absolute 0x64+i*0x108).
         pub fn record_tag(&self, i: usize) -> Option<u32> {
             self.u32_abs(
                 clk_top_rels_control::RECORDS
@@ -3041,14 +3092,15 @@ pub mod undocumented {
         //   Ada — MSD promoted too: the XBAR block fills TWO slots =
         //   SYS @0x74/78, HOST @0x84/88 (live A/B: the 35-distinct
         //   225..1335 slot is HOST, not MSD).
-        // Extension presence marker: NON-ZERO dwords at +0x2C and/or
-        // +0x40 generally mean the extended section follows (base-only
-        // records keep them zero). The decoder stays POSITIONAL (slot
-        // k = non-main-block-domain[k], resolved by the consumer from
-        // the segments present in the table) — never a generation table.
-        /// extension-presence marker dword A (non-zero ⇒ extended section)
+        // +0x2C/+0x40 are Q16.16 payload dwords, NOT extension-presence
+        // markers: Turing type-4 curve records (0x01770000), type-3 mem bins
+        // (0x00010000 / 0x01950000) and display bins all carry non-zero
+        // values, while records without populated ext slots simply leave the
+        // +0x74+ window zero. Decode the slots window directly; the consumer
+        // partitions curve slots vs pstate-bin slot 0 after segmentation.
+        /// Q16.16 payload dword at +0x2C (historical name; NOT a presence marker)
         pub const DOMAIN_EXT_MARKER_A: usize = 0x2C;
-        /// extension-presence marker dword B (non-zero ⇒ extended section)
+        /// Q16.16 payload dword at +0x40 (historical name; NOT a presence marker)
         pub const DOMAIN_EXT_MARKER_B: usize = 0x40;
         /// first ext slot's freq dword (k=0)
         pub const DOMAIN_CURRENT_BASE: usize = 0x74;
@@ -3113,9 +3165,9 @@ pub mod undocumented {
         /// current/effective voltage (u32 µV @rec+0x68 — gen7 slot; ==
         /// default at stock)
         pub const VOLT_CURRENT_UV: usize = 0x68;
-        /// extension-presence marker dword A (non-zero ⇒ extended section)
+        /// Q16.16 payload dword at +0x2C (historical name; NOT a presence marker)
         pub const DOMAIN_EXT_MARKER_A: usize = 0x2C;
-        /// extension-presence marker dword B (non-zero ⇒ extended section)
+        /// Q16.16 payload dword at +0x40 (historical name; NOT a presence marker)
         pub const DOMAIN_EXT_MARKER_B: usize = 0x40;
         /// first ext slot's freq dword (k=0)
         pub const DOMAIN_CURRENT_BASE: usize = 0x74;
@@ -3442,7 +3494,7 @@ pub mod undocumented {
         }
 
         /// Raw u32 at `offset` inside the canonical record — used for the
-        /// gen7-aligned ext-section markers (+0x2C/+0x40) and per-domain
+        /// gen7-aligned Q16.16 payload dwords (+0x2C/+0x40) and per-domain
         /// current slots (+0x74+0x10*k).
         pub fn canonical_raw_dword(&self, bank: usize, idx: usize, offset: usize) -> Option<u32> {
             let base = Self::canonical_rec_base(bank, idx)?;
@@ -3583,7 +3635,7 @@ pub mod undocumented {
         }
 
         /// Raw u32 at `offset` inside the geometry's record (curve voltage
-        /// +0x58, ext markers +0x2C/+0x40, per-domain slots +0x74+0x10*k).
+        /// +0x58, Q16.16 fields +0x2C/+0x40, per-domain slots +0x74+0x10*k).
         pub fn geo_raw_dword(
             &self,
             geo: &clk_vfp_status_canonical::ClkVfpGeo,
@@ -4562,7 +4614,7 @@ pub mod undocumented {
         pub const PAYLOAD: usize = 4;
         pub const MAX_ENTRIES: usize = 255;
         /// V2 large tier 171976 (0x29FC8), 40904 B: 32-byte selection mask
-        /// @+4, population count @+0x24 (live 20), 160-byte records @+0x68
+        /// @+4, population count @+0x24 (live 200), 160-byte records @+0x68
         /// (live-verified; bit i selects record i).
         pub const LARGE_MAGIC: u32 = 171976;
         pub const LARGE_SIZE: usize = 40904;
@@ -6574,6 +6626,7 @@ pub mod undocumented {
             set_type(&mut c, 1, 0x0A);
             set_type(&mut c, 2, 0x0F);
             assert_eq!(c.xocd_semantic_slots(1, false), Some((0, 1)));
+            assert_eq!(c.xocd_semantic_slots(1, true), Some((usize::MAX, 0)));
             assert_eq!(c.xocd_semantic_slots(2, false), Some((2, 4)));
             assert_eq!(c.xocd_semantic_slots(2, true), Some((1, 3)));
             assert_eq!(c.xocd_semantic_slots(3, false), None);
@@ -6625,6 +6678,33 @@ pub mod undocumented {
             // zero and insane values are rejected by both encode and set
             assert_eq!(c.set_ratio_raw(abs, 0), None);
             assert_eq!(c.set_ratio_raw(abs, 3 * 65536), None);
+        }
+
+        #[test]
+        fn top_rels_control_seed_and_record_offsets_match_handler() {
+            let mut c = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
+            // Seed mask occupies user+4..+0x24 exactly and never touches records.
+            c.seed_mask();
+            assert!(c.rest[0..32].iter().all(|&b| b == 0xFF));
+            assert_eq!(
+                c.record_tag(0),
+                Some(0),
+                "record0 tag must not be clobbered"
+            );
+            let mask = [0x5Au8; 32];
+            c.seed_mask_bytes(&mask);
+            assert_eq!(&c.rest[0..32], &mask);
+
+            // Record i tag is at user+0x64+i*0x108; payload ratio follows at +4.
+            let tag0 = clk_top_rels_control::RECORDS;
+            c.rest[tag0 - 4..tag0].copy_from_slice(&3u32.to_le_bytes());
+            assert_eq!(c.record_tag(0), Some(3));
+            let rec1 = clk_top_rels_control::RECORDS + clk_top_rels_control::RECORD_STRIDE;
+            c.rest[rec1 - 4..rec1].copy_from_slice(&5u32.to_le_bytes());
+            assert_eq!(c.record_tag(1), Some(5));
+            let ratio1 = rec1 + 4;
+            c.rest[ratio1 - 4..ratio1].copy_from_slice(&0xE660u32.to_le_bytes());
+            assert_eq!(c.u32_at(ratio1), Some(0xE660));
         }
     }
 
@@ -6932,5 +7012,33 @@ mod perf_clocks_stamp_tests {
             <NV_GPU_PERF_CLOCKS_V1 as crate::nvapi::StructVersion<1>>::NVAPI_VERSION.data,
             NV_GPU_PERF_CLOCKS_V1_STAMP
         );
+    }
+}
+
+#[cfg(test)]
+mod pstate_limit_status_tests {
+    use super::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1;
+
+    fn status(entries: &[(u8, u8)]) -> NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
+        let mut st: NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 = unsafe { core::mem::zeroed() };
+        st.count = entries.len() as u32;
+        for (i, &(ty, pstate)) in entries.iter().enumerate() {
+            st.entries[i * 2] = ty;
+            st.entries[i * 2 + 1] = pstate;
+        }
+        st
+    }
+
+    #[test]
+    fn non_lock_type_0x54_is_not_reported_as_locked() {
+        let st = status(&[(0x54, 0)]);
+        assert_eq!(st.raw_entries(), vec![(0x54, 0)]);
+        assert!(st.locked_pstates().is_empty());
+    }
+
+    #[test]
+    fn verified_lock_types_are_reported() {
+        let st = status(&[(0x54, 0), (0x1A, 3), (0x7B, 0), (0x7E, 2)]);
+        assert_eq!(st.locked_pstates(), vec![3, 0, 2]);
     }
 }

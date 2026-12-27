@@ -15,8 +15,10 @@
 //!   scaling), research-grade; channel-0 carries a live status at +0x44.
 
 use crate::sys::gpu::power::undocumented::{
-    NV_GPU_POWER_MONITOR_GET_INFO_V1_2728, NV_GPU_POWER_MONITOR_GET_INFO_V3_3240,
-    NV_GPU_POWER_MONITOR_GET_INFO_V4, NV_GPU_POWER_MONITOR_GET_INFO_V5,
+    NV_GPU_POWER_MONITOR_DESCRIPTOR_BASE, NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT,
+    NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE, NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
+    NV_GPU_POWER_MONITOR_GET_INFO_V3_3240, NV_GPU_POWER_MONITOR_GET_INFO_V4,
+    NV_GPU_POWER_MONITOR_GET_INFO_V5, power_monitor_status_v1_slot_offset,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -174,10 +176,14 @@ pub fn power_live_raw_is_sentinel(raw: u32) -> bool {
 pub struct PowerMonitorStatusSnapshot {
     /// Stamp the driver echoed at +0.
     pub stamp: u32,
-    /// Echoed channel mask (+4).
+    /// Output channel bitmap at +4. On newer stamps a full-mask request
+    /// echoes the requested mask; on V1/partial requests this is the grouped
+    /// bitmap of channels the driver actually returned (e.g. request `0x2` →
+    /// `0x2FF` on Turing), not a strict echo of the request.
     pub channel_mask: u32,
-    /// Full-GPU total in mW (+8), when the stamp carries it. V1 0x10188
-    /// reports 0 here with the full mask; newer stamps report live total.
+    /// Full-GPU total in mW (+8), when the stamp carries it. Newer stamps
+    /// report the live total; V1 0x10188 reports a total-like value on some
+    /// hosts (Turing 620.70.10) and 0 on others (GB10).
     pub total_mw: Option<u32>,
     /// Raw status buffer (length = requested stamp's size).
     pub raw: Vec<u8>,
@@ -205,6 +211,13 @@ pub struct PowerCommandWrite {
 /// fields regardless of which version the driver accepted.
 pub struct PowerMonitorInfo {
     pub channel_mask: u32,
+    /// Mask of the channel carrying total GPU power (`0x200` on Turing).
+    pub total_gpu_power_channel_mask: u32,
+    /// Declared total-GPU channel index (`9` on Turing). `None` for the
+    /// header-only V1_404 fallback.
+    pub total_gpu_channel_idx: Option<u8>,
+    /// Raw descriptor region starting at byte offset 0x28: 32 fixed
+    /// 0x3C-byte records (`channel_type`/`pwr_rail` at +0x0C/+0x10).
     pub descriptors: Vec<u8>,
 }
 
@@ -214,6 +227,8 @@ macro_rules! impl_powermonitorinfo {
             fn from(info: &$ty) -> Self {
                 PowerMonitorInfo {
                     channel_mask: info.channel_mask,
+                    total_gpu_power_channel_mask: info.total_gpu_power_channel_mask,
+                    total_gpu_channel_idx: Some(info.total_gpu_channel_idx),
                     descriptors: info.descriptors_bytes().to_vec(),
                 }
             }
@@ -233,6 +248,8 @@ impl From<&crate::sys::gpu::power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V
     ) -> Self {
         PowerMonitorInfo {
             channel_mask: info.channel_mask,
+            total_gpu_power_channel_mask: 0,
+            total_gpu_channel_idx: None,
             descriptors: info.descriptors_bytes().to_vec(),
         }
     }
@@ -259,8 +276,15 @@ pub struct PowerMonitorStatus {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PowerMonitorChannel {
-    /// Byte offset of this channel's descriptor in the v4 GetInfo buffer.
+    /// Byte offset of this channel's descriptor in the v4 GetInfo buffer
+    /// (0x28 + channel_bit × 0x3C).
     pub byte_offset: usize,
+    /// `pwr_device_mask` descriptor field (+0x00).
+    pub pwr_device_mask: u32,
+    /// `pwr_offset_mw` descriptor field (+0x04, signed mW).
+    pub pwr_offset_mw: i32,
+    /// `pwr_limit_mw` descriptor field (+0x08).
+    pub pwr_limit_mw: u32,
     /// `channel_type` (RTSS `NV_GPU_POWER_MONITOR_POWER_CHANNEL_TYPE`):
     /// 1=Summation, 2=Estimation, 3=Slow, 4=GeminiCorrection, 5=OneX,
     /// 6=Sensor, 7=PstateEstimationLut, 8=SensorClientAligned.
@@ -273,7 +297,12 @@ pub struct PowerMonitorChannel {
     pub volt_fixed_uv: u32,
     /// Power-correction slope (Q12 fixed-point; observed 4096 = 1.0).
     pub pwr_corr_slope: u32,
-    /// Best-effort matched live reading (None if GetStatus didn't populate it).
+    /// Current-correction slope (+0x1C).
+    pub curr_corr_slope: u32,
+    /// Current-correction offset in mA (+0x20, signed).
+    pub curr_corr_offset_ma: i32,
+    /// Best-effort matched live reading from the channel's fixed 12-byte
+    /// V1 GetStatus slot (0x08 + 12 × channel_bit).
     pub raw_status: Option<PowerMonitorStatus>,
 }
 
@@ -299,82 +328,101 @@ fn plausible_rail(r: u32) -> bool {
     r == 0 || r <= 11 || (218..=255).contains(&r)
 }
 
-/// Decode the variable-stride per-channel descriptor table from a GetInfo
-/// buffer by signature scan: a descriptor is recognized by `(channel_type in
-/// 1..=8)` immediately followed by a plausible `pwr_rail`. Record length varies
-/// with channel_type (type 5/7 carry VF-estimation LUT tables), so this scans
-/// rather than stepping a fixed stride — mirroring the proven probe logic in
-/// `core/tests/gpu_readonly.rs::nvapi_power_monitor_raw`. Works identically
-/// across the v1|2728 / v3|3240 / v4|6312 layouts (same header + descriptor
-/// offsets); pass a [`PowerMonitorInfo`] built from whichever version the
-/// driver accepted.
-///
-/// `status_bytes` is the raw GetStatus v1|392 buffer (the live per-channel
-/// values). Status values are best-effort positionally matched to descriptors;
-/// matching is intentionally loose because the status record stride is also
-/// irregular and not yet fully decoded.
-pub fn power_monitor_from_raw(info: &PowerMonitorInfo, status_bytes: &[u8]) -> PowerMonitor {
-    let desc = info.descriptors.as_slice();
-    let desc_words = desc.len() / 4;
-    let w = |i: usize| -> u32 {
-        if i < desc_words {
-            u32::from_le_bytes(desc[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
-        } else {
-            0
-        }
-    };
-    // Read a u32 from the STATUS buffer at a byte offset.
-    let s = |off: usize| -> u32 {
-        if off + 4 <= status_bytes.len() {
-            u32::from_le_bytes(status_bytes[off..off + 4].try_into().unwrap_or([0; 4]))
-        } else {
-            0
-        }
-    };
+/// Decoded per-channel descriptor record from a versioned GetInfo buffer.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerMonitorDescriptor {
+    pub bit: u32,
+    /// Absolute byte offset in the GetInfo buffer (0x28 + bit × 0x3C).
+    pub byte_offset: usize,
+    pub pwr_device_mask: u32,
+    pub pwr_offset_mw: i32,
+    pub pwr_limit_mw: u32,
+    pub channel_type: u32,
+    pub pwr_rail: u32,
+    pub volt_fixed_uv: u32,
+    pub pwr_corr_slope: u32,
+    pub curr_corr_slope: u32,
+    pub curr_corr_offset_ma: i32,
+}
 
-    // NOTE on GetStatus matching: the GetStatus v1|392 buffer does NOT carry a
-    // per-record channel_type signature like GetInfo does, so its per-channel
-    // record stride cannot be recovered by the same signature scan. Only
-    // channel 0's value is at a known, confirmed offset (+0x44 — the total GPU
-    // power channel). The other channels' offsets are irregular and not yet
-    // decoded; decoding them requires correlating the GetStatus nonzero slots
-    // (+0x2C/+0x44/+0x80/+0x98/+0xE0/+0xEC/+0x14C observed) to channels under
-    // controlled per-rail load. Until then only ch0 gets a live status; the
-    // raw byte-dump probe (nvapi_power_monitor_raw) remains the source of truth
-    // for all-channel status bytes.
-    let mut channels = Vec::new();
-    let mut i = 0usize; // word index into the descriptor region
-    let mut desc_idx = 0usize;
-    while i + 1 < desc_words {
-        let ctype = w(i);
-        let rail = w(i + 1);
-        if (1..=8).contains(&ctype) && plausible_rail(rail) {
-            // Descriptor header (offsets relative to the descriptor base):
-            //   +0x00 pwr_device_mask, +0x04 channel_type, +0x08 pwr_rail,
-            //   +0x0C volt_fixed_uv, +0x10 pwr_corr_slope, +0x14 curr_corr_slope.
-            let base = i * 4;
-            let volt_fixed = w(i + 2);
-            let slope = w(i + 3);
-            // Only channel 0's live status is at a confirmed GetStatus offset.
-            let raw_status = (desc_idx == 0).then(|| PowerMonitorStatus {
-                pwr_avg: s(0x44),
-                ..Default::default()
-            });
-            desc_idx += 1;
-            channels.push(PowerMonitorChannel {
-                byte_offset: base,
-                channel_type: ctype,
-                pwr_rail: rail,
-                volt_fixed_uv: volt_fixed,
-                pwr_corr_slope: slope,
-                raw_status,
-            });
-            i += 8; // skip past this descriptor's header to avoid re-matching
-        } else {
-            i += 1;
-        }
+fn le_u32(bytes: &[u8], off: usize) -> u32 {
+    bytes
+        .get(off..off + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
+}
+
+/// Decode the fixed-stride descriptor for `bit` (0..32) when its channel-mask
+/// bit is set and the record's channel_type/pwr_rail look valid.
+pub fn descriptor_for_bit(info: &PowerMonitorInfo, bit: u32) -> Option<PowerMonitorDescriptor> {
+    if bit >= NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT as u32 || info.channel_mask & (1u32 << bit) == 0
+    {
+        return None;
     }
-    channels
+    let rel = bit as usize * NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE;
+    let d = info
+        .descriptors
+        .get(rel..rel + NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE)?;
+    let channel_type = le_u32(d, 0x0C);
+    let pwr_rail = le_u32(d, 0x10);
+    if !(1..=8).contains(&channel_type) || !plausible_rail(pwr_rail) {
+        return None;
+    }
+    Some(PowerMonitorDescriptor {
+        bit,
+        byte_offset: NV_GPU_POWER_MONITOR_DESCRIPTOR_BASE + rel,
+        pwr_device_mask: le_u32(d, 0x00),
+        pwr_offset_mw: le_u32(d, 0x04) as i32,
+        pwr_limit_mw: le_u32(d, 0x08),
+        channel_type,
+        pwr_rail,
+        volt_fixed_uv: le_u32(d, 0x14),
+        pwr_corr_slope: le_u32(d, 0x18),
+        curr_corr_slope: le_u32(d, 0x1C),
+        curr_corr_offset_ma: le_u32(d, 0x20) as i32,
+    })
+}
+
+/// All valid descriptors in ascending channel-bit order.
+pub fn power_monitor_descriptors(info: &PowerMonitorInfo) -> Vec<PowerMonitorDescriptor> {
+    (0..NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT as u32)
+        .filter_map(|bit| descriptor_for_bit(info, bit))
+        .collect()
+}
+
+/// Decode the per-channel descriptor table and attach each channel's V1
+/// GetStatus live reading from its fixed 12-byte slot (0x08 + 12 × bit).
+/// The GetInfo descriptor table starts at byte offset 0x28 with fixed
+/// 0x3C-byte records; the old signature scan and +0x44 "channel 0" read were
+/// off by 12 bytes and misattributed bit5's slot.
+pub fn power_monitor_from_raw(info: &PowerMonitorInfo, status_bytes: &[u8]) -> PowerMonitor {
+    let s = |off: usize| -> u32 { le_u32(status_bytes, off) };
+    power_monitor_descriptors(info)
+        .into_iter()
+        .map(|d| {
+            let raw_status = power_monitor_status_v1_slot_offset(d.bit)
+                .filter(|&off| off + 4 <= status_bytes.len())
+                .map(|off| PowerMonitorStatus {
+                    pwr_avg: s(off),
+                    ..Default::default()
+                });
+            PowerMonitorChannel {
+                byte_offset: d.byte_offset,
+                pwr_device_mask: d.pwr_device_mask,
+                pwr_offset_mw: d.pwr_offset_mw,
+                pwr_limit_mw: d.pwr_limit_mw,
+                channel_type: d.channel_type,
+                pwr_rail: d.pwr_rail,
+                volt_fixed_uv: d.volt_fixed_uv,
+                pwr_corr_slope: d.pwr_corr_slope,
+                curr_corr_slope: d.curr_corr_slope,
+                curr_corr_offset_ma: d.curr_corr_offset_ma,
+                raw_status,
+            }
+        })
+        .collect()
 }
 
 /// One rail's live power reading, labeled by its **descriptor identity**
@@ -427,19 +475,29 @@ pub struct PowerRailReading {
     /// Every nonzero `(offset, value)` slot in this channel's per-bit
     /// GetStatus buffer (raw evidence; included for ambiguous channels too).
     pub raw_offsets: Vec<(usize, u32)>,
+    /// True for the driver-declared full-GPU total channel
+    /// (`total_gpu_channel_idx`, or InputTotalBoard / InputTotalBoard2
+    /// fallback). Only this channel should enter `power_rails_sum_w`; parent
+    /// aggregates, input rails and output rails are reported individually but
+    /// would double-count if summed. Legacy heuristic outputs set this on the
+    /// channels the old confidence rule marked as contributing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_total_channel: bool,
 }
 
 impl PowerRailReading {
     /// Power in watts, or `None` if the rail reported 0.
     pub fn watts(&self) -> Option<f32> {
-        (self.pwr_mw != 0).then(|| self.pwr_mw as f32 / 1000.0)
+        (self.pwr_mw != 0).then_some(self.pwr_mw as f32 / 1000.0)
     }
 
-    /// Whether this reading is trustworthy enough to include in a board
-    /// sum. Ambiguous (shared full-board offset) and Unavailable rails are
-    /// excluded so duplicates cannot double-count the board total (F12).
+    /// Whether this reading contributes to the board total. With the fixed
+    /// slot decoder only the declared total channel does; ambiguous,
+    /// unavailable, and component/aggregate rails are excluded.
     pub fn contributes_to_total(&self) -> bool {
-        matches!(self.confidence, Confidence::Measured | Confidence::Inferred) && self.pwr_mw != 0
+        self.is_total_channel
+            && matches!(self.confidence, Confidence::Measured | Confidence::Inferred)
+            && self.pwr_mw != 0
     }
 }
 
@@ -453,38 +511,13 @@ impl PowerRailReading {
 pub type PowerRails = Vec<PowerRailReading>;
 
 /// Build the `channel_bit -> (pwr_rail, channel_type)` map from a GetInfo
-/// descriptor table. The descriptor records are found by signature scan
-/// (channel_type 1..=8 + plausible PowerRail); the Nth descriptor found maps
-/// to the Nth set bit of `channel_mask` (the channels are enumerated in
-/// ascending bit order by the driver).
+/// fixed-stride descriptor table. Channel bit N maps to descriptor slot N at
+/// byte offset 0x28 + N × 0x3C.
 pub fn descriptor_rail_map(info: &PowerMonitorInfo) -> Vec<(u32, u32, u32)> {
-    // Ordered set bits of the channel mask — descriptor N corresponds to bit N.
-    let bits: Vec<u32> = (0..32)
-        .filter(|i| info.channel_mask & (1 << i) != 0)
-        .collect();
-    let desc = info.descriptors.as_slice();
-    let desc_words = desc.len() / 4;
-    let w = |i: usize| -> u32 {
-        if i < desc_words {
-            u32::from_le_bytes(desc[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
-        } else {
-            0
-        }
-    };
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + 1 < desc_words && out.len() < bits.len() {
-        let ctype = w(i);
-        let rail = w(i + 1);
-        if (1..=8).contains(&ctype) && plausible_rail(rail) {
-            let bit = bits[out.len()];
-            out.push((bit, rail, ctype));
-            i += 8; // skip past this descriptor's header
-        } else {
-            i += 1;
-        }
-    }
-    out
+    power_monitor_descriptors(info)
+        .into_iter()
+        .map(|d| (d.bit, d.pwr_rail, d.channel_type))
+        .collect()
 }
 
 /// Nonzero `(byte_offset, value)` u32 pairs in a GetStatus buffer.
@@ -774,8 +807,77 @@ pub fn disambiguate_power_rails(
             gpuz_name: gpu_z_rail_name(c.pwr_rail).map(|s| s.to_string()),
             primary_offset: c.primary_offset,
             raw_offsets: c.nz,
+            is_total_channel: matches!(c.confidence, Confidence::Measured | Confidence::Inferred)
+                && c.pwr_mw != 0,
         })
         .collect()
+}
+
+/// Decode per-rail power from the versioned GetInfo descriptor table and V1
+/// GetStatus 392-byte buffers using the driver's fixed 12-byte per-channel
+/// slot layout (`0x08 + 12 × channel_bit`).
+///
+/// `per_bit_status` holds `(channel_bit, raw_status_buffer)`; an empty buffer
+/// means the GetStatus call failed and yields `Confidence::Unavailable`.
+/// Only the driver-declared total channel (`total_gpu_channel_idx`, falling
+/// back to InputTotalBoard `245` then InputTotalBoard2 `223`) has
+/// `is_total_channel == true`, so the CLI sum reports board power instead of
+/// double-counting aggregate/child/input/output rails.
+pub fn decode_power_rails_fixed(
+    info: &PowerMonitorInfo,
+    per_bit_status: &[(u32, Vec<u8>)],
+) -> PowerRails {
+    let descriptors = power_monitor_descriptors(info);
+    let total_bit = info
+        .total_gpu_channel_idx
+        .map(u32::from)
+        .filter(|bit| descriptors.iter().any(|d| d.bit == *bit))
+        .or_else(|| {
+            descriptors
+                .iter()
+                .find(|d| d.pwr_rail == 245)
+                .map(|d| d.bit)
+        })
+        .or_else(|| {
+            descriptors
+                .iter()
+                .find(|d| d.pwr_rail == 223)
+                .map(|d| d.bit)
+        });
+    let mut out = Vec::with_capacity(descriptors.len());
+    for d in descriptors {
+        let status = per_bit_status
+            .iter()
+            .find(|(bit, _)| *bit == d.bit)
+            .map(|(_, buf)| buf.as_slice())
+            .unwrap_or(&[]);
+        let raw_offsets = nonzero_offsets(status);
+        let (confidence, pwr_mw, primary_offset) = if status.is_empty() {
+            (Confidence::Unavailable, 0, None)
+        } else if let Some(off) = power_monitor_status_v1_slot_offset(d.bit) {
+            if off + 4 <= status.len() {
+                (Confidence::Measured, le_u32(status, off), Some(off))
+            } else {
+                (Confidence::Unavailable, 0, None)
+            }
+        } else {
+            (Confidence::Unavailable, 0, None)
+        };
+        out.push(PowerRailReading {
+            channel_bit: d.bit,
+            pwr_rail: d.pwr_rail,
+            rail_name: power_rail_name_owned(d.pwr_rail),
+            channel_type: d.channel_type,
+            pwr_mw,
+            confidence,
+            aux_readings: Vec::new(),
+            gpuz_name: gpu_z_rail_name(d.pwr_rail).map(|s| s.to_string()),
+            primary_offset,
+            raw_offsets,
+            is_total_channel: Some(d.bit) == total_bit,
+        });
+    }
+    out
 }
 
 /// GPU-Z-equivalent friendly name for an NVAPI `pwr_rail` value, or `None`
@@ -2054,5 +2156,145 @@ mod promoted_helper_tests {
             VoltPoliciesStatus::from_wire_v3(&bad4).unwrap_err().status,
             sys::Status::InsufficientBuffer
         );
+    }
+}
+
+#[cfg(test)]
+mod power_monitor_fixed_layout_tests {
+    use super::*;
+
+    fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn descriptor(table: &mut [u8], bit: usize, ctype: u32, rail: u32) {
+        let base = bit * NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE;
+        put_u32(table, base, 0x1);
+        put_u32(table, base + 0x04, 0xffff_fff0);
+        put_u32(table, base + 0x08, 0x1234);
+        put_u32(table, base + 0x0C, ctype);
+        put_u32(table, base + 0x10, rail);
+        put_u32(table, base + 0x14, 3_300_000);
+        put_u32(table, base + 0x18, 4096);
+        put_u32(table, base + 0x1C, 0x1800);
+        put_u32(table, base + 0x20, 0xffff_ff06);
+    }
+
+    fn info_with_channels() -> PowerMonitorInfo {
+        let mut descriptors = vec![
+            0u8;
+            NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT
+                * NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE
+        ];
+        descriptor(&mut descriptors, 0, 1, 223); // InputTotalBoard2
+        descriptor(&mut descriptors, 2, 8, 247); // InputFbvdd
+        descriptor(&mut descriptors, 9, 1, 245); // InputTotalBoard (declared total)
+        descriptor(&mut descriptors, 19, 6, 1); // OutputNvvdd
+        PowerMonitorInfo {
+            channel_mask: (1 << 0) | (1 << 2) | (1 << 9) | (1 << 19),
+            total_gpu_power_channel_mask: 1 << 9,
+            total_gpu_channel_idx: Some(9),
+            descriptors,
+        }
+    }
+
+    fn status_for_bit(bit: u32, value_mw: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 392];
+        put_u32(&mut buf, 0, 0x0001_0188);
+        put_u32(&mut buf, 4, (1u32 << bit) | 0x2b9);
+        let off = power_monitor_status_v1_slot_offset(bit).unwrap();
+        put_u32(&mut buf, off, value_mw);
+        buf
+    }
+
+    #[test]
+    fn fixed_descriptor_base_is_0x28_and_stride_0x3c() {
+        let info = info_with_channels();
+        let d0 = descriptor_for_bit(&info, 0).unwrap();
+        assert_eq!(d0.byte_offset, 0x28);
+        assert_eq!((d0.channel_type, d0.pwr_rail), (1, 223));
+        assert_eq!(d0.pwr_device_mask, 1);
+        assert_eq!(d0.pwr_offset_mw, -16);
+        assert_eq!(d0.pwr_limit_mw, 0x1234);
+        assert_eq!(d0.volt_fixed_uv, 3_300_000);
+        assert_eq!(d0.pwr_corr_slope, 4096);
+        assert_eq!(d0.curr_corr_slope, 0x1800);
+        assert_eq!(d0.curr_corr_offset_ma, -250);
+        let d9 = descriptor_for_bit(&info, 9).unwrap();
+        assert_eq!(d9.byte_offset, 0x28 + 9 * 0x3C);
+        assert_eq!((d9.channel_type, d9.pwr_rail), (1, 245));
+        assert!(descriptor_for_bit(&info, 1).is_none());
+    }
+
+    #[test]
+    fn per_bit_getstatus_slot_is_0x08_plus_12_bit() {
+        assert_eq!(power_monitor_status_v1_slot_offset(0), Some(0x08));
+        assert_eq!(power_monitor_status_v1_slot_offset(5), Some(0x44));
+        assert_eq!(power_monitor_status_v1_slot_offset(9), Some(0x74));
+        assert_eq!(power_monitor_status_v1_slot_offset(19), Some(0xEC));
+        assert_eq!(power_monitor_status_v1_slot_offset(32), None);
+    }
+
+    #[test]
+    fn fixed_decoder_reads_each_slot_and_only_total_contributes() {
+        let info = info_with_channels();
+        let per_bit = vec![
+            (0u32, status_for_bit(0, 22_000)),
+            (2, status_for_bit(2, 6_000)),
+            (9, status_for_bit(9, 21_000)),
+            (19, status_for_bit(19, 5_000)),
+        ];
+        let rails = decode_power_rails_fixed(&info, &per_bit);
+        assert_eq!(rails.len(), 4);
+        let by_bit = |bit: u32| rails.iter().find(|r| r.channel_bit == bit).unwrap();
+        assert_eq!(by_bit(0).pwr_mw, 22_000);
+        assert_eq!(by_bit(2).pwr_mw, 6_000);
+        assert_eq!(by_bit(9).pwr_mw, 21_000);
+        assert_eq!(by_bit(19).pwr_mw, 5_000);
+        assert_eq!(by_bit(9).primary_offset, Some(0x74));
+        assert!(by_bit(9).is_total_channel);
+        assert!(by_bit(9).contributes_to_total());
+        for bit in [0, 2, 19] {
+            assert!(!by_bit(bit).is_total_channel);
+            assert!(!by_bit(bit).contributes_to_total());
+        }
+        let sum: u32 = rails
+            .iter()
+            .filter(|r| r.contributes_to_total())
+            .map(|r| r.pwr_mw)
+            .sum();
+        assert_eq!(sum, 21_000);
+        assert_eq!(by_bit(0).confidence, Confidence::Measured);
+    }
+
+    #[test]
+    fn fixed_decoder_marks_failed_getstatus_unavailable() {
+        let info = info_with_channels();
+        let per_bit = vec![(0u32, Vec::new()), (9, status_for_bit(9, 21_000))];
+        let rails = decode_power_rails_fixed(&info, &per_bit);
+        let b0 = rails.iter().find(|r| r.channel_bit == 0).unwrap();
+        assert_eq!(b0.confidence, Confidence::Unavailable);
+        assert_eq!(b0.pwr_mw, 0);
+        assert!(b0.raw_offsets.is_empty());
+        assert!(!b0.contributes_to_total());
+    }
+
+    #[test]
+    fn power_monitor_from_raw_uses_fixed_descriptor_and_slot() {
+        let info = info_with_channels();
+        let mut status = vec![0u8; 392];
+        put_u32(&mut status, 0x08, 22_000);
+        put_u32(&mut status, 0x20, 6_000);
+        put_u32(&mut status, 0x74, 21_000);
+        put_u32(&mut status, 0xEC, 5_000);
+        let channels = power_monitor_from_raw(&info, &status);
+        assert_eq!(channels.len(), 4);
+        let total = channels.iter().find(|c| c.pwr_rail == 245).unwrap();
+        assert_eq!(total.byte_offset, 0x28 + 9 * 0x3C);
+        assert_eq!(total.raw_status.unwrap().pwr_avg, 21_000);
+        assert_eq!(total.curr_corr_slope, 0x1800);
+        assert_eq!(total.curr_corr_offset_ma, -250);
+        let fbvdd = channels.iter().find(|c| c.pwr_rail == 247).unwrap();
+        assert_eq!(fbvdd.raw_status.unwrap().pwr_avg, 6_000);
     }
 }
