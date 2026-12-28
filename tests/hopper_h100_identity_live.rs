@@ -5,11 +5,13 @@
 //! Run only with explicit user approval:
 //!   cargo test -p nvapi --test hopper_h100_identity_live -- --nocapture --ignored
 //!
-//! Captures the first-live facts needed to validate the static GH100 model:
-//! raw `NvAPI_GPU_GetArchInfo` (versioned V1 struct), high-level architecture
-//! display, Short/Full name, RAM bus width/type, foundry, bus info, direct
-//! one-call safe frequencies (`0x527FC458`, RM `0x20809006`) for GPC/MEM, and
-//! NVML architecture/memory-clock cross-check.
+//! The public-getter identity portion was already confirmed live on H200 SXM
+//! (10de:2335, driver 580.173.02) by `nvoc/core/tests/hopper_h200_identity_live.rs`:
+//! raw GetArchInfo id 0x180 / implementation 0 / revision 0xA1 (161), short
+//! name GH100GL-A, VBIOS 96.00.cf.00.02, RamBusWidth 6016. This richer probe
+//! still adds the direct one-call frequencies (`0x527FC458`, RM `0x20809006`)
+//! for GPC/MEM plus NVML architecture/memory-clock cross-check, and remains
+//! gated on explicit approval.
 
 use nvapi::hi::Gpu;
 use nvapi::sys::gpu::{NV_GPU_ARCH_INFO_V1, NvAPI_GPU_GetArchInfo};

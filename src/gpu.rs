@@ -3991,9 +3991,10 @@ impl PhysicalGpu {
         //     The HBM MEM counter counts DDR pairs × pseudo-channels.
         //   Volta GV100 HBM2                 ÷4  presumed (same counter
         //     design, no live sample).
-        //   A100 HBM2e / H100 HBM3           ÷4  presumed, UNVERIFIED — if
-        //     a live H100/A100 sample disagrees, adjust here (the bus-width
-        //     gate below already covers them). The ignored read-only probe
+        //   A100 HBM2e / H100 HBM3 / H200 HBM3e  ÷4  presumed, UNVERIFIED
+        //     — if a live A100/H100/H200 sample disagrees, adjust here (the
+        //     bus-width gate below already covers them; live H200 580.173.02
+        //     reports RamBusWidth 6016). The ignored read-only probe
         //     `hopper_h100_identity_live.rs` prints direct MEM raw/divisor
         //     beside NVML clocks.mem; trust the measured comparison over the
         //     presumed ÷4 table until confirmed.
@@ -4004,7 +4005,7 @@ impl PhysicalGpu {
         //     path, NOT to MEASURE).
         //
         // Topology detection: Ram Bus Width ≥ 2048 bit = HBM (P100/V100
-        // 4096, A100/H100 5120 — every NVIDIA HBM part to date) vs GDDR
+        // 4096, A100/H100 5120, H200 6016 live 580.173.02) vs GDDR
         // topping out at 512 bit. GetRamType is useless as the signal —
         // HBM parts report RamType Unknown (no NV_RAM_TYPE HBM value
         // exists; live P100: "Ram Type: Unknown", "Bus Width: 4096 bit").
@@ -14369,10 +14370,13 @@ pub enum Architecture {
     GV110(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     TU100(sys::gpu::ArchitectureImplementationTU100),
     GA100(sys::gpu::ArchitectureImplementationGA100),
-    // Hopper (GH) — H100/H200/H800. 0x180 is a HYPOTHESIS (public nvapi.h
-    // has no GH100 enum; live GetArchInfo still pending); GH100Raw keeps any
-    // unenumerated implementation in the Hopper family so it never falls into
-    // Unknown or the pre-Ampere denylist.
+    // Hopper (GH) — H100/H200/H800/H20/GH200. 0x180 was originally modeled as
+    // a hypothesis because public nvapi.h has no GH100 enum; live H200 SXM
+    // (10de:2335, driver 580.173.02) confirmed GetArchInfo raw id 0x180,
+    // implementation 0, revision 0xA1 (161), short name GH100GL-A, VBIOS
+    // 96.00.cf.00.02 and RamBusWidth 6016. GH100Raw keeps any unenumerated
+    // implementation in the Hopper family so it never falls into Unknown or
+    // the pre-Ampere denylist.
     GH100(sys::gpu::ArchitectureImplementationGH100),
     GH100Raw(sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID),
     // Ada Lovelace (AD) — RTX 40 / RTX 50 consumer, L4/L40 server. The
