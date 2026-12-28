@@ -4233,8 +4233,9 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
     // Historical name only: this is NOT a V4/V5 sibling of 0xF40238EF.
     // Local Linux 620.70.10 handler 0x83750 accepts ONLY stamp 0x50188
     // (0x40188 rejected -9) and forwards RM control 0x2080A036. The
-    // 0x75fb0 handler_va above is the 621.40-era shim location; keep both
-    // locations documented rather than conflating them.
+    // 0x75fb0 handler_va is the 620.73.04 audit-matrix reference VA (local
+    // 620.70.10 handler 0x83750); keep both locations documented rather than
+    // conflating them.
     UnwrappedApi {
         name: "Unknown_2AD3DBAB_PowerMonitorGetStatusV45",
         id: 0x2ad3dbab,

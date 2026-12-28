@@ -843,8 +843,8 @@ impl Gpu {
         })
     }
 
-    /// Newer PowerMonitor GetStatus header snapshot (full-GPU total mW from
-    /// the newest accepted stamp; see [`PhysicalGpu::power_monitor_status`]).
+    /// PowerMonitor GetStatus header snapshot (full-GPU total mW from a
+    /// non-version-1 accepted stamp; see [`PhysicalGpu::power_monitor_status`]).
     pub fn power_monitor_status(&self) -> crate::Result<crate::power::PowerMonitorStatusSnapshot> {
         self.gpu.power_monitor_status().map_err(Into::into)
     }

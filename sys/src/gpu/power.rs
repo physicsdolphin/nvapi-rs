@@ -2648,8 +2648,10 @@ pub mod undocumented {
     /// V1 0x10188 (392 B), 0x1059C (1436 B), 0x10F20 (3872 B), 0x124D8
     /// (9432 B), and the internal 0x52370 (v5|9072 B). All require the
     /// requested channel_mask to be a subset of GetInfo's channel_mask
-    /// (else RM 0x2080A613 status 0x3B). Newer stamps report the full-GPU
-    /// total (mW) at +8 with the full mask (live GB10: 18623..18754 mW).
+    /// (else RM 0x2080A613 status 0x3B). The non-version-1 stamp 0x52370
+    /// reports the full-GPU total (mW) at +8 with the full mask (live GB10:
+    /// 18623..18754 mW); version-1 stamps (0x10188/0x1059C/0x10F20/0x124D8)
+    /// have no verified header total and treat +8 as channel-0 body data.
     pub const NV_GPU_POWER_MONITOR_STATUS_ACCEPTED_STAMPS: [u32; 5] =
         [0x52370, 0x124D8, 0x10F20, 0x1059C, 0x10188];
 

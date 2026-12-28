@@ -18,8 +18,7 @@ use crate::sys::gpu::power::undocumented::{
     NV_GPU_POWER_MONITOR_DESCRIPTOR_BASE, NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT,
     NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE, NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
     NV_GPU_POWER_MONITOR_GET_INFO_V3_3240, NV_GPU_POWER_MONITOR_GET_INFO_V4,
-    NV_GPU_POWER_MONITOR_GET_INFO_V5, NV_GPU_POWER_MONITOR_STATUS_V1_STAMP,
-    power_monitor_status_v1_slot_offset,
+    NV_GPU_POWER_MONITOR_STATUS_V1_STAMP, power_monitor_status_v1_slot_offset,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -169,9 +168,12 @@ pub fn power_live_raw_is_sentinel(raw: u32) -> bool {
 }
 
 /// Header decode shared by the PowerMonitor GetStatus stamp ladder. All five
-/// accepted stamps share `version@0`, `out_mask@4`, and (newer stamps) the
-/// full-GPU total mW at `+8`; the per-channel body layout is only modeled
-/// for V1 0x10188 (per-bit isolation) — newer bodies stay raw.
+/// accepted stamps share `version@0` and `out_mask@4`; only non-version-1
+/// stamps (0x52370; GB10 audit reported 18623..18754 mW) expose the full-GPU total mW at
+/// `+8`. Version-1 stamps (0x10188, 0x1059C, 0x10F20, 0x124D8) lack positive
+/// evidence of a header total and are treated as per-channel bodies, so
+/// `total_mw` stays `None` for them. The per-channel body layout is only
+/// modeled for V1 0x10188 (per-bit isolation) — newer bodies stay raw.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PowerMonitorStatusSnapshot {
@@ -182,10 +184,11 @@ pub struct PowerMonitorStatusSnapshot {
     /// bitmap of channels the driver actually returned (e.g. request `0x2` →
     /// `0x2FF` on Turing), not a strict echo of the request.
     pub channel_mask: u32,
-    /// Full-GPU total in mW (+8), when the stamp carries it. Newer stamps
-    /// report the live total; V1 0x10188 has no header total (its +8 is
-    /// channel 0's 12-byte slot, not a board total), so this is always
-    /// `None` for V1. Raw V1 bytes stay available in [`Self::raw`].
+    /// Full-GPU total in mW (+8), when the stamp carries it. Non-version-1
+    /// stamps report the live total; version-1 stamps (0x10188, 0x1059C,
+    /// 0x10F20, 0x124D8) do not carry a verified header total (on 0x10188 /
+    /// 0x1059C / 0x10F20, `+8` is channel 0's slot), so this is always `None`
+    /// for them. Raw status bytes stay available in [`Self::raw`].
     pub total_mw: Option<u32>,
     /// Raw status buffer (length = requested stamp's size).
     pub raw: Vec<u8>,
@@ -240,7 +243,10 @@ macro_rules! impl_powermonitorinfo {
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V1_2728);
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V3_3240);
 impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V4);
-impl_powermonitorinfo!(NV_GPU_POWER_MONITOR_GET_INFO_V5);
+// V5 (0x5C428) deliberately has no decoder/From impl: the driver accepts it,
+// but its header layout is unverified (mask at +0x2C, not +0x10), so decoding
+// it through this 0x28-header view would misread the descriptor base. The
+// V5 struct stays in `sys` only as ABI-size evidence.
 
 impl From<&crate::sys::gpu::power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_404>
     for PowerMonitorInfo
@@ -356,12 +362,15 @@ fn le_u32(bytes: &[u8], off: usize) -> u32 {
         .unwrap_or(0)
 }
 
-/// Decode the header-level total mW at +8 for non-V1 GetStatus stamps.
-/// V1 0x10188 always yields `None`: +8 is channel 0's slot, not a board
-/// total (see `Gpu::power_monitor_status`). Pure so the V1 exclusion is
-/// unit-testable without a GPU.
+/// Decode the header-level total mW at +8 for non-version-1 GetStatus stamps.
+/// Every version-1 stamp yields `None`: 0x10188, 0x1059C (8 + 12*119), and
+/// 0x10F20 (8 + 12*322) all have `+8` as channel 0's 12-byte slot rather than
+/// a board total; 0x124D8 is also version-1 and has no positive live evidence
+/// of a header total, so fail closed (only the non-version-1 0x52370 path has
+/// the GB10 full-mask total evidence).
+/// Pure so the stamp-family exclusion is unit-testable without a GPU.
 pub(crate) fn power_monitor_status_total_mw(stamp: u32, buf: &[u8]) -> Option<u32> {
-    if stamp == NV_GPU_POWER_MONITOR_STATUS_V1_STAMP {
+    if stamp >> 16 == NV_GPU_POWER_MONITOR_STATUS_V1_STAMP >> 16 {
         return None;
     }
     let total = le_u32(buf, 8);
@@ -2328,13 +2337,24 @@ mod power_monitor_fixed_layout_tests {
     fn v1_status_never_reports_header_total_and_sentinels_are_refused() {
         let mut status = vec![0u8; 392];
         put_u32(&mut status, 0x08, 22_000);
-        assert_eq!(
-            power_monitor_status_total_mw(NV_GPU_POWER_MONITOR_STATUS_V1_STAMP, &status),
-            None,
-            "V1 +8 is channel 0's slot, not a full-GPU total"
-        );
+        for stamp in [
+            NV_GPU_POWER_MONITOR_STATUS_V1_STAMP,
+            0x1059C,
+            0x10F20,
+            0x124D8,
+        ] {
+            assert_eq!(
+                power_monitor_status_total_mw(stamp, &status),
+                None,
+                "version-1 stamp {stamp:#x} must not report +8 as a full-GPU total"
+            );
+        }
         assert_eq!(
             power_monitor_status_total_mw(0x418A8, &status),
+            Some(22_000)
+        );
+        assert_eq!(
+            power_monitor_status_total_mw(0x52370, &status),
             Some(22_000)
         );
         put_u32(&mut status, 0x08, 5_001_000);

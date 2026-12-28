@@ -1924,14 +1924,16 @@ impl PhysicalGpu {
 
     /// PowerMonitor GetStatus stamp ladder returning the header-level
     /// snapshot (echoed stamp, channel mask, and the full-GPU total mW at
-    /// +8 for non-V1 stamps). Accepted stamps: 0x52370 (9072 B), 0x124D8
-    /// (9432 B), 0x10F20 (3872 B), 0x1059C (1436 B), V1 0x10188 (392 B).
-    /// The driver requires the requested mask to be a subset of GetInfo's
-    /// channel_mask (0x7f78 on GB10; anything else -> RM 0x2080A613 status
-    /// 0x3B). On GB10 the full mask returns 18623/18754 mW on the newer
-    /// stamps (matching nvidia-smi). V1 has no header total (+8 is channel
-    /// 0's slot), so its `total_mw` is always `None`; per-channel extraction
-    /// stays on the per-bit V1 path in [`Self::power_rails`].
+    /// +8 for non-version-1 stamps). Accepted stamps: 0x52370 (9072 B),
+    /// 0x124D8 (9432 B), 0x10F20 (3872 B), 0x1059C (1436 B), V1 0x10188
+    /// (392 B). The driver requires the requested mask to be a subset of
+    /// GetInfo's channel_mask (0x7f78 on GB10; anything else -> RM
+    /// 0x2080A613 status 0x3B). On GB10 the full mask returns 18623/18754 mW
+    /// on the 0x52370 stamp (GB10 audit, matching nvidia-smi). Version-1
+    /// stamps (0x10188/0x1059C/0x10F20/0x124D8) have no verified header
+    /// total (+8 is channel 0's slot on the 8+12*k layouts), so `total_mw`
+    /// is `None` for them; per-channel extraction stays on the per-bit V1
+    /// path in [`Self::power_rails`].
     pub fn power_monitor_status(
         &self,
     ) -> crate::NvapiResult<crate::power::PowerMonitorStatusSnapshot> {
@@ -1977,13 +1979,15 @@ impl PhysicalGpu {
                         );
                         continue;
                     }
-                    // Newer stamps report the full-GPU total (mW) at +8
-                    // under the full mask. V1 0x10188 does NOT: its body is
-                    // the per-channel slot table, so +8 is channel 0's slot
-                    // (8 + 12*bit). On Turing 620.70.10 channel 0 happens to
-                    // be a board-input rail ("InputTotalBoard2") whose
-                    // average looks total-like, but on other hosts it is a
-                    // component rail — reporting it as a full-GPU total
+                    // Non-version-1 stamps report the full-GPU total (mW)
+                    // at +8 under the full mask. Version-1 stamps do NOT:
+                    // their body is the per-channel slot table, so +8 is
+                    // channel 0's slot (8 + 12*bit on 0x10188/0x1059C/
+                    // 0x10F20; 0x124D8 has no positive header-total evidence
+                    // so it fails closed too). On Turing 620.70.10 channel 0
+                    // happens to be a board-input rail ("InputTotalBoard2")
+                    // whose average looks total-like, but on other hosts it is
+                    // a component rail — reporting it as a full-GPU total
                     // misattributes a single channel. Board totals come from
                     // the per-bit fixed-slot path (`power_rails`, declared
                     // total channel); `raw` still carries the V1 bytes for
