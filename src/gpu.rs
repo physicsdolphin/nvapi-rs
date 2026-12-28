@@ -1658,6 +1658,11 @@ impl PhysicalGpu {
         &self,
     ) -> crate::NvapiResult<<ecc::NV_GPU_ECC_ERROR_INFO as RawConversion>::Target> {
         trace!("gpu.ecc_errors()");
+        // Linux 580 shim: NvAPI_GPU_GetECCErrorInfo (0xc71f85a6) is QI-null
+        // (LinuxAbsent); the shim resolves NvAPI_GPU_GetECCErrorInfoEx
+        // (0xea724b87, handler 0x105c0 -> RM command 139) but on H200/GH100
+        // selectors 0/1 return all-zero current/aggregate counters. Callers
+        // needing live counters on that path use NVML (core QueryGpuStatus).
 
         unsafe { nvcall!(NvAPI_GPU_GetECCErrorInfo@get(self.0) => raw) }
     }
