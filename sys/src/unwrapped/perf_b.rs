@@ -741,20 +741,24 @@ nvapi! {
 // NvAPI_GPU_PerfPerfLimitsGetControl (0xA59BE705)
 // ---------------------------------------------------------------------------
 
-opaque_tier! {
+opaque_default_tier! {
     /// Opaque V1 perf-limits control params (stamp `0x14EF8`, 20216 B).
+    /// Linux 580 handler `0x72d40` accepts ONLY this exact stamp and rejects
+    /// V2 `0xE60B0` with `-9`; 621.40 accepts both. The unversioned alias and
+    /// `Default` are pinned here for compatibility with both drivers.
     NV_GPU_PERF_LIMITS_GET_CONTROL_V1,
     NV_GPU_PERF_LIMITS_GET_CONTROL_V1_STAMP,
+    NV_GPU_PERF_LIMITS_GET_CONTROL,
     1,
     0x4EF8,
     0x0001_4EF8
 }
 
-opaque_default_tier! {
+opaque_tier! {
     /// Opaque V2 perf-limits control params (stamp `0xE60B0`, 24752 B).
+    /// Accepted by 621.40; Linux 580 handler `0x72d40` rejects it with `-9`.
     NV_GPU_PERF_LIMITS_GET_CONTROL_V2,
     NV_GPU_PERF_LIMITS_GET_CONTROL_V2_STAMP,
-    NV_GPU_PERF_LIMITS_GET_CONTROL,
     14,
     0x60B0,
     0x000E_60B0
@@ -768,6 +772,10 @@ nvapi! {
     /// 621.40 audit: handler VA `0x1802A8150`; caller-struct version gate at +0
     /// (`0x1802A82D4`/`0x1802A82DB`) accepts stamps `0x14EF8` (V1, 0x4EF8 B =
     /// 20216 B) and `0xE60B0` (V2, 0x60B0 B = 24752 B), mismatch `-9`.
+    /// Linux 580 audit: handler VA `0x72d40` accepts ONLY exact V1 `0x14EF8`
+    /// and rejects V2 `0xE60B0` with `-9`. The unversioned alias/`Default`
+    /// therefore stamp V1 so the same call works on both documented drivers;
+    /// explicit V1/V2 structs and constants remain available.
     /// Layout beyond the stamped size is opaque.
     ///
     /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
@@ -781,20 +789,24 @@ nvapi! {
 // NvAPI_GPU_PerfPerfLimitsGetInfo (0x4D2C0A9C)
 // ---------------------------------------------------------------------------
 
-opaque_tier! {
+opaque_default_tier! {
     /// Opaque V1 perf-limits info params (stamp `0x18FA4`, 36772 B).
+    /// Linux 580 handler `0x724c0` accepts ONLY this exact stamp and rejects
+    /// V2 `0x32308` with `-9`; 621.40 accepts both. The unversioned alias and
+    /// `Default` are pinned here for compatibility with both drivers.
     NV_GPU_PERF_LIMITS_GET_INFO_V1,
     NV_GPU_PERF_LIMITS_GET_INFO_V1_STAMP,
+    NV_GPU_PERF_LIMITS_GET_INFO,
     1,
     0x8FA4,
     0x0001_8FA4
 }
 
-opaque_default_tier! {
+opaque_tier! {
     /// Opaque V2 perf-limits info params (stamp `0x32308`, 8968 B).
+    /// Accepted by 621.40; Linux 580 handler `0x724c0` rejects it with `-9`.
     NV_GPU_PERF_LIMITS_GET_INFO_V2,
     NV_GPU_PERF_LIMITS_GET_INFO_V2_STAMP,
-    NV_GPU_PERF_LIMITS_GET_INFO,
     3,
     0x2308,
     0x0003_2308
@@ -809,6 +821,10 @@ nvapi! {
     /// (`0x1802A8C64`/`0x1802A8C6B`, along with `0x1802A8B1A` for `0x32308`)
     /// accepts caller stamps `0x18FA4` (V1, 0x8FA4 B = 36772 B) and `0x32308`
     /// (V2, 0x2308 B = 8968 B), mismatch `-9`.
+    /// Linux 580 audit: handler VA `0x724c0` accepts ONLY exact V1 `0x18FA4`
+    /// and rejects V2 `0x32308` with `-9`. The unversioned alias/`Default`
+    /// therefore stamp V1 so the same call works on both documented drivers;
+    /// explicit V1/V2 structs and constants remain available.
     ///
     /// Internal allocation detail: `0x12308` (`0x1802A8B35` size stride) is an
     /// internal allocation stride, NOT a caller accepted stamp; `0x32308`
@@ -830,20 +846,24 @@ nvapi! {
 // NvAPI_GPU_PerfPerfLimitsGetStatus (0x0B62B9E2)
 // ---------------------------------------------------------------------------
 
-opaque_tier! {
+opaque_default_tier! {
     /// Opaque V1 perf-limits status params (stamp `0x33D34`, 15668 B).
+    /// Linux 580 handler `0x72780` accepts ONLY this exact stamp and rejects
+    /// V2 `0x227D90` with `-9`; 621.40 accepts both. The unversioned alias and
+    /// `Default` are pinned here for compatibility with both drivers.
     NV_GPU_PERF_LIMITS_GET_STATUS_V1,
     NV_GPU_PERF_LIMITS_GET_STATUS_V1_STAMP,
+    NV_GPU_PERF_LIMITS_GET_STATUS,
     3,
     0x3D34,
     0x0003_3D34
 }
 
-opaque_default_tier! {
+opaque_tier! {
     /// Opaque V2 perf-limits status params (stamp `0x227D90`, 32144 B).
+    /// Accepted by 621.40; Linux 580 handler `0x72780` rejects it with `-9`.
     NV_GPU_PERF_LIMITS_GET_STATUS_V2,
     NV_GPU_PERF_LIMITS_GET_STATUS_V2_STAMP,
-    NV_GPU_PERF_LIMITS_GET_STATUS,
     34,
     0x7D90,
     0x0022_7D90
@@ -858,6 +878,10 @@ nvapi! {
     /// (`0x1802A9972`, `0x1802A9913`, `0x1802A9ACF`/`0x1802A9AD6`) accepts
     /// caller stamps `0x33D34` (V1, 0x3D34 B = 15668 B) and `0x227D90` (V2,
     /// 0x7D90 B = 32144 B), mismatch `-9`.
+    /// Linux 580 audit: handler VA `0x72780` accepts ONLY exact V1 `0x33D34`
+    /// and rejects V2 `0x227D90` with `-9`. The unversioned alias/`Default`
+    /// therefore stamp V1 so the same call works on both documented drivers;
+    /// explicit V1/V2 structs and constants remain available.
     ///
     /// Internal buffer conversion detail: `0x207D90` (`0x1802A992D`) is an
     /// internal allocation stride (NOT an accepted stamp); `0x227D90`
@@ -1767,18 +1791,18 @@ mod perf_b_typed_tests {
         );
         assert_default_alias!(
             NV_GPU_PERF_LIMITS_GET_CONTROL,
-            NV_GPU_PERF_LIMITS_GET_CONTROL_V2_STAMP,
-            0x60B0
+            NV_GPU_PERF_LIMITS_GET_CONTROL_V1_STAMP,
+            0x4EF8
         );
         assert_default_alias!(
             NV_GPU_PERF_LIMITS_GET_INFO,
-            NV_GPU_PERF_LIMITS_GET_INFO_V2_STAMP,
-            0x2308
+            NV_GPU_PERF_LIMITS_GET_INFO_V1_STAMP,
+            0x8FA4
         );
         assert_default_alias!(
             NV_GPU_PERF_LIMITS_GET_STATUS,
-            NV_GPU_PERF_LIMITS_GET_STATUS_V2_STAMP,
-            0x7D90
+            NV_GPU_PERF_LIMITS_GET_STATUS_V1_STAMP,
+            0x3D34
         );
         assert_default_alias!(
             NV_GPU_PERF_LIMITS_SET_CONTROL,

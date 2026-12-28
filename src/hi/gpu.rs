@@ -58,6 +58,29 @@ fn thermal_channel_absent(err: &crate::Error) -> bool {
     }
 }
 
+/// ThermalTarget for standard `NV_GPU_THERMAL_THERM_CHANNEL_TYPE` values
+/// (0=GPU_AVG, 1=GPU_MAX, 2=BOARD, 3=MEMORY, 4=PWR_SUPPLY).
+const THERMAL_CHANNEL_TYPE_TARGET: [ThermalTarget; 5] = [
+    ThermalTarget::Gpu, // GPU_AVG (core)
+    ThermalTarget::Gpu, // GPU_MAX (hot spot)
+    ThermalTarget::Board,
+    ThermalTarget::Memory,
+    ThermalTarget::PowerSupply,
+];
+
+/// Derive the SensorDesc target from the channel's GetInfo `ch_type`.
+/// Standard types 0..=4 map like the primary-channel table; unknown/missing
+/// metadata (including 255=unclassified) falls back to Gpu.
+fn thermal_target_for_channel(info: Option<&crate::ChannelInfo>) -> ThermalTarget {
+    let Some(ch_type) = info.map(|c| c.ch_type) else {
+        return ThermalTarget::Gpu;
+    };
+    THERMAL_CHANNEL_TYPE_TARGET
+        .get(ch_type as usize)
+        .copied()
+        .unwrap_or(ThermalTarget::Gpu)
+}
+
 pub struct Gpu {
     gpu: PhysicalGpu,
     vfp_info: OnceLock<VfpInfo>,
@@ -183,13 +206,29 @@ pub struct VfpRange {
     /// driver's own range fields.
     #[cfg_attr(feature = "serde", serde(default))]
     pub derived_from_vfp: bool,
+    /// True when `derived_from_vfp` is set but no coherent span could be
+    /// derived for this domain (zero-width; e.g. only malformed public-VFP
+    /// placeholder records such as H200 memory slots 127/128 were present and
+    /// excluded). Serde-defaulted for schema compatibility.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "serde_is_false")
+    )]
+    pub suspect: bool,
+}
+
+#[cfg(feature = "serde")]
+fn serde_is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl VfpRange {
     pub(crate) fn from_clock_range(c: ClockRange, derived_from_vfp: bool) -> Self {
+        let zero_width = c.range.min.0 == 0 && c.range.max.0 == 0;
         VfpRange {
             range: Range::range_from(c.range),
             derived_from_vfp,
+            suspect: derived_from_vfp && zero_width,
         }
     }
 }
@@ -617,14 +656,8 @@ impl Gpu {
         // positional consumers (sensors.first()) still see the core temp.
         let mut extra_sensors: Vec<(SensorDesc, f32)> = Vec::new();
 
-        // ThermalTarget per standard channel type.
-        let type_target: [ThermalTarget; 5] = [
-            ThermalTarget::Gpu, // GPU_AVG (core)
-            ThermalTarget::Gpu, // GPU_MAX (hot spot)
-            ThermalTarget::Board,
-            ThermalTarget::Memory,
-            ThermalTarget::PowerSupply,
-        ];
+        // ThermalTarget per standard channel type (0..=4).
+        let type_target = &THERMAL_CHANNEL_TYPE_TARGET;
         if let (Some(info), Some(status)) = (therm_info.as_ref(), therm_status.as_ref()) {
             // Standard primary channels first, in type order (Core, then Hot
             // Spot, Board, Memory, Power Supply).
@@ -641,10 +674,10 @@ impl Gpu {
                 ));
             }
 
-            // Remaining populated channels (ch_type=255, unclassified — e.g.
-            // per-VRAM-module hotspots on desktop cards). Emitted in ascending
-            // channel order, all uniformly unclassified (distinguished only by
-            // their channel index). Target defaults to Gpu.
+            // Remaining populated channels: derive target from each channel's
+            // GetInfo ch_type (e.g. duplicate MEMORY channels 8..13 on H200
+            // must stay Memory, not become Gpu). ch_type=255/unknown defaults
+            // to Gpu; emitted in ascending channel order.
             for &(idx, _) in status.temps.iter() {
                 let is_primary = info
                     .primary
@@ -654,8 +687,10 @@ impl Gpu {
                     continue;
                 }
                 let temp = status.get(idx).unwrap_or(0.0);
+                let channel_info = info.channel_info(idx);
+                let target = thermal_target_for_channel(channel_info);
                 extra_sensors.push((
-                    sensor_desc_for_channel(ThermalTarget::Gpu, idx as u32, info.channel_info(idx)),
+                    sensor_desc_for_channel(target, idx as u32, channel_info),
                     temp,
                 ));
             }
@@ -2900,6 +2935,28 @@ impl SensorDesc {
     }
 }
 
+/// Plausibility bounds for a thermal channel GetInfo min/max range (°C).
+/// Raw fields stay on `ChannelInfo` for diagnostics; sentinel windows such as
+/// H200 channel 6's `[-256, 255] °C` (raw Q8 [-65536, 65280]) are rejected
+/// here instead of being emitted as a real sensor range.
+const MIN_PLAUSIBLE_CHANNEL_TEMP_C: i32 = -50;
+const MAX_PLAUSIBLE_CHANNEL_TEMP_C: i32 = 200;
+
+/// Decode a Q8 (°C × 256) channel range only when it is physically plausible:
+/// min >= -50 C, max <= 200 C, and max > min (all in Q8 units).
+fn decode_channel_range_q8(min_temp: i32, max_temp: i32) -> Option<Range<Celsius>> {
+    if min_temp < MIN_PLAUSIBLE_CHANNEL_TEMP_C * 256
+        || max_temp > MAX_PLAUSIBLE_CHANNEL_TEMP_C * 256
+        || max_temp <= min_temp
+    {
+        return None;
+    }
+    Some(Range {
+        min: Celsius(min_temp / 256),
+        max: Celsius(max_temp / 256),
+    })
+}
+
 /// Build a `SensorDesc` for one RTSS thermal channel, attaching the channel
 /// index and (when available) the GetInfo metadata fields for research. The
 /// sensor is identified by its `channel_type` (set from the GetInfo record) —
@@ -2920,16 +2977,15 @@ fn sensor_desc_for_channel(
         scaling: info.map(|c| c.scaling),
         same_sensor_as: None,
     };
-    // If the GetInfo record carried a min/max range, surface it. These are in
-    // the same celsius*256 fixed-point as the live readings (see `scaling`),
-    // so decode to integer degrees (truncating divide, matching the /256
-    // decode convention) for a sensible display.
+    // If the GetInfo record carried a plausible min/max range, surface it.
+    // These are in the same celsius*256 fixed-point as the live readings (see
+    // `scaling`), so decode to integer degrees (truncating divide, matching
+    // the /256 decode convention) for a sensible display. Implausible/sentinel
+    // windows leave `Range::default()` (0..0) unavailable instead of emitting
+    // nonsense, while the raw min/max fields remain on `ChannelInfo`.
     if let Some(c) = info {
-        if c.min_temp != 0 || c.max_temp != 0 {
-            desc.range = Range {
-                min: Celsius(c.min_temp / 256),
-                max: Celsius(c.max_temp / 256),
-            };
+        if let Some(range) = decode_channel_range_q8(c.min_temp, c.max_temp) {
+            desc.range = range;
         }
     }
     desc
@@ -3045,8 +3101,84 @@ impl VfPoint {
 
 #[cfg(test)]
 mod thermal_fallback_tests {
-    use super::thermal_channel_absent;
-    use crate::{Error, NvapiError, Status, sys};
+    use super::{
+        decode_channel_range_q8, sensor_desc_for_channel, thermal_channel_absent,
+        thermal_target_for_channel,
+    };
+    use crate::{Celsius, ChannelInfo, Error, NvapiError, Range, Status, ThermalTarget, sys};
+
+    #[test]
+    fn non_primary_channel_target_follows_channel_type() {
+        let ch = |ch_type| ChannelInfo {
+            ch_type,
+            ..Default::default()
+        };
+        assert_eq!(thermal_target_for_channel(Some(&ch(0))), ThermalTarget::Gpu);
+        assert_eq!(thermal_target_for_channel(Some(&ch(1))), ThermalTarget::Gpu);
+        assert_eq!(
+            thermal_target_for_channel(Some(&ch(2))),
+            ThermalTarget::Board
+        );
+        assert_eq!(
+            thermal_target_for_channel(Some(&ch(3))),
+            ThermalTarget::Memory
+        );
+        assert_eq!(
+            thermal_target_for_channel(Some(&ch(4))),
+            ThermalTarget::PowerSupply
+        );
+        // 255/unknown and missing metadata fall back to Gpu.
+        assert_eq!(
+            thermal_target_for_channel(Some(&ch(255))),
+            ThermalTarget::Gpu
+        );
+        assert_eq!(thermal_target_for_channel(None), ThermalTarget::Gpu);
+    }
+
+    #[test]
+    fn channel_range_gate_rejects_sentinel_and_keeps_plausible() {
+        // H200 channel 6 sentinel raw range [-256, 255] C (Q8).
+        assert_eq!(decode_channel_range_q8(-65536, 65280), None);
+        assert_eq!(decode_channel_range_q8(0, 0), None);
+        assert_eq!(decode_channel_range_q8(6500, 2500), None); // max <= min
+        assert_eq!(decode_channel_range_q8(0, 201 * 256), None);
+        assert_eq!(decode_channel_range_q8(-51 * 256, 100 * 256), None);
+        assert_eq!(
+            decode_channel_range_q8(-41 * 256, 149 * 256),
+            Some(Range {
+                min: Celsius(-41),
+                max: Celsius(149),
+            })
+        );
+        assert_eq!(
+            decode_channel_range_q8(0, 127 * 256),
+            Some(Range {
+                min: Celsius(0),
+                max: Celsius(127),
+            })
+        );
+
+        let mut info = ChannelInfo {
+            ch_type: 0,
+            min_temp: -65536,
+            max_temp: 65280,
+            ..Default::default()
+        };
+        let desc = sensor_desc_for_channel(ThermalTarget::Gpu, 6, Some(&info));
+        assert_eq!(desc.range, Range::default());
+        // Raw min/max values remain unchanged at the ChannelInfo layer.
+        assert_eq!((info.min_temp, info.max_temp), (-65536, 65280));
+        info.min_temp = -41 * 256;
+        info.max_temp = 149 * 256;
+        let desc = sensor_desc_for_channel(ThermalTarget::Gpu, 0, Some(&info));
+        assert_eq!(
+            desc.range,
+            Range {
+                min: Celsius(-41),
+                max: Celsius(149),
+            }
+        );
+    }
 
     fn therm(status: Status) -> Error {
         Error::Nvapi(NvapiError::new(

@@ -142,10 +142,17 @@ pub mod undocumented {
         pub const UV_B: usize = 124;
     }
 
-    /// Byte offsets into the dense per-rail entries of the control/status
+    /// Byte offsets into the bit-indexed per-rail entries of the control/status
     /// structs.
+    ///
+    /// The 84-byte V1/V2 layouts are indexed by the rail's MASK BIT (slot base
+    /// = 84 * bit), NOT by a dense popcount of set bits: 580 handlers
+    /// 0x17590 (GetControl), 0x15ea0 (V1 GetStatus converter) and 0x14650
+    /// (V1 GetInfo converter) all use the mask-bit index directly. Iterating
+    /// set bits densely only happens to match contiguous-from-bit-0 masks
+    /// such as the H200's 0x3 and diverges on sparse masks (e.g. 0x2/0x5).
     pub mod ctrl_entry {
-        /// stride per DENSE entry (set bits only, in ascending order)
+        /// stride per rail MASK BIT (slot base = bit * 84)
         pub const STRIDE: usize = 84;
         /// u32 type discriminator (seed input, validated/filled output)
         pub const TYPE: usize = 72;
@@ -231,9 +238,10 @@ pub mod undocumented {
     pub const NV_GPU_VOLT_RAILS_INFO_V3_SIZE: usize = 6604;
     pub const NV_GPU_VOLT_RAILS_INFO_V3_STRIDE: usize = 204;
 
-    /// V1 GetInfo stamp (0x10ACC = (1<<16)|2764): live GB10 returns a
-    /// dense 84-B-stride descriptor table (field +76 carries the rail
-    /// class/type, µV readings at +84/+112 — NOT the V2 192-B stride).
+    /// V1 GetInfo stamp (0x10ACC = (1<<16)|2764): 84-B slot stride indexed
+    /// by rail BIT (580 converter 0x14650 uses slot = bit; field +76 carries
+    /// the rail class/type, µV readings at +84/+112 — NOT the V2 192-B
+    /// stride).
     pub const NV_GPU_VOLT_RAILS_INFO_V1_SIZE: usize = 2764;
     pub const NV_GPU_VOLT_RAILS_INFO_V1_STRIDE: usize = 84;
     pub const NV_GPU_VOLT_RAILS_INFO_V1_CLASS: usize = 76;
@@ -285,10 +293,11 @@ pub mod undocumented {
         /// (V100/GV100, live 538.78, 2026-09-01 — probe
         /// tests/volta_voltrails_v1_layout.rs) and R391-era drivers accept
         /// where the V2 stamp ((2<<16)|6220) is rejected with
-        /// IncompatibleStructVersion. SAME dense rail-entry layout as V2
-        /// (192B/rail, type @+76, undecoded descriptor dwords) — only the
-        /// header differs: V1 carries NO rail mask (single fixed dense
-        /// rail; entry 0 live on V100 with type=1).
+        /// IncompatibleStructVersion. V1 uses the 84-B bit-indexed rail
+        /// descriptor layout (class/type @+76, uvA @+84, uvB @+112; 580
+        /// converter 0x14650), NOT V2's 192-B stride — the header also
+        /// differs: V1 carries NO rail mask (single fixed rail; entry 0 live
+        /// on V100 with type=1).
         pub const MAGIC_V1: u32 = 0x10ACC;
 
         /// Type discriminator of the rail entry for `bit` (u32 @+192*bit+76).
@@ -341,7 +350,8 @@ pub mod undocumented {
     nvstruct! {
         pub struct NV_GPU_VOLT_RAILS_CONTROL_V2 {
             pub version: NvVersion,
-            /// in: bitmask of rails to read (dense entry selection)
+            /// in: bitmask of rails to read (bit-indexed entry selection:
+            /// rail bit `b` occupies the 84-byte slot at `84 * b`)
             pub rail_mask: u32,
             pub rest: [u8; 2752],
         }
@@ -482,25 +492,25 @@ pub mod undocumented {
         ($t:ty) => {
             impl $t {
                 /// Copy the rail-type seeds from a filled
-                /// [`NV_GPU_VOLT_RAILS_INFO`] into the dense entries.
+                /// [`NV_GPU_VOLT_RAILS_INFO`] into the bit-indexed entries
+                /// (slot base = `ctrl_entry::STRIDE * bit`).
                 pub fn seed_from_info(&mut self, info: &NV_GPU_VOLT_RAILS_INFO) {
                     self.rail_mask = info.rail_mask;
-                    let mut dense = 0usize;
                     for bit in 0..32u32 {
                         if info.rail_mask & (1 << bit) == 0 {
                             continue;
                         }
                         let typ = info.rail_type(bit).unwrap_or(0).to_le_bytes();
-                        let dst = ctrl_entry::STRIDE * dense + ctrl_entry::TYPE;
+                        let dst = ctrl_entry::STRIDE * bit as usize + ctrl_entry::TYPE;
                         if dst + 4 <= 8 + self.rest.len() {
                             self.rest[dst - 8..dst - 4].copy_from_slice(&typ);
                         }
-                        dense += 1;
                     }
                 }
 
-                /// Iterate the dense entries as
-                /// (rail_bit, type, values[0..5], values[6..8]).
+                /// Iterate the set rail bits as
+                /// (rail_bit, type, values[0..5], values[6..8]), using the
+                /// actual mask bit for slot addressing.
                 ///
                 /// values[6..8] live past the 84 B stride (+100/+104/+108 in
                 /// struct terms) — the R610.74 V1-status back-copy maps them
@@ -515,9 +525,8 @@ pub mod undocumented {
                     let rest = &self.rest;
                     (0..32u32)
                         .filter(move |bit| mask & (1 << bit) != 0)
-                        .enumerate()
-                        .filter_map(move |(dense, bit)| {
-                            let base = ctrl_entry::STRIDE * dense + ctrl_entry::TYPE;
+                        .filter_map(move |bit| {
+                            let base = ctrl_entry::STRIDE * bit as usize + ctrl_entry::TYPE;
                             let value_off = |i: usize| -> Option<[u8; 4]> {
                                 rest.get(base + 4 + 4 * i - 8..base + 4 + 4 * i - 4)?
                                     .try_into()
@@ -536,15 +545,15 @@ pub mod undocumented {
                         })
                 }
 
-                /// Iterate the dense entries as (rail_bit, type, six payload u32).
+                /// Iterate the set rail bits as (rail_bit, type, six payload
+                /// u32), using the actual mask bit for slot addressing.
                 pub fn entries(&self) -> impl Iterator<Item = (u32, u32, [i32; 6])> + '_ {
                     let mask = self.rail_mask;
                     let rest = &self.rest;
                     (0..32u32)
                         .filter(move |bit| mask & (1 << bit) != 0)
-                        .enumerate()
-                        .filter_map(move |(dense, bit)| {
-                            let base = ctrl_entry::STRIDE * dense + ctrl_entry::TYPE;
+                        .filter_map(move |bit| {
+                            let base = ctrl_entry::STRIDE * bit as usize + ctrl_entry::TYPE;
                             if base + 4 + 4 * ctrl_entry::VALUES_LEN > 8 + rest.len() {
                                 return None;
                             }
@@ -635,8 +644,8 @@ pub mod undocumented {
 
     nvapi! {
         /// Private VoltRails live-status GET (per-rail voltages, µV).
-        /// V1 stamp 0x10AC8 (dense 84B entries; the production path) or V2
-        /// stamp 0x21620 (5664B, bit-indexed 172B entries — see
+        /// V1 stamp 0x10AC8 (bit-indexed 84B entries; the production path) or
+        /// V2 stamp 0x21620 (5664B, bit-indexed 172B entries — see
         /// [`NV_GPU_VOLT_RAILS_STATUS_V1`]); seeded like GetControl.
         pub unsafe fn NvAPI_GPU_VoltVoltRailsGetStatus(hPhysicalGPU: NvPhysicalGpuHandle, pStatus: *mut NV_GPU_VOLT_RAILS_STATUS) -> NvAPI_Status;
     }
@@ -3287,6 +3296,104 @@ pub mod undocumented {
                 h.detect_compact_geometry(&[(2, 125_000, 250_000, 250_000)]),
                 None
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod volt_rails_slot_tests {
+        use super::*;
+
+        fn put_abs(rest: &mut [u8], abs: usize, v: u32) {
+            rest[abs - 8..abs - 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        fn get_abs(rest: &[u8], abs: usize) -> u32 {
+            u32::from_le_bytes(rest[abs - 8..abs - 4].try_into().unwrap())
+        }
+
+        fn info_with_types(mask: u32, types: &[(u32, u32)]) -> NV_GPU_VOLT_RAILS_INFO {
+            let mut info = NV_GPU_VOLT_RAILS_INFO::default();
+            info.rail_mask = mask;
+            for &(bit, ty) in types {
+                // V2 info table: 192-B rail-bit slots, type @+76.
+                let abs = rail_entry::STRIDE * bit as usize + rail_entry::TYPE;
+                put_abs(&mut info.rest, abs, ty);
+            }
+            // Dense decoy in bit slot 1 (dense slot used by bit 2).
+            if mask & 0x5 == 0x5 {
+                put_abs(&mut info.rest, rail_entry::STRIDE + rail_entry::TYPE, 0x55);
+            }
+            info
+        }
+
+        #[test]
+        fn seed_and_entries_use_mask_bit_slots_sparse_mask_0x5() {
+            let info = info_with_types(0x5, &[(0, 11), (2, 22)]);
+            let mut control = NV_GPU_VOLT_RAILS_CONTROL_V2::default();
+            control.seed_from_info(&info);
+            assert_eq!(control.rail_mask, 0x5);
+            // Type seeds land at 84*bit + 72 (struct abs), rest starts at 8.
+            assert_eq!(get_abs(&control.rest, 84 * 0 + 72), 11);
+            assert_eq!(get_abs(&control.rest, 84 * 2 + 72), 22);
+            // Dense slot 1 (which old code used for bit 2) stays zero.
+            assert_eq!(get_abs(&control.rest, 84 * 1 + 72), 0);
+
+            // Populate bit-2 payload (values @+76) and read it back.
+            for k in 0..6u32 {
+                put_abs(&mut control.rest, 84 * 2 + 76 + 4 * k as usize, 1000 + k);
+            }
+            let rows: Vec<_> = control.entries().collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, 0);
+            assert_eq!(rows[0].1, 11);
+            assert_eq!(rows[1].0, 2);
+            assert_eq!(rows[1].1, 22);
+            assert_eq!(rows[1].2, [1000, 1001, 1002, 1003, 1004, 1005]);
+
+            // STATUS V1 uses the same bit-indexed layout; extra dwords at
+            // base+100.. are read from bit 2's slot.
+            let mut status = NV_GPU_VOLT_RAILS_STATUS_V1::default();
+            status.seed_from_info(&info);
+            for k in 0..9u32 {
+                put_abs(&mut status.rest, 84 * 2 + 76 + 4 * k as usize, 2000 + k);
+            }
+            let rows: Vec<_> = status.entries_with_extra().collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].0, 2);
+            assert_eq!(rows[1].1, 22);
+            assert_eq!(rows[1].2, [2000, 2001, 2002, 2003, 2004, 2005]);
+            assert_eq!(rows[1].3, [2006, 2007, 2008]);
+        }
+
+        #[test]
+        fn seed_and_entries_use_mask_bit_slot_1_for_mask_0x2() {
+            let info = info_with_types(0x2, &[(1, 33)]);
+            let mut control = NV_GPU_VOLT_RAILS_CONTROL_V2::default();
+            control.seed_from_info(&info);
+            assert_eq!(control.rail_mask, 0x2);
+            assert_eq!(get_abs(&control.rest, 84 * 1 + 72), 33);
+            // Dense slot 0 must not be used for bit 1.
+            assert_eq!(get_abs(&control.rest, 84 * 0 + 72), 0);
+            for k in 0..6u32 {
+                put_abs(&mut control.rest, 84 * 1 + 76 + 4 * k as usize, 700 + k);
+            }
+            let rows: Vec<_> = control.entries().collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, 1);
+            assert_eq!(rows[0].1, 33);
+            assert_eq!(rows[0].2, [700, 701, 702, 703, 704, 705]);
+
+            let mut status = NV_GPU_VOLT_RAILS_STATUS_V1::default();
+            status.seed_from_info(&info);
+            for k in 0..9u32 {
+                put_abs(&mut status.rest, 84 * 1 + 76 + 4 * k as usize, 900 + k);
+            }
+            let rows: Vec<_> = status.entries_with_extra().collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, 1);
+            assert_eq!(rows[0].1, 33);
+            assert_eq!(rows[0].2, [900, 901, 902, 903, 904, 905]);
+            assert_eq!(rows[0].3, [906, 907, 908]);
         }
     }
 }

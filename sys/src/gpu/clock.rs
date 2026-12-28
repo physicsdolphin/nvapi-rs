@@ -1033,16 +1033,15 @@ pub mod undocumented {
     // Decoded layout (byte offsets from the version dword at byte 0):
     //   valid-pstate bitmask ... dword 34 (byte 0x88), bit i set ⇔ P{i} exists
     //   table version       ... dword 35 low byte (byte 0x8C)
-    //   slot table          ... base byte 0x2114, stride 0x2090; one entry per
-    //                          present pstate, holding that pstate's NUMBER
-    //                          (the slot order tracks the bitmask scan, NOT the
-    //                          pstate number directly)
-    //   freq table          ... indexed BY pstate number (0..31), stride 0x9C;
-    //                          min_kHz @ 0x22C8, max_kHz @ 0x22F0 per pstate
+    //   slot table          ... base byte 0x2114, stride 0x2090; indexed by the
+    //                          ACTUAL mask-bit index: 580 handler 0x71720
+    //                          writes pstate NUMBER at 0x2114 + bit*0x2090 and
+    //                          advances 0x2090 for EVERY bit (unset included)
+    //   freq table          ... 0x22C8/0x22F0 + bit*0x2090 + domain*0x9C
+    //                          (min/max kHz); again indexed by the mask bit
     // Everything else is opaque. The decoded view (present pstates with their
-    // min/max clocks) is built by the accessors below; the slot table is only
-    // needed to enumerate WHICH pstates are present in driver order, but the
-    // bitmask already encodes that, so we drive off the bitmask + freq table.
+    // min/max clocks) is built by the accessors below; the bitmask already
+    // encodes which pstates are present, so we drive off the bitmask + tables.
     // ------------------------------------------------------------------
 
     /// Max P-State index the struct reserves room for (bitmask is 32 bits).
@@ -1069,13 +1068,16 @@ pub mod undocumented {
     }
 
     impl NV_GPU_PERF_PSTATES_INFO_PRIVATE_V4 {
-        // Freq table layout (RE'd from the ref tool queryPStateInfo loop):
-        //   max_kHz byte offset = 0x22F0 + slot*0x2090 + domain*0x9C
-        //   min_kHz byte offset = 0x22C8 + slot*0x2090 + domain*0x9C
+        // Freq table layout (RE'd from the ref tool queryPStateInfo loop and
+        // verified against 580 handler 0x71720):
+        //   max_kHz byte offset = 0x22F0 + bit*0x2090 + domain*0x9C
+        //   min_kHz byte offset = 0x22C8 + bit*0x2090 + domain*0x9C
         // where:
-        //   - `slot` = the k-th set bit in `pstate_mask` (one slot per present
-        //     pstate, in ascending bit order). NOT the pstate NUMBER — each slot
-        //     is 0x2090 (8336) bytes apart.
+        //   - `bit` = the ACTUAL set bit index in `pstate_mask`. 580 handler
+        //     0x71720 advances r13 by 0x2090 on EVERY mask bit (set or clear),
+        //     writing the pstate number at 0x2114 + bit*0x2090 and frequency
+        //     tables at 0x22C8/0x22F0 + bit*0x2090. The older dense ordinal
+        //     assumption only matched contiguous-from-bit-0 masks.
         //   - `domain` = clock-domain index (0=GPC/core typically; the ref tool
         //     resolves it via the separate 0x57B5A5DF queryClockDomainInfo). Each
         //     domain is 0x9C (156) bytes apart — so the 4-dimensional view a
@@ -1098,11 +1100,11 @@ pub mod undocumented {
         const GB10_DOMAIN_STRIDE: usize = 0xDC;
         const GB10_DOMAIN_MIN: usize = 0x24;
         const GB10_DOMAIN_MAX: usize = 0x4C;
-        /// Slot table base (one real pstate number per set bitmask bit), stride
-        /// 0x2090 bytes per slot. Slot k holds the REAL pstate number for the
-        /// k-th set bit in `pstate_mask` — the bitmask bit position is NOT the
-        /// pstate number (e.g. a GPU with P0/P3/P4/P5/P8 has bits 0,3,4,5,8 set
-        /// but slot 0..4 hold pstate numbers 0,3,4,5,8 respectively).
+        /// Slot table base (one real pstate number per mask bit), stride
+        /// 0x2090 bytes per slot. Slot `bit` holds the REAL pstate number for
+        /// that bit — the bitmask bit position is NOT the pstate number (e.g.
+        /// a GPU with P0/P3/P4/P5/P8 has bits 0,3,4,5,8 set; slots 0,3,4,5,8
+        /// hold pstate numbers 0,3,4,5,8 respectively).
         const SLOT_BASE: usize = 0x2114;
 
         fn payload_dword(&self, byte_off: usize) -> Option<u32> {
@@ -1141,15 +1143,17 @@ pub mod undocumented {
                 .collect()
         }
 
-        /// Reference (pre-GB10) compact-slot decode: slot = k-th set bit,
-        /// freq table indexed by compact slot at 0x22C8/0x22F0 + domain*0x9C.
+        /// Reference V4 decode: slot = ACTUAL mask-bit index (580 handler
+        /// 0x71720), freq table at 0x22C8/0x22F0 + bit*0x2090 + domain*0x9C.
+        /// The enum variant name `ReferenceCompact` is historical.
         fn reference_rows(&self, domain: usize) -> Option<Vec<PStateEntryRaw>> {
             let bits = self.set_bits();
             if bits.is_empty() {
                 return None;
             }
             let mut out = Vec::with_capacity(bits.len());
-            for (slot, _bit) in bits.iter().enumerate() {
+            for bit in bits {
+                let slot = bit as usize;
                 let pstate_raw = self.payload_dword(Self::SLOT_BASE + slot * Self::SLOT_STRIDE)?;
                 let pstate = u8::try_from(pstate_raw).ok().filter(|&p| p <= 15)?;
                 let min = self.min_khz_slot(slot, domain)?;
@@ -1256,8 +1260,8 @@ pub mod undocumented {
     /// Validated V4 `PerfPstatesGetInfoPrivate` buffer layouts.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PstateLayout {
-        /// Reference compact slots (slot = k-th set mask bit) with the
-        /// 0x22C8/0x22F0 frequency table.
+        /// Reference V4 slots (slot = mask bit index; historical variant name)
+        /// with the 0x22C8/0x22F0 frequency table and 0x9C domain stride.
         ReferenceCompact,
         /// GB10/GB20B record-array layout (slot = mask bit index, records at
         /// slot+0x250 stride 0xDC, min +0x24 / max +0x4C).
@@ -1611,13 +1615,41 @@ pub mod undocumented {
         }
     }
 
-    nvversion! { @=NV_GPU_CLIENT_PSTATE_LIMIT_STATUS NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1(1) = 164 }
+    /// `NvAPI_GPU_ClientPStateLimitStatus` V1 stamp: literal `0x10088`
+    /// (v1 with a 136-byte reported size), NOT the 16-bit `size | version<<16`
+    /// formula derived from the 164-byte caller buffer (that would yield
+    /// `0x100A4`). 580 handler 0x18ac0 requires the exact stamp `0x10088`
+    /// and rejects any other value with `-9` (IncompatibleStructVersion).
+    pub const NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP: u32 = 0x0001_0088;
+
+    pub type NV_GPU_CLIENT_PSTATE_LIMIT_STATUS = NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1;
+
+    impl crate::nvapi::StructVersion<1> for NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
+        const NVAPI_VERSION: NvVersion =
+            NvVersion::with_version(NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP);
+    }
+
+    impl crate::nvapi::StructVersion for NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
+        const NVAPI_VERSION: NvVersion =
+            NvVersion::with_version(NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP);
+    }
+
+    impl Default for NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
+        fn default() -> Self {
+            let mut value = Self::zeroed();
+            value.version = NvVersion::with_version(NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP);
+            value
+        }
+    }
+
+    const _: () = assert!(core::mem::size_of::<NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1>() == 164);
 
     nvapi! {
         /// Undocumented (NDA, ID 0x9962C97C). Returns the set of P-States
         /// currently locked via PerfClientLimitsSetStatus (0x39442CFB). The
         /// lightweight counterpart to the full PerfClientLimits status
-        /// (0xE440B867, 780B). 164-byte struct, version magic 0x10088 (v1).
+        /// (0xE440B867, 780B). 164-byte buffer, version magic 0x10088 (v1);
+        /// 580 handler 0x18ac0 requires this exact raw stamp.
         pub unsafe fn NvAPI_GPU_ClientPStateLimitStatus(hPhysicalGPU: NvPhysicalGpuHandle, pStatus: *mut NV_GPU_CLIENT_PSTATE_LIMIT_STATUS) -> NvAPI_Status;
     }
 
@@ -2874,11 +2906,16 @@ pub mod undocumented {
     /// a 2048-bit point mask per bank, then 2048 descriptors of 104B (0x68)
     /// per bank. Per-point descriptor: type via sub_1802021F0, rec+4=src[2],
     /// rec+5=0xFF, rec+0x28 = WORD (types 2,5,10,15) or DWORD (types
-    /// 3,7,12,17) = src[4]. The mask bytes at +4.. are ALSO the seed the
-    /// GetStatus header (+4..+132) must be pre-filled from.
+    /// 3,7,12,17) = src[4]. The full 256-byte mask windows at +4 and
+    /// +0x34304 are ALSO the seeds the GetStatus (+4 / +0xF4304) and
+    /// GetControl (+4 / +0x212304) headers must be pre-filled from. 580
+    /// handler 0x2f410 writes the full 256 B per bank.
     pub mod clk_vfp_info {
         /// bank-1 point mask dwords (64 dwords = 2048 bits), absolute
         pub const MASK1: usize = 4;
+        /// mask window width per bank: 2048 bits = 256 bytes (580 GetInfo/
+        /// GetStatus/GetControl handlers copy the full 256-byte window)
+        pub const MASK_LEN: usize = 256;
         /// bank-1 descriptors base (absolute), stride 104 × 2048
         pub const DESC1: usize = 772;
         /// per-point descriptor stride
@@ -3007,23 +3044,34 @@ pub mod undocumented {
             self.rest.get(off).copied()
         }
 
-        /// Copy the +4..+132 mask output into `status`' +4..+132 header —
-        /// GetStatus REQUIRES this seed (zero → no records, garbage → -1).
+        /// Copy the full 256-byte per-bank mask windows from GetInfo (+4
+        /// and +0x34304) into `status` (+4 bank-1 mask and +0xF4304 bank-2
+        /// mask). 580 handler 0x2f9f0 consumes the full 256-byte bank-0 mask
+        /// at caller+4 and the 256-byte bank-1 mask at caller+0xF4304
+        /// (`clk_vfp_status::MASK2` = REC2 - 0x300). GetStatus REQUIRES this
+        /// seed (zero → no records, garbage/truncated seed → -1).
         pub fn seed_status_header(
             &self,
             status: &mut NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE_V1,
         ) {
-            let src = self.off(clk_vfp_info::MASK1, 128).unwrap_or(0);
-            let dst = status.off_mut(clk_vfp_info::MASK1, 128).unwrap_or(0);
-            let n = 128.min(self.rest.len() - src).min(status.rest.len() - dst);
-            status.rest[dst..dst + n].copy_from_slice(&self.rest[src..src + n]);
+            for (dst_abs, src_abs) in [
+                (clk_vfp_status::MASK1, clk_vfp_info::MASK1),
+                (clk_vfp_status::MASK2, clk_vfp_info::MASK2),
+            ] {
+                let src = self.off(src_abs, clk_vfp_info::MASK_LEN).unwrap_or(0);
+                let dst = status.off_mut(dst_abs, clk_vfp_info::MASK_LEN).unwrap_or(0);
+                let n = clk_vfp_info::MASK_LEN
+                    .min(self.rest.len() - src)
+                    .min(status.rest.len() - dst);
+                status.rest[dst..dst + n].copy_from_slice(&self.rest[src..src + n]);
+            }
         }
     }
 
     /// Byte offsets into the private ClockClient V/F-POINTS GetStatus
     /// (ID 0x7FEE9032, RM 0x20809062). Two banks of up to 2048 records,
-    /// 488B each; the +4..+132 header MUST be seeded from GetInfo's mask
-    /// output first (see
+    /// 488B each; the 256-byte per-bank mask windows at +4 and +0xF4304
+    /// MUST be seeded from GetInfo's mask output first (see
     /// [`NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE_V1::seed_status_header`]).
     ///
     /// Record layout (type-08 = V/F curve points, live-CALIBRATED R610.74
@@ -3038,6 +3086,15 @@ pub mod undocumented {
     ///   300 = 210 + 90 with a +90 MHz offset active; matches public
     ///   current/default exactly)
     pub mod clk_vfp_status {
+        /// bank-1 point mask (256 B = 2048 bits, dword-LSB) — caller-seeded
+        /// from GetInfo MASK1; 580 handler 0x2f9f0 copies 256 B here.
+        pub const MASK1: usize = 4;
+        /// mask window width per bank: 2048 bits = 256 bytes (580 handler
+        /// 0x2f9f0 reads the full 256-byte windows for both banks)
+        pub const MASK_LEN: usize = 256;
+        /// bank-2 point mask (256 B) — caller-seeded from GetInfo MASK2;
+        /// 580 handler 0x2f9f0 consumes it at REC2 - 0x300 = 0xF4304.
+        pub const MASK2: usize = 0xF4304;
         /// record header end / records region base for bank 1 (absolute)
         pub const REC1: usize = 772;
         /// bank-2 records base (absolute) — REC1 + 488*2048 + 768
@@ -3267,7 +3324,8 @@ pub mod undocumented {
     nvstruct! {
         /// Private ClockClient V/F-POINTS GET_STATUS (ID 0x7FEE9032). Magic
         /// 2000388 (0x1E8604) bytes. Records at +772 / +1000964, 488B stride.
-        /// Seed +4..+132 from GetInfo first. See [`clk_vfp_status`].
+        /// Seed the full 256-byte per-bank masks (+4 / +0xF4304) from GetInfo
+        /// first. See [`clk_vfp_status`].
         pub struct NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE_V1 {
             pub version: NvVersion,
             /// +4 .. +2000388: seeded header + 2×2048 records
@@ -3702,6 +3760,8 @@ pub mod undocumented {
             == clk_vfp_status_canonical::SIZE
     );
     const _: () = assert!(clk_vfp_status_canonical::SIZE <= 2_000_388 + 4);
+    const _: () = assert!(clk_vfp_status::MASK2 == clk_vfp_status::REC2 - 0x300);
+    const _: () = assert!(clk_vfp_status::MASK2 + clk_vfp_status::MASK_LEN <= clk_vfp_status::REC2);
 
     #[cfg(test)]
     mod clk_vfp_canonical_tests {
@@ -3902,9 +3962,10 @@ pub mod undocumented {
 
     nvapi! {
         /// Private ClockClient V/F-POINTS GET_STATUS (RM 0x20809062, ID
-        /// 0x7FEE9032). Returns the per-bank 488B point records. The +4..+132
-        /// header MUST be seeded from GetInfo's mask output first. WORKS
-        /// live (magic 2000388) on R610.74.
+        /// 0x7FEE9032). Returns the per-bank 488B point records. The full
+        /// 256-byte per-bank masks (+4 / +0xF4304) MUST be seeded from
+        /// GetInfo's mask output first. WORKS live (magic 2000388) on
+        /// R610.74.
         pub unsafe fn NvAPI_GPU_ClockClkVfPointsGetStatus(hPhysicalGPU: NvPhysicalGpuHandle, pStatus: *mut NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE) -> NvAPI_Status;
     }
 
@@ -3920,9 +3981,10 @@ pub mod undocumented {
     /// current driver state (sub_1801FAF30) before copying the user's
     /// masks/records over it — the sanctioned RMW snapshot path.
     ///
-    /// Layout: bank-1 point mask @+4 (128B, input seed — copy from
-    /// GetInfo), bank-1 records @+772 stride 1060; bank-2 mask @+2171652,
-    /// bank-2 records @+2172420 stride 1060. Bank-1 record types
+    /// Layout: bank-1 point mask @+4 (256B, input seed — copy from
+    /// GetInfo), bank-1 records @+772 stride 1060; bank-2 mask @+2171652
+    /// (256B), bank-2 records @+2172420 stride 1060. 580 handler 0x306c0
+    /// copies the full 256-byte mask window for both banks. Bank-1 record types
     /// {2,5,10,15}/{3,7,12,17} = pstate-ish; bank-2 record types
     /// {8,13,18} = V/F curve points (anything else → -103).
     ///
@@ -4056,8 +4118,10 @@ pub mod undocumented {
                 .map(u32::from_le_bytes)
         }
 
-        /// Seed both bank masks from a GetInfo block's +4/+0x34304 mask
-        /// outputs (128B each). The handlers only touch masked points.
+        /// Seed both full 256-byte bank masks from a GetInfo block's
+        /// +4/+0x34304 mask outputs. 580 handler 0x306c0 copies 256 B per
+        /// bank and only touches masked points, so truncating to 128 B
+        /// drops points >=1024 in bank 0 and all bank-1 points >=1024.
         pub fn seed_masks_from_info(
             &mut self,
             info: &NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE_V1,
@@ -4066,9 +4130,11 @@ pub mod undocumented {
                 (clk_vfp_control::MASK1, clk_vfp_info::MASK1),
                 (clk_vfp_control::MASK2, clk_vfp_info::MASK2),
             ] {
-                let dst = self.off_mut(dst_abs, 128).unwrap_or(0);
-                let src = info.off(src_abs, 128).unwrap_or(0);
-                let n = 128.min(self.rest.len() - dst).min(info.rest.len() - src);
+                let dst = self.off_mut(dst_abs, clk_vfp_info::MASK_LEN).unwrap_or(0);
+                let src = info.off(src_abs, clk_vfp_info::MASK_LEN).unwrap_or(0);
+                let n = clk_vfp_info::MASK_LEN
+                    .min(self.rest.len() - dst)
+                    .min(info.rest.len() - src);
                 self.rest[dst..dst + n].copy_from_slice(&info.rest[src..src + n]);
             }
         }
@@ -4543,9 +4609,15 @@ pub mod undocumented {
     /// while the other tiers convert through `0x180273F10`. The calibrated
     /// 3118440 layout (0x2F9568-magic) is 0x2B9568 (2856296) bytes:
     /// 32-byte mask (256 bits) @+4, byte @+36, then up to 255 entries of
-    /// 11200 bytes each starting at +36. Per-entry type tag @entry+296
-    /// (types 2/3/5/7/8/9/10/11/13/15/17/18), name bytes near
-    /// +1916/+1917, deep sub-record arrays at +1920.. (20-byte elements).
+    /// 11200 bytes each starting offset 0 (record k base = k*11200).
+    /// Per-entry type tag @record+296 (types 2/3/5/7/8/9/10/11/13/15/17/18).
+    /// 580 handler `0x5e670` writes the type dword at record+0x128 (296)
+    /// and the populated payload fields starting at record+0x234 (564;
+    /// e.g. bytes 0x234/0x235/0x236/0x238/0x23C..0x272, dwords 0x374/0x378,
+    /// 0x77C..0x7AC); nothing is written at 0x12C..0x144, so the old
+    /// payload@296+4k read returned [type, 0, ...]. The small 70344 tier's
+    /// 580 converter `0x5b0d0` writes the type at entry+0 and payload slots
+    /// from entry+0x24 (36)..entry+0x89, never at entry+4..35.
     pub mod vfe_var_info {
         /// live-verified magic (0x112C8) — layout below calibrated against
         /// THIS tier on 4060L R610.74; larger tiers use different offsets
@@ -4561,8 +4633,9 @@ pub mod undocumented {
         pub const STRIDE: usize = 148;
         /// entry+0: u32 type tag (live 13)
         pub const TYPE: usize = 0;
-        /// raw payload dwords start
-        pub const PAYLOAD: usize = 4;
+        /// populated raw payload prefix starts here on 580: converter
+        /// `0x5b0d0` writes payload slots at entry+0x24..entry+0x89
+        pub const PAYLOAD: usize = 0x24;
         pub const MAX_ENTRIES: usize = 255;
         /// large-tier stamp 3118440 (0x2F9568), 2856296 B: 32-byte mask @+4,
         /// count/flags @+0x24, up to 255 records of 11200 B starting at
@@ -4574,8 +4647,12 @@ pub mod undocumented {
         pub const LARGE_ENTRIES: usize = 0;
         pub const LARGE_STRIDE: usize = 11200;
         pub const LARGE_TYPE: usize = 296;
-        /// accepted stamps; 70344 and 3118440 have modeled layouts, the rest
-        /// (70600, 489736, 0x15F424) are accepted-but-unmodeled.
+        /// populated raw payload prefix starts at record+0x234 (564) on
+        /// 580 handler `0x5e670`; 0x12C..0x143 is never written
+        pub const LARGE_PAYLOAD: usize = 0x234;
+        /// accepted stamps; 70344 and 3118440 have modeled layouts; 70600
+        /// and 489736 are 580-accepted but unmodeled, and 0x15F424 is
+        /// accepted on 621.40 but rejected `-9` by 580 handler `0x5e670`.
         pub const ACCEPTED_STAMPS: [u32; 5] = [70344, 70600, 489736, 3118440, 0x15F424];
     }
 
@@ -4865,7 +4942,9 @@ pub mod undocumented {
                 .map(|v| v as i32)
         }
 
-        /// First `n` dwords of entry `i` (raw payload).
+        /// First `n` dwords of entry `i` from record start (dword 0 is the
+        /// type tag; the 580-populated payload prefix starts at
+        /// [`vfe_var_info::PAYLOAD`], not dword 1).
         pub fn entry_dwords(&self, i: usize, n: usize) -> Option<Vec<u32>> {
             let base = vfe_var_info::ENTRIES + vfe_var_info::STRIDE * i;
             (0..n).map(|k| self.u32_at(base + 4 * k)).collect()
@@ -4992,7 +5071,8 @@ pub mod undocumented {
             assert_eq!((geo.mask_len, geo.entries_base, geo.stride), (256, 324, 76));
         }
 
-        /// var-info: 22-bit mask + typed entries @72 stride 148.
+        /// var-info: 22-bit mask + typed entries @72 stride 148; 580 writes
+        /// type at entry+0 and payload prefix at entry+0x24 (not entry+4).
         #[test]
         fn vfe_var_info_decode() {
             let mut s = Box::new(NV_PERF_VFE_VAR_INFO {
@@ -5003,13 +5083,20 @@ pub mod undocumented {
             let base = vfe_var_info::ENTRIES + vfe_var_info::STRIDE * 5;
             put_u32(&mut s.rest, base + vfe_var_info::TYPE, 13);
             put_u32(&mut s.rest, base + vfe_var_info::PAYLOAD, 42);
+            assert_eq!(vfe_var_info::PAYLOAD, 0x24);
+            assert_eq!(vfe_var_info::LARGE_PAYLOAD, 0x234);
             assert_eq!(s.mask_bit(21), Some(true));
             assert_eq!(s.mask_bit(22), Some(false));
             assert_eq!(s.mask_bit(vfe_var_info::MAX_ENTRIES), None);
             assert_eq!(s.entry_type(5), Some(13));
-            // entry_dwords starts AT the type dword (no +PAYLOAD gap here,
-            // unlike equ-info) — dwords[0] is the type
-            assert_eq!(s.entry_dwords(5, 2), Some(vec![13, 42]));
+            // entry_dwords reads raw dwords from record start (type at +0);
+            // the populated payload begins at +PAYLOAD, so dword[1] stays 0.
+            assert_eq!(s.entry_dwords(5, 2), Some(vec![13, 0]));
+            let payload_off = base + vfe_var_info::PAYLOAD - 4;
+            assert_eq!(
+                u32::from_le_bytes(s.rest[payload_off..payload_off + 4].try_into().unwrap()),
+                42
+            );
             let over = (vfe_var_info::SIZE - vfe_var_info::ENTRIES) / vfe_var_info::STRIDE + 2;
             assert!(over > vfe_var_info::MAX_ENTRIES);
             assert_eq!(s.entry_type(over), None);
@@ -6777,28 +6864,45 @@ pub mod undocumented {
         }
 
         #[test]
-        fn reference_compact_layout_still_decodes() {
+        fn reference_layout_decodes_by_mask_bit() {
             use super::NV_GPU_PERF_PSTATES_INFO_PRIVATE as V4;
             let mut buf = vec![0u8; std::mem::size_of::<V4>()];
             put_u32(&mut buf, 0, 0x432D0);
-            put_u32(&mut buf, 0x88, 0x41);
+            // Sparse mask 0x5 (bits 0 and 2): 580 handler 0x71720 indexes
+            // slots by bit, so bit 2 lives at slot 2, not dense slot 1.
+            put_u32(&mut buf, 0x88, 0x5);
             buf[0x8C] = 0x35;
-            // compact slots: k-th set bit → slot k
-            put_u32(&mut buf, 0x2114, 8);
-            put_u32(&mut buf, 0x2114 + 0x2090, 0);
+            // bit 0 -> pstate 0; bit 2 -> pstate 2.
+            put_u32(&mut buf, 0x2114, 0);
+            put_u32(&mut buf, 0x2114 + 2 * 0x2090, 2);
             put_u32(&mut buf, 0x22C8, 208_000);
             put_u32(&mut buf, 0x22F0, 884_000);
-            put_u32(&mut buf, 0x22C8 + 0x2090, 208_000);
-            put_u32(&mut buf, 0x22F0 + 0x2090, 2_000_000);
+            put_u32(&mut buf, 0x22C8 + 2 * 0x2090, 208_000);
+            put_u32(&mut buf, 0x22F0 + 2 * 0x2090, 2_000_000);
+            // Dense decoy at slot 1: must NOT be read by the reference path.
+            put_u32(&mut buf, 0x2114 + 0x2090, 9);
+            put_u32(&mut buf, 0x22C8 + 0x2090, 15);
+            put_u32(&mut buf, 0x22F0 + 0x2090, 208_000);
             let info: &V4 = unsafe { &*(buf.as_ptr() as *const V4) };
             assert_eq!(info.detect_layout(0), Some(PstateLayout::ReferenceCompact));
             let rows = info
                 .pstate_entries_domain_checked(0)
                 .expect("reference layout");
-            assert_eq!(rows[0].pstate, 8);
-            assert_eq!(rows[0].max_khz, Some(884_000));
-            assert_eq!(rows[1].pstate, 0);
-            assert_eq!(rows[1].max_khz, Some(2_000_000));
+            assert_eq!(
+                rows,
+                vec![
+                    PStateEntryRaw {
+                        pstate: 0,
+                        min_khz: Some(208_000),
+                        max_khz: Some(884_000),
+                    },
+                    PStateEntryRaw {
+                        pstate: 2,
+                        min_khz: Some(208_000),
+                        max_khz: Some(2_000_000),
+                    },
+                ]
+            );
         }
 
         #[test]
@@ -6883,6 +6987,81 @@ pub mod undocumented {
             assert!(info.relation_masked(4) == Some(true));
             assert!(info.relation_masked(5) == Some(true));
             assert!(info.relation_masked(6) == Some(true));
+        }
+
+        #[test]
+        fn private_vfp_mask_seed_copies_full_256_bytes_per_bank() {
+            use super::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_CONTROL_PRIVATE_V1 as Control;
+            use super::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE_V1 as Info;
+            use super::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE_V1 as Status;
+            use crate::nvapi::NvVersion;
+
+            let put_abs = |rest: &mut [u8], abs: usize, v: u32| {
+                let off = abs - 4;
+                rest[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            let get_abs = |rest: &[u8], abs: usize| -> u32 {
+                let off = abs - 4;
+                u32::from_le_bytes(rest[off..off + 4].try_into().unwrap())
+            };
+
+            let mut info = unsafe {
+                let b = Box::<Info>::new_zeroed();
+                let mut b = b.assume_init();
+                b.version = NvVersion::with_version(Info::MAGIC);
+                b
+            };
+            // Bank-0 bits >=1024 (dwords 32 and 63) + bank-1 bits 5 and 1025.
+            put_abs(&mut info.rest, clk_vfp_info::MASK1 + 4 * 32, 0x8000_0001);
+            put_abs(&mut info.rest, clk_vfp_info::MASK1 + 4 * 63, 0x8000_0000);
+            put_abs(&mut info.rest, clk_vfp_info::MASK2, 1 << 5);
+            put_abs(&mut info.rest, clk_vfp_info::MASK2 + 4 * 32, 1 << 1);
+            assert_eq!(info.point_present(0, 1024), Some(true));
+            assert_eq!(info.point_present(0, 2047), Some(true));
+            assert_eq!(info.point_present(1, 5), Some(true));
+            assert_eq!(info.point_present(1, 1025), Some(true));
+
+            let mut status = unsafe {
+                let b = Box::<Status>::new_zeroed();
+                let mut b = b.assume_init();
+                b.version = NvVersion::with_version(Status::MAGIC);
+                b
+            };
+            info.seed_status_header(&mut status);
+            assert_eq!(
+                get_abs(&status.rest, clk_vfp_status::MASK1 + 4 * 32),
+                0x8000_0001
+            );
+            assert_eq!(
+                get_abs(&status.rest, clk_vfp_status::MASK1 + 4 * 63),
+                0x8000_0000
+            );
+            assert_eq!(get_abs(&status.rest, clk_vfp_status::MASK2), 1 << 5);
+            assert_eq!(
+                get_abs(&status.rest, clk_vfp_status::MASK2 + 4 * 32),
+                1 << 1
+            );
+
+            let mut control = unsafe {
+                let b = Box::<Control>::new_zeroed();
+                let mut b = b.assume_init();
+                b.version = NvVersion::with_version(clk_vfp_control::MAGIC);
+                b
+            };
+            control.seed_masks_from_info(&info);
+            assert_eq!(
+                get_abs(&control.rest, clk_vfp_control::MASK1 + 4 * 32),
+                0x8000_0001
+            );
+            assert_eq!(
+                get_abs(&control.rest, clk_vfp_control::MASK1 + 4 * 63),
+                0x8000_0000
+            );
+            assert_eq!(get_abs(&control.rest, clk_vfp_control::MASK2), 1 << 5);
+            assert_eq!(
+                get_abs(&control.rest, clk_vfp_control::MASK2 + 4 * 32),
+                1 << 1
+            );
         }
     }
 }
@@ -7025,7 +7204,43 @@ mod perf_clocks_stamp_tests {
 
 #[cfg(test)]
 mod pstate_limit_status_tests {
-    use super::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1;
+    use super::undocumented::{
+        NV_GPU_CLIENT_PSTATE_LIMIT_STATUS, NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1,
+        NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP,
+    };
+    use crate::nvapi::{NvVersion, StructVersion};
+
+    #[test]
+    fn default_stamp_is_raw_0x10088() {
+        assert_eq!(NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP, 0x10088);
+        assert_eq!(
+            NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1::default().version.data,
+            0x10088
+        );
+        assert_eq!(
+            NV_GPU_CLIENT_PSTATE_LIMIT_STATUS::default().version.data,
+            0x10088
+        );
+        assert_eq!(
+            <NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 as StructVersion<1>>::NVAPI_VERSION,
+            NvVersion::with_version(0x10088)
+        );
+        assert_eq!(
+            <NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 as StructVersion>::NVAPI_VERSION.data,
+            0x10088
+        );
+        assert_eq!(
+            <NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 as StructVersion<1>>::versioned()
+                .version
+                .data,
+            0x10088
+        );
+        // The size-derived formula would emit 0x100A4, which 580 rejects.
+        assert_eq!(
+            NvVersion::with_struct::<NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1>(1).data,
+            0x100A4
+        );
+    }
 
     fn status(entries: &[(u8, u8)]) -> NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 {
         let mut st: NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1 = unsafe { core::mem::zeroed() };

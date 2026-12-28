@@ -635,7 +635,10 @@ pub struct VfeEquControl {
 pub struct VfeVarInfoEntry {
     pub index: u32,
     pub entry_type: i32,
-    /// raw payload dwords from entry start (first 8)
+    /// Raw payload prefix dwords (first 8 from the 580-populated payload
+    /// window: large tier record+0x234, small tier entry+0x24). The entry
+    /// type is carried separately in `entry_type` (record+296 / entry+0);
+    /// per-type field semantics are not claimed here.
     pub dwords: Vec<u32>,
 }
 
@@ -1718,6 +1721,21 @@ impl<T: Default + PartialEq> VfpEntry<T> {
             true => None,
         }
     }
+}
+
+/// Maximum plausible voltage (µV) for a public-VFP point plane. Linux 580
+/// Hopper public VFP placeholder memory slots 127/128 report
+/// `voltage_uV = 0x00B400C3` (~11.8 V); such records stay raw in the curve /
+/// table for inspection but must not drive derived `vfp_limits` ranges.
+pub(crate) const PUBLIC_VFP_MAX_PLAUSIBLE_VOLTAGE_UV: u32 = 2_000_000;
+
+/// True when any populated plane of a public VFP entry carries an
+/// implausible/placeholder voltage (> 2 V). Only range derivation consults
+/// this; the raw point records themselves are never dropped or edited.
+pub(crate) fn vfp_entry_voltage_malformed<K>(e: &VfpEntry<K>) -> bool {
+    [&e.current, &e.default, &e.overclocked]
+        .into_iter()
+        .any(|p| p.voltage.0 > PUBLIC_VFP_MAX_PLAUSIBLE_VOLTAGE_UV)
 }
 
 impl<T: Default> From<VfPoint<T>> for VfpEntry<T> {

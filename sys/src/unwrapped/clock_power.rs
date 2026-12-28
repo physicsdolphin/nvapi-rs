@@ -777,10 +777,13 @@ nvstruct! {
 nvversion! { @=NV_GPU_THERMAL_HWFS_INFO NV_GPU_THERMAL_HWFS_INFO_V1(1) = 0x34 }
 
 /// `NvAPI_GPU_ThermalPmumonThermChannelsGetSamples` V1 stamp (0x135B8,
-/// size 0x35B8 = 13,752 B).
+/// size 0x35B8 = 13,752 B). Linux 580 handler `0x21e20` accepts ONLY this
+/// exact stamp and rejects V3 `0x32338` with `-9`; 621.40 accepts V1 via its
+/// conversion path. The unversioned alias and `Default` are pinned here.
 pub const NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V1_STAMP: u32 = 0x0001_35B8;
 /// `NvAPI_GPU_ThermalPmumonThermChannelsGetSamples` V3 stamp 0x32338
 /// (version 3 | truncated low-16 of the 0x12338-byte element layout).
+/// Accepted by 621.40; Linux 580 handler `0x21e20` rejects it with `-9`.
 pub const NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3_STAMP: u32 = 0x0003_2338;
 
 nvstruct! {
@@ -813,8 +816,17 @@ nvstruct! {
     }
 }
 
-nvversion! { NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V1(1) = 0x35B8 }
-nvversion! { @=NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3(3) = 0x12338 }
+nvversion! { @=NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V1(1) = 0x35B8 }
+nvversion! { NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3(3) = 0x12338 }
+
+impl Default for NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3 {
+    fn default() -> Self {
+        let mut value = Self::zeroed();
+        value.version =
+            NvVersion::with_version(NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3_STAMP);
+        value
+    }
+}
 
 /// `NvAPI_GPU_ThermalPolicyGetStatus` explicit stamps: V1 0x102D8 (728 B),
 /// V2 0x202D8 (728 B), V3 0x36C90 (27,792 B).
@@ -1549,9 +1561,12 @@ nvapi! {
     /// `0x32338` (version 3 with truncated low-16 for the 0x12338-byte
     /// canonical element layout), else `-9`. The V1 path maps caller header
     /// bytes into a 0x12338-byte V3 buffer; V3 `+0x10` is the sample count
-    /// clamped to 50. Typed tiers are
+    /// clamped to 50. Linux 580 handler `0x21e20` accepts ONLY exact V1
+    /// `0x135b8` and rejects V3 `0x32338` with `-9` (621.40 accepts V1 via
+    /// its conversion path). Typed tiers are
     /// `NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V1` / `_V3`, with
-    /// [`NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES`] defaulting to V3.
+    /// [`NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES`] defaulting to V1 so
+    /// the same call works on both documented drivers.
     ///
     /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
     /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
@@ -2250,6 +2265,12 @@ mod tests {
         );
         assert_default_stamp!(
             NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES,
+            NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V1_STAMP
+        );
+        assert_eq!(
+            NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3::default()
+                .version
+                .data,
             NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES_V3_STAMP
         );
 
@@ -2378,7 +2399,7 @@ mod tests {
             NV_GPU_THERMAL_PMUMON_THERM_CHANNELS_SAMPLES::default()
                 .version
                 .data,
-            0x32338
+            0x135B8
         );
         assert_eq!(
             NV_GPU_THERMAL_POLICY_STATUS::default().version.data,

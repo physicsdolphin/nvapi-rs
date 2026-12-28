@@ -1082,6 +1082,15 @@ pub mod undocumented {
             NV_GPU_RAM_GDDR5 / GDDR5 = 8,
             NV_GPU_RAM_LPDDR2 / LPDDR2 = 9,
             NV_GPU_RAM_GDDR5X / GDDR5X = 10,
+            /// HBM1. Linux 580 `GetRamType` handler 0xD670 maps RM FB_INFO
+            /// RAM_TYPE code 0xE to NVAPI 11; core RM naming `0xE => "HBM1"`.
+            NV_GPU_RAM_HBM1 / HBM1 = 11,
+            /// HBM2. Linux 580 handler 0xD670 maps RM FB_INFO code 0xF to
+            /// NVAPI 12; core RM naming `0xF => "HBM2"`.
+            NV_GPU_RAM_HBM2 / HBM2 = 12,
+            /// SDDR4. Linux 580 handler 0xD670 maps RM FB_INFO code 0xC to
+            /// NVAPI 13; core RM naming `0xC => "SDDR4"`.
+            NV_GPU_RAM_SDDR4 / SDDR4 = 13,
             /// GDDR6. Live-confirmed on desktop TU106 (RTX 2070, 610.47
             /// Windows): GetRamType rc=0 raw=14 — the NVAPI encoding slots
             /// GDDR6 right below GDDR6X=15 (distinct from the RM
@@ -2124,6 +2133,24 @@ mod promoted_gpu_wire_tests {
             <NV_GPU_VBIOS_IMAGE as StructVersion>::NVAPI_VERSION.data,
             NV_GPU_VBIOS_IMAGE_V2_STAMP
         );
+    }
+
+    #[test]
+    fn ram_type_hbm_variants_match_580_shim_mapping() {
+        use super::undocumented::RamType;
+        // 580 GetRamType handler 0xD670 maps RM codes:
+        //   0xE -> 11 (HBM1), 0xF -> 12 (HBM2), 0xC -> 13 (SDDR4).
+        assert_eq!(RamType::HBM1.repr(), 11);
+        assert_eq!(RamType::HBM2.repr(), 12);
+        assert_eq!(RamType::SDDR4.repr(), 13);
+        // Existing encodings remain unchanged.
+        assert_eq!(RamType::GDDR5X.repr(), 10);
+        assert_eq!(RamType::GDDR6.repr(), 14);
+        assert_eq!(RamType::GDDR6X.repr(), 15);
+        assert_eq!(RamType::GDDR7.repr(), 16);
+        assert_eq!(RamType::try_from(11).unwrap(), RamType::HBM1);
+        assert_eq!(RamType::try_from(12).unwrap(), RamType::HBM2);
+        assert_eq!(RamType::try_from(13).unwrap(), RamType::SDDR4);
     }
 
     #[test]

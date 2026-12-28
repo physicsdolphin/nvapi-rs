@@ -132,8 +132,11 @@ impl VoltRailEntry {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RailDescriptorLayout {
-    /// V1 0x10ACC (2764 B): dense 84-B stride; type/class @+0x4c,
-    /// uvA @+0x54, uvB @+0x70 (values spill past the 84-B slot).
+    /// V1 0x10ACC (2764 B): 84-B slot stride indexed by rail BIT (the
+    /// historical variant name is retained for API/serde compatibility; 580
+    /// V1 converter 0x14650 indexes slots as `84 * bit`, not dense count);
+    /// type/class @+0x4c, uvA @+0x54, uvB @+0x70 (values spill past the
+    /// 84-B slot).
     V1Dense84,
     /// V2 0x2184C (6220 B): 192-B stride indexed by rail bit
     /// (type@+76, class@+80, uvA@+88, uvB@+124).
@@ -144,14 +147,15 @@ pub enum RailDescriptorLayout {
 }
 
 /// Raw rail descriptor from GetInfo. Decoded dwords: 19 = type, 20 = rail
-/// class, 22/31 = the two µV readings (V2/V3; V1 uses the dense 84-B layout
-/// and the accessors map its 76/84/112 byte offsets).
+/// class, 22/31 = the two µV readings (V2/V3; V1 uses the 84-B bit-indexed
+/// layout and the accessors map its 76/84/112 byte offsets).
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RailDescriptor {
     pub rail_bit: u32,
     /// Raw little-endian u32 words for this descriptor (48 for V2, 51 for V3,
-    /// 29 for the V1 dense form so the spilled uv values are included).
+    /// 29 for the V1 84-B bit-indexed form so the spilled uv values are
+    /// included).
     pub raw_u32: Vec<u32>,
     /// Layout that produced this descriptor.
     pub layout: RailDescriptorLayout,
@@ -164,7 +168,7 @@ impl RailDescriptor {
         self.raw_u32.get(19).copied().unwrap_or(0)
     }
 
-    /// rail class 1..8 (V2/V3 dword 20 +80; V1 dense +0x4c carries the
+    /// rail class 1..8 (V2/V3 dword 20 +80; V1 84-B slot +0x4c carries the
     /// class-derived type, so it mirrors entry_type).
     pub fn class(&self) -> u32 {
         match self.layout {
@@ -219,16 +223,16 @@ impl VoltRailsInfoRaw {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Dense index of `bit` among the set bits of rail_mask, or bit itself
-    /// for the bit-indexed V2/V3 layouts.
+    /// Slot base of `bit`: all three layouts are indexed by the actual rail
+    /// MASK BIT (580 V1 converter 0x14650 / GetStatus 0x15ea0 / GetControl
+    /// 0x17590 all address `84 * bit`, never a dense popcount).
     fn base_for(&self, bit: u32) -> Option<usize> {
         if bit >= 32 || self.rail_mask & (1 << bit) == 0 {
             return None;
         }
         match self.layout {
             RailDescriptorLayout::V1Dense84 => {
-                let dense = (self.rail_mask & ((1u32 << bit) - 1)).count_ones() as usize;
-                let base = dense.checked_mul(self.stride())?;
+                let base = (bit as usize).checked_mul(self.stride())?;
                 (base + 116 <= self.buf.len()).then_some(base)
             }
             RailDescriptorLayout::V2Stride192 | RailDescriptorLayout::V3Stride204 => {
@@ -259,21 +263,21 @@ impl VoltRailsInfoRaw {
         }
     }
 
-    /// Seed a dense 84-B control/status object (V1/V2) from the info table.
+    /// Seed a bit-indexed 84-B control/status object (V1/V2) from the info
+    /// table (slot base = `bit * 84`, matching 580 handlers 0x17590 /
+    /// 0x15ea0).
     fn seed_entries(&self, mask_out: &mut u32, rest: &mut [u8]) {
         *mask_out = self.rail_mask;
-        let mut dense = 0usize;
         for bit in 0..32u32 {
             if self.rail_mask & (1 << bit) == 0 {
                 continue;
             }
             let typ = self.rail_type(bit).unwrap_or(0).to_le_bytes();
-            let dst = power::undocumented::ctrl_entry::STRIDE * dense
+            let dst = power::undocumented::ctrl_entry::STRIDE * bit as usize
                 + power::undocumented::ctrl_entry::TYPE;
             if dst + 4 <= 8 + rest.len() {
                 rest[dst - 8..dst - 4].copy_from_slice(&typ);
             }
-            dense += 1;
         }
     }
 }
@@ -2524,7 +2528,9 @@ impl PhysicalGpu {
     /// When ClkDomainsGetInfo reports zero-width ranges, derive a usable
     /// per-domain frequency span from the public VFP curve. This is explicitly
     /// flagged by the caller as `derived_from_vfp` (never presented as the
-    /// driver's own delta range).
+    /// driver's own delta range). Malformed public-VFP placeholder points
+    /// (e.g. Hopper 580 memory slots 127/128 with ~11.8 V voltage) stay raw
+    /// in the curve/table but are excluded from the derived spans.
     fn derive_vfp_ranges_from_curve(&self, domains: &mut [crate::clock::ClockRange]) -> bool {
         let Ok(mask) = self.vfp_mask() else {
             return false;
@@ -2538,14 +2544,24 @@ impl PhysicalGpu {
         let Ok(curve) = self.vfp_curve(&provisional) else {
             return false;
         };
+        Self::derive_vfp_ranges_from_points(&curve.points, domains)
+    }
+
+    fn derive_vfp_ranges_from_points(
+        points: &BTreeMap<ClockDomain, Vec<(usize, crate::clock::VfpEntry<crate::Kilohertz>)>>,
+        domains: &mut [crate::clock::ClockRange],
+    ) -> bool {
         let mut any = false;
         for d in domains {
-            let Some(entries) = curve.points.get(&d.domain) else {
+            let Some(entries) = points.get(&d.domain) else {
                 continue;
             };
             let mut min_khz = u32::MAX;
             let mut max_khz = 0u32;
             for (_, e) in entries {
+                if crate::clock::vfp_entry_voltage_malformed(e) {
+                    continue;
+                }
                 for f in [
                     e.current.frequency.0,
                     e.default.frequency.0,
@@ -2917,13 +2933,14 @@ impl PhysicalGpu {
     /// GV100, live 538.78, 2026-09-01 — probes volta_voltrails_probe.rs /
     /// volta_voltrails_v1_layout.rs) and R391-era drivers reject the V2
     /// stamp ((2<<16)|6220) with IncompatibleStructVersion but IMPLEMENT
-    /// the family via the V1 stamp (0x10ACC): same dense entry layout
-    /// (INFO type @76, 192B/rail; ctrl/status type @72 + six µV payload
-    /// values @76) — only the header differs, V1 carries no rail mask.
+    /// the family via the V1 stamp (0x10ACC): bit-indexed 84-B info/control/
+    /// status slots (INFO type @76/class @76; ctrl/status type @72 + six µV
+    /// payload values @76; 580 converter 0x14650 indexes by rail bit) — only
+    /// the header differs, V1 carries no rail mask.
     /// Live V100 STATUS decode: current 868.75 mV, target wall 1068.75,
     /// VBIOS 0, VRM-max 1125, effective = min(target, vrm) 1068.75,
     /// P0-min-hold 618.75 (µV) — exact match with the V2 semantics.
-    /// On V1 the single dense rail is UNMASKED; synthesize bit 0 after
+    /// On V1 the single rail is UNMASKED; synthesize bit 0 after
     /// confirming the entry is actually populated (R391/Fermi accepts V1
     /// too but fills an all-zero table → keep NotSupported there).
     /// Returns (info, legacy_v1).
@@ -2972,7 +2989,7 @@ impl PhysicalGpu {
                     if layout == RailDescriptorLayout::V1Dense84 && rail_mask == 0 {
                         // R391/Fermi accepts V1 but fills an all-zero table —
                         // surface NotSupported like the old fallback did. A
-                        // populated single dense rail gets synthesized bit 0.
+                        // populated single rail gets synthesized bit 0.
                         if buf
                             .get(0x4c..0x50)
                             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -4011,11 +4028,14 @@ impl PhysicalGpu {
         //
         // Topology detection: Ram Bus Width ≥ 2048 bit = HBM (P100/V100
         // 4096, A100/H100 5120, H200 6016 live 580.173.02) vs GDDR
-        // topping out at 512 bit. GetRamType is useless as the signal —
-        // HBM parts report RamType Unknown (no NV_RAM_TYPE HBM value
-        // exists; live P100: "Ram Type: Unknown", "Bus Width: 4096 bit").
-        // A read failure falls back to divisor 1 (unscaled — the
-        // historical behavior, safe on GDDR where 1 is correct anyway).
+        // topping out at 512 bit. GetRamType remains unreliable as the
+        // HBM signal: the Linux 580 shim (handler 0xD670) maps RM HBM1/HBM2
+        // (0xE/0xF) to NVAPI 11/12 and SDDR4 (0xC) to 13, but RM HBM3
+        // (0x14) falls through its switch to default 0 (Unknown); live
+        // P100/P200 still report "Ram Type: Unknown", "Bus Width: 4096
+        // bit"/6016 bit. Keep bus-width as the HBM signal. A read failure
+        // falls back to divisor 1 (unscaled — the historical behavior, safe
+        // on GDDR where 1 is correct anyway).
         let mem_scale_divisor = self.mem_scale_divisor(domain_bit, m.freq_khz > 0);
         Ok(crate::clock::ClockDomainFreqDirect {
             domain: crate::clock::ClockDomainId::try_from(domain_bit as i32)
@@ -6118,9 +6138,10 @@ impl PhysicalGpu {
 
     /// V/F curve points from the private ClockClient V/F-POINTS read path
     /// (GetInfo 0x8895B510 → GetStatus 0x7FEE9032, RM 0x20809021/0x20809022
-    /// — the article's 127-point XBAR V/F table family). GetStatus's +4..+132
-    /// header is seeded from GetInfo's mask output (mandatory — zero seed
-    /// returns no records, garbage returns -1). GetStatus degrades by stamp
+    /// — the article's 127-point XBAR V/F table family). GetStatus's full
+    /// 256-byte per-bank masks (+4 / +0xF4304) are seeded from GetInfo's mask
+    /// output (mandatory — zero seed returns no records, garbage returns -1).
+    /// GetStatus degrades by stamp
     /// whitelist — modern 0x1E8604 (R582+) → R535-canonical 0x49484 (full
     /// 292B records) → gen-1 legacy 0x14C18 (lossy: the driver's compaction
     /// drops curve-typed fields; warned on decode). Units live-calibrated
@@ -8833,11 +8854,12 @@ impl PhysicalGpu {
             Ok(()) => {
                 // Decode ONLY through a validated layout: GB10's V4 table is
                 // the indexed record array (slot=mask bit, records at
-                // slot+0x250 stride 0xDC, min+0x24/max+0x4C); reference
-                // drivers keep the compact-slot table. `checked` rejects
-                // implausible rows (min<10 MHz, max==0, max<min) instead of
-                // emitting garbage. On failure fall back to public
-                // GetPstates20 ranges, then unsupported.
+                // slot+0x250 stride 0xDC, min+0x24/max+0x4C); reference 580
+                // drivers keep the 0x22C8/0x22F0 frequency table indexed by
+                // the actual mask bit. `checked` rejects implausible rows
+                // (min<10 MHz, max==0, max<min) instead of emitting garbage.
+                // On failure fall back to public GetPstates20 ranges, then
+                // unsupported.
                 if let Some(rows) = info.pstate_entries_domain_checked(domain) {
                     if let Some(levels) = Self::pstate_levels_from_rows(rows) {
                         return Ok(Some(levels));
@@ -9090,16 +9112,19 @@ impl PhysicalGpu {
     pub fn pstate_lock_status_detailed(&self) -> crate::NvapiResult<Option<PStateLockStatusInfo>> {
         trace!("gpu.pstate_lock_status_detailed()");
         // 164-byte struct — stack-backed aligned buffer. The driver's
-        // version magic 0x10088 reports size 136 (v1); write it raw since
-        // it doesn't match the 164-byte buffer the ref tool allocates.
-        // `AlignedBuffer` guarantees the cast below satisfies the struct's
-        // alignment (Vec<u8> only guarantees alignment 1).
+        // version magic 0x10088 reports size 136 (v1); write the raw literal
+        // (not the size-derived 0x100A4) since 580 handler 0x18ac0 requires
+        // the exact stamp 0x10088. `AlignedBuffer` guarantees the cast below
+        // satisfies the struct's alignment (Vec<u8> only guarantees
+        // alignment 1).
         const PSTATE_LIMIT_STATUS_SIZE: usize =
             std::mem::size_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>();
         let mut storage =
             AlignedBuffer::<PSTATE_LIMIT_STATUS_SIZE>([0u8; PSTATE_LIMIT_STATUS_SIZE]);
         let buf = &mut storage.0;
-        buf[..4].copy_from_slice(&0x10088u32.to_ne_bytes());
+        buf[..4].copy_from_slice(
+            &clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1_STAMP.to_ne_bytes(),
+        );
         // Issue the FFI first and only then build the shared-borrow view:
         // taking `&T` over `buf` before the call and then handing the same
         // buffer's raw pointer to the driver would be an aliasing violation
@@ -15754,6 +15779,15 @@ fn parse_vfe_var_control(stamp: u32, buf: &[u8]) -> crate::Result<crate::clock::
 /// tier and the large 3118440 tier carry a 32-byte (256-bit) selection mask
 /// at +4; the old small-tier decoder read only 4 bytes and silently dropped
 /// every mask bit >= 32. The echoed stamp at +0 must match `stamp`.
+///
+/// Payload windows are driver-verified on Linux 580 handler `0x5e670`:
+/// - large 3118440 tier: type dword at record+296 (`LARGE_TYPE`), populated
+///   payload fields starting at record+0x234 (`LARGE_PAYLOAD`); the old
+///   payload@296+4k read only saw [type, 0, ...] because 0x12C..0x143 is
+///   never written.
+/// - small 70344 tier: type at entry+0 (`TYPE`), populated payload slots
+///   from entry+0x24 (`PAYLOAD`) per converter `0x5b0d0`; entry+4..35 is
+///   zero.
 fn parse_vfe_var_info(stamp: u32, buf: &[u8]) -> crate::Result<crate::clock::VfeVarInfo> {
     use clock::undocumented::vfe_var_info as layout;
     if buf.len() < 4 {
@@ -15787,16 +15821,16 @@ fn parse_vfe_var_info(stamp: u32, buf: &[u8]) -> crate::Result<crate::clock::Vfe
             (
                 layout::LARGE_ENTRIES + layout::LARGE_STRIDE * bit as usize,
                 layout::LARGE_TYPE,
-                layout::LARGE_TYPE,
+                layout::LARGE_PAYLOAD,
             )
         } else {
             (
                 layout::ENTRIES + layout::STRIDE * bit as usize,
                 layout::TYPE,
-                layout::TYPE,
+                layout::PAYLOAD,
             )
         };
-        if base + payload_off + 4 > buf.len() {
+        if base + type_off + 4 > buf.len() {
             continue;
         }
         let ty = read_u32(buf, base + type_off) as i32;
@@ -18751,35 +18785,42 @@ mod remediation_group2_tests {
         assert_eq!(raw1[22], 800_000);
         assert_eq!(raw1[31], 800_000);
 
-        // V1: dense 84-B stride; type/class +0x4c, uvA +0x54, uvB +0x70.
+        // V1: bit-indexed 84-B stride; type/class +0x4c, uvA +0x54, uvB +0x70.
         let mut v1 = vec![0u8; 2764];
         put(&mut v1, 0, 0x10ACC);
-        put(&mut v1, 4, 3);
+        put(&mut v1, 4, 0x5);
+        // Sparse mask 0x5 (bits 0 and 2): slot 2 is at byte 168, not the
+        // old dense slot 1 (byte 84). Put decoys at the dense slot 1 fields
+        // (type at 84+0x4c, uvA at 84+0x54) to prove they are not read.
         put(&mut v1, 0x4c, 1);
         put(&mut v1, 0x54, 815_000);
         put(&mut v1, 0x70, 815_000);
-        put(&mut v1, 0xa0, 3);
-        put(&mut v1, 0xa8, 800_000);
-        put(&mut v1, 0xc4, 800_000);
+        put(&mut v1, 84 + 0x4c, 9);
+        put(&mut v1, 84 + 0x54, 0xDEAD);
+        let slot2 = 2 * 84;
+        put(&mut v1, slot2 + 0x4c, 3);
+        put(&mut v1, slot2 + 0x54, 800_000);
+        put(&mut v1, slot2 + 0x70, 801_000);
         let info = VoltRailsInfoRaw {
             layout: RailDescriptorLayout::V1Dense84,
             buf: v1,
-            rail_mask: 3,
+            rail_mask: 0x5,
         };
         assert_eq!(info.base_for(0), Some(0));
-        assert_eq!(info.base_for(1), Some(84));
+        assert_eq!(info.base_for(1), None); // bit 1 absent from mask
+        assert_eq!(info.base_for(2), Some(168));
         assert_eq!(info.rail_type(0), Some(1));
-        assert_eq!(info.rail_type(1), Some(3));
+        assert_eq!(info.rail_type(2), Some(3));
         let raw0 = info.rail_entry_raw(0).unwrap();
-        let raw1 = info.rail_entry_raw(1).unwrap();
+        let raw2 = info.rail_entry_raw(2).unwrap();
         let d0 = RailDescriptor {
             rail_bit: 0,
             raw_u32: raw0,
             layout: RailDescriptorLayout::V1Dense84,
         };
-        let d1 = RailDescriptor {
-            rail_bit: 1,
-            raw_u32: raw1,
+        let d2 = RailDescriptor {
+            rail_bit: 2,
+            raw_u32: raw2,
             layout: RailDescriptorLayout::V1Dense84,
         };
         assert_eq!(
@@ -18787,8 +18828,35 @@ mod remediation_group2_tests {
             (1, 1, 815_000, 815_000)
         );
         assert_eq!(
+            (d2.entry_type(), d2.class(), d2.uv_a(), d2.uv_b()),
+            (3, 3, 800_000, 801_000)
+        );
+
+        // Sparse mask 0x2 (bit 1 only): slot 1 is at byte 84, NOT dense slot 0.
+        let mut v1b = vec![0u8; 2764];
+        put(&mut v1b, 0, 0x10ACC);
+        put(&mut v1b, 4, 2);
+        let slot1 = 84;
+        put(&mut v1b, slot1 + 0x4c, 2);
+        put(&mut v1b, slot1 + 0x54, 700_000);
+        put(&mut v1b, slot1 + 0x70, 705_000);
+        let info = VoltRailsInfoRaw {
+            layout: RailDescriptorLayout::V1Dense84,
+            buf: v1b,
+            rail_mask: 0x2,
+        };
+        assert_eq!(info.base_for(0), None);
+        assert_eq!(info.base_for(1), Some(84));
+        assert_eq!(info.rail_type(1), Some(2));
+        let raw1 = info.rail_entry_raw(1).unwrap();
+        let d1 = RailDescriptor {
+            rail_bit: 1,
+            raw_u32: raw1,
+            layout: RailDescriptorLayout::V1Dense84,
+        };
+        assert_eq!(
             (d1.entry_type(), d1.class(), d1.uv_a(), d1.uv_b()),
-            (3, 3, 800_000, 800_000)
+            (2, 2, 700_000, 705_000)
         );
     }
 }
@@ -18874,6 +18942,168 @@ mod fixer_regression_tests {
         let indices: Vec<u32> = parsed.entries.iter().map(|e| e.index).collect();
         assert_eq!(indices, bits);
         assert!(parsed.mask_bits.iter().any(|&b| b >= 32));
+    }
+
+    #[test]
+    fn vfe_var_info_small_tier_reads_payload_at_580_entry_0x24() {
+        use clock::undocumented::vfe_var_info as layout;
+        let mut buf = vec![0u8; layout::SIZE];
+        write_u32(&mut buf, 0, layout::MAGIC);
+        let bit = 3u32;
+        write_u32(&mut buf, layout::MASK, 1u32 << bit);
+        let base = layout::ENTRIES + layout::STRIDE * bit as usize;
+        write_u32(&mut buf, base + layout::TYPE, 13);
+        // Decoy at entry+4 (the old wrong payload window).
+        write_u32(&mut buf, base + 4, 0xDEAD_BEEF);
+        let payload = [11u32, 22, 33, 44, 55, 66, 77, 88];
+        for (k, &v) in payload.iter().enumerate() {
+            write_u32(&mut buf, base + layout::PAYLOAD + 4 * k, v);
+        }
+        let parsed = parse_vfe_var_info(layout::MAGIC, &buf).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.index, bit);
+        assert_eq!(entry.entry_type, 13);
+        assert_eq!(entry.dwords, payload);
+    }
+
+    #[test]
+    fn vfe_var_info_large_tier_reads_payload_at_580_record_0x234() {
+        use clock::undocumented::vfe_var_info as layout;
+        let mut buf = vec![0u8; layout::LARGE_SIZE];
+        write_u32(&mut buf, 0, layout::LARGE_MAGIC);
+        let bit = 2u32;
+        write_u32(&mut buf, layout::LARGE_MASK, 1u32 << bit);
+        let base = layout::LARGE_ENTRIES + layout::LARGE_STRIDE * bit as usize;
+        write_u32(&mut buf, base + layout::LARGE_TYPE, 5);
+        // Decoys in the old wrong window (type+4 / type+8).
+        write_u32(&mut buf, base + layout::LARGE_TYPE + 4, 0xDEAD_BEEF);
+        write_u32(&mut buf, base + layout::LARGE_TYPE + 8, 0xBAD0_F00D);
+        let payload = [101u32, 202, 303, 404, 505, 606, 707, 808];
+        for (k, &v) in payload.iter().enumerate() {
+            write_u32(&mut buf, base + layout::LARGE_PAYLOAD + 4 * k, v);
+        }
+        let parsed = parse_vfe_var_info(layout::LARGE_MAGIC, &buf).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.index, bit);
+        assert_eq!(entry.entry_type, 5);
+        assert_eq!(entry.dwords, payload);
+    }
+
+    #[test]
+    fn volt_rails_seed_entries_uses_mask_bit_slots() {
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // V1 84-B info table, sparse mask 0x5 (bits 0 and 2).
+        let mut v1 = vec![0u8; 2764];
+        put(&mut v1, 0, 0x10ACC);
+        put(&mut v1, 4, 0x5);
+        let slot = |bit: usize| bit * 84;
+        put(&mut v1, slot(0) + 0x4c, 1);
+        put(&mut v1, slot(2) + 0x4c, 3);
+        // Dense decoy type at slot 1 must not be used for bit 2.
+        put(&mut v1, slot(1) + 0x4c, 9);
+        let info = VoltRailsInfoRaw {
+            layout: RailDescriptorLayout::V1Dense84,
+            buf: v1,
+            rail_mask: 0x5,
+        };
+        let mut mask_out = 0u32;
+        let mut rest = vec![0u8; 2752];
+        info.seed_entries(&mut mask_out, &mut rest);
+        assert_eq!(mask_out, 0x5);
+        let type_at = |buf: &[u8], bit: usize| -> u32 {
+            let off = slot(bit) + 72 - 8;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(type_at(&rest, 0), 1);
+        assert_eq!(type_at(&rest, 2), 3);
+        assert_eq!(type_at(&rest, 1), 0, "dense slot 1 must stay untouched");
+    }
+
+    #[test]
+    fn h200_malformed_public_vfp_memory_points_stay_raw_but_not_derived() {
+        use crate::clock::{VfPoint, VfPointType, VfpCurve, VfpEntry};
+        use crate::hi::VfpTable;
+        let make_valid = |freq_khz: u32| VfpEntry::<crate::Kilohertz> {
+            point_type: VfPointType::Prog,
+            current: VfPoint {
+                frequency: crate::Kilohertz(freq_khz),
+                voltage: crate::Microvolts(800_000),
+            },
+            default: VfPoint::default(),
+            overclocked: VfPoint::default(),
+        };
+        let bad_volt_uv = 0x00B4_00C3; // H200 public memory placeholder: 11,796,675 µV
+        let make_malformed = || VfpEntry::<crate::Kilohertz> {
+            point_type: VfPointType::Prog,
+            current: VfPoint {
+                frequency: crate::Kilohertz(210_000),
+                voltage: crate::Microvolts(bad_volt_uv),
+            },
+            default: VfPoint::default(),
+            overclocked: VfPoint {
+                frequency: crate::Kilohertz(210_000),
+                voltage: crate::Microvolts(bad_volt_uv),
+            },
+        };
+        let mut points: BTreeMap<ClockDomain, Vec<(usize, VfpEntry<crate::Kilohertz>)>> =
+            BTreeMap::new();
+        let graphics = (0..127u32)
+            .map(|i| (i as usize, make_valid(210_000 + i * 15_000)))
+            .collect();
+        points.insert(ClockDomain::Graphics, graphics);
+        points.insert(
+            ClockDomain::Memory,
+            vec![(127, make_malformed()), (128, make_malformed())],
+        );
+        assert_eq!(points.values().map(Vec::len).sum::<usize>(), 129);
+
+        let mut domains = vec![
+            crate::clock::ClockRange {
+                domain: ClockDomain::Graphics,
+                range: crate::types::Range {
+                    min: Kilohertz2Delta(0),
+                    max: Kilohertz2Delta(0),
+                },
+                vfp_index: crate::types::Range { min: 0, max: 126 },
+            },
+            crate::clock::ClockRange {
+                domain: ClockDomain::Memory,
+                range: crate::types::Range {
+                    min: Kilohertz2Delta(0),
+                    max: Kilohertz2Delta(0),
+                },
+                vfp_index: crate::types::Range { min: 127, max: 128 },
+            },
+        ];
+        let derived = PhysicalGpu::derive_vfp_ranges_from_points(&points, &mut domains);
+        assert!(derived);
+        assert_eq!(domains[0].range.min.0, 210_000 * 2);
+        assert_eq!(domains[0].range.max.0, 2_100_000 * 2);
+        // Memory has only malformed placeholder records → no derived span.
+        assert_eq!(domains[1].range.min.0, 0);
+        assert_eq!(domains[1].range.max.0, 0);
+
+        // Raw points remain present (129 total) and unchanged in VfpTable.
+        let table = VfpTable::from(VfpCurve { points });
+        assert_eq!(table.graphics.len(), 127);
+        assert_eq!(table.memory.len(), 2);
+        assert_eq!(table.graphics.len() + table.memory.len(), 129);
+        for idx in [127usize, 128] {
+            let p = &table.memory[&idx];
+            assert_eq!(p.frequency, crate::Kilohertz(210_000));
+            assert_eq!(p.voltage, crate::Microvolts(bad_volt_uv));
+        }
+
+        // VfpRange marks derived zero-width spans as suspect.
+        let mem_range = crate::hi::VfpRange::from_clock_range(domains[1], true);
+        assert!(mem_range.derived_from_vfp);
+        assert!(mem_range.suspect);
+        let gfx_range = crate::hi::VfpRange::from_clock_range(domains[0], true);
+        assert!(!gfx_range.suspect);
     }
 
     #[test]
