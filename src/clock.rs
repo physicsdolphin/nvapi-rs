@@ -1784,6 +1784,120 @@ impl RawConversion for power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINT_STA
     }
 }
 
+/// Plausible V/F point voltage band in µV. 0 means "not reported" (the
+/// Hopper/580 public VFP status leaves graphics voltage at 0); values above
+/// 2.5 V are decode garbage, not a real rail.
+const PUBLIC_VFP_MAX_VOLTAGE_UV: u32 = 2_500_000;
+const PUBLIC_VFP_MIN_VOLTAGE_UV: u32 = 50_000;
+/// Any real public VFP point frequency in kHz is far below 10 GHz. The
+/// Hopper/580 RM response reports the same frequencies as U16.16 MHz, which
+/// is ~65.5× larger (210 MHz -> 13,762,560), so the table-level check below
+/// rejects the kHz decode and switches to the fixed-point decoder.
+const PUBLIC_VFP_MAX_FREQ_KHZ: u32 = 10_000_000;
+const PUBLIC_VFP_MAX_FREQ_MHZ: u32 = 10_000;
+
+fn public_vfp_voltage_plausible(uv: u32) -> bool {
+    uv == 0 || (PUBLIC_VFP_MIN_VOLTAGE_UV..=PUBLIC_VFP_MAX_VOLTAGE_UV).contains(&uv)
+}
+
+fn public_vfp_q16_freq_plausible(raw: u32) -> bool {
+    raw != 0 && raw & 0xffff == 0 && (1..=PUBLIC_VFP_MAX_FREQ_MHZ).contains(&(raw >> 16))
+}
+
+fn public_vfp_q16_to_khz(raw: u32) -> u32 {
+    // U16.16 MHz -> kHz, rounded to nearest kHz.
+    ((u64::from(raw) * 1000 + 0x8000) / 0x10000) as u32
+}
+
+/// Detect the Linux 580 Hopper (GH100/H200) public VFP GetStatus response:
+/// RM returns point frequencies as U16.16 MHz, while the NVAPI shim treats
+/// the field as u32 kHz in user-visible V3/V1 status entries. The shim's
+/// overclocked-plane scaling (`sub_29B50`, signed 32-bit `* value * pct /
+/// 100`) also overflows for Q16.16 values above ~327.68 MHz when pct=100,
+/// corrupting `point_overclocked.freq_kHz`.
+///
+/// A normal table reports kHz values (e.g. 2_100_000) with arbitrary low
+/// 16 bits. The Hopper signature is every masked nonzero current frequency
+/// being an exact integer-MHz Q16.16 value and the max raw value exceeding
+/// the plausible kHz ceiling. Table-level detection avoids misdecoding an
+/// isolated coincidence on other drivers.
+pub(crate) fn public_vfp_status_q16_mhz(
+    raw: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3,
+    info: &VfpInfo,
+) -> bool {
+    let mut saw = false;
+    let mut max_raw = 0u32;
+    for d in &info.domains.domains {
+        for (_, p) in info.index(d.domain, &raw.entries[..]) {
+            let f = p.point.freq_kHz;
+            if f == 0 {
+                continue;
+            }
+            if !public_vfp_q16_freq_plausible(f) {
+                return false;
+            }
+            saw = true;
+            max_raw = max_raw.max(f);
+        }
+    }
+    saw && max_raw > PUBLIC_VFP_MAX_FREQ_KHZ
+}
+
+/// Convert one Hopper/580 Q16.16-MHz V3 record. Returns `Ok(None)` when the
+/// record is structurally malformed (e.g. H200's memory slots carry
+/// `0x00B400C3` = 11.8 V in the voltage field); callers drop such points
+/// rather than surfacing garbage.
+fn public_vfp_entry_from_q16(
+    p: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINT_STATUS_V3,
+) -> Result<Option<VfpEntry<u32>>, sys::ArgumentRangeError> {
+    if !public_vfp_voltage_plausible(p.point.voltage_uV)
+        || !public_vfp_voltage_plausible(p.point_default.voltage_uV)
+        || !public_vfp_voltage_plausible(p.point_overclocked.voltage_uV)
+    {
+        return Ok(None);
+    }
+    if !public_vfp_q16_freq_plausible(p.point.freq_kHz) {
+        return Ok(None);
+    }
+    let point_type = VfPointType::try_from(p.clock_type as i32)?;
+    let zero = VfPoint {
+        frequency: 0u32,
+        voltage: Microvolts(0),
+    };
+    let current = VfPoint {
+        frequency: public_vfp_q16_to_khz(p.point.freq_kHz),
+        voltage: Microvolts(p.point.voltage_uV),
+    };
+    // The driver's default plane is usually absent (flag byte 0) on 580
+    // Hopper; only decode it when it carries a plausible Q16.16 value.
+    let default = if public_vfp_q16_freq_plausible(p.point_default.freq_kHz) {
+        VfPoint {
+            frequency: public_vfp_q16_to_khz(p.point_default.freq_kHz),
+            voltage: Microvolts(p.point_default.voltage_uV),
+        }
+    } else {
+        zero
+    };
+    // The shim's overclocked-plane scaling overflows signed 32-bit for
+    // Q16.16 values above ~327.68 MHz; keep it only when the raw field is
+    // still a plausible Q16.16 frequency, otherwise leave it empty so
+    // `configured()` falls back to `current`.
+    let overclocked = if public_vfp_q16_freq_plausible(p.point_overclocked.freq_kHz) {
+        VfPoint {
+            frequency: public_vfp_q16_to_khz(p.point_overclocked.freq_kHz),
+            voltage: Microvolts(p.point_overclocked.voltage_uV),
+        }
+    } else {
+        zero
+    };
+    Ok(Some(VfpEntry {
+        point_type,
+        current,
+        default,
+        overclocked,
+    }))
+}
+
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct VfpCurve {
@@ -1795,6 +1909,7 @@ impl VfpCurve {
         raw: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3,
         info: &VfpInfo,
     ) -> crate::Result<Self> {
+        let q16_mhz = public_vfp_status_q16_mhz(raw, info);
         Ok(Self {
             points: info
                 .domains
@@ -1802,8 +1917,22 @@ impl VfpCurve {
                 .iter()
                 .map(|d| {
                     info.index(d.domain, &raw.entries[..])
-                        .map(|(i, p)| p.convert_raw().map(|p| (i, VfpEntry::from_entry(p))))
-                        .collect::<Result<Vec<_>, _>>()
+                        .filter_map(|(i, p)| {
+                            if q16_mhz {
+                                match public_vfp_entry_from_q16(p) {
+                                    Ok(Some(entry)) => Some(Ok((i, VfpEntry::from_entry(entry)))),
+                                    Ok(None) => None,
+                                    Err(err) => Some(Err(crate::Error::from(err))),
+                                }
+                            } else {
+                                Some(
+                                    p.convert_raw()
+                                        .map(|p| (i, VfpEntry::from_entry(p)))
+                                        .map_err(crate::Error::from),
+                                )
+                            }
+                        })
+                        .collect::<Result<Vec<_>, crate::Error>>()
                         .map(|p| (d.domain, p))
                 })
                 .collect::<Result<_, _>>()?,
@@ -2968,5 +3097,125 @@ mod convert_raw_tests {
         let status = raw.convert_raw().unwrap();
         assert_eq!(status.count, 2);
         assert_eq!(status.voltage, Microvolts(1_050_000));
+    }
+}
+
+#[cfg(test)]
+mod vfp_q16_tests {
+    use crate::clock::{ClockDomain, ClockDomainInfo, ClockRange, VfpCurve, VfpMask};
+    use crate::gpu::VfpInfo as GpuVfpInfo;
+    use crate::sys::gpu::power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3;
+    use crate::sys::nvapi::NvVersion;
+    use crate::types::{Kilohertz, Kilohertz2Delta, Microvolts, Range};
+
+    fn test_info(mask: crate::sys::types::ClockMask) -> GpuVfpInfo {
+        GpuVfpInfo {
+            domains: ClockDomainInfo {
+                domains: vec![
+                    ClockRange {
+                        domain: ClockDomain::Graphics,
+                        range: Range {
+                            min: Kilohertz2Delta(0),
+                            max: Kilohertz2Delta(0),
+                        },
+                        vfp_index: Range { min: 0, max: 126 },
+                    },
+                    ClockRange {
+                        domain: ClockDomain::Memory,
+                        range: Range {
+                            min: Kilohertz2Delta(0),
+                            max: Kilohertz2Delta(0),
+                        },
+                        vfp_index: Range { min: 127, max: 128 },
+                    },
+                ],
+            },
+            mask: VfpMask { mask },
+        }
+    }
+
+    #[test]
+    fn hopper_q16_public_vfp_normalizes_freq_and_drops_bad_memory() {
+        let mut raw: NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3 = unsafe { std::mem::zeroed() };
+        raw.version = NvVersion::with_version(0x35b0c);
+        for i in [0usize, 10, 126, 127, 128] {
+            raw.mask.set_bit(i);
+        }
+        // Graphics point 0: 210 MHz as U16.16 MHz, shim overclocked copy intact.
+        raw.entries[0].clock_type = 1;
+        raw.entries[0].point.freq_kHz = 0x00d2_0000;
+        raw.entries[0].point_overclocked.freq_kHz = 0x00d2_0000;
+        // Graphics point 10: 345 MHz; shim's overclocked multiply overflowed.
+        raw.entries[10].clock_type = 1;
+        raw.entries[10].point.freq_kHz = 0x0159_0000;
+        raw.entries[10].point_overclocked.freq_kHz = 0xfec9_a3d8;
+        // Graphics point 126: 2100 MHz; overflowed overclocked copy.
+        raw.entries[126].clock_type = 1;
+        raw.entries[126].point.freq_kHz = 0x0834_0000;
+        raw.entries[126].point_overclocked.freq_kHz = 0x0085_eb85;
+        // Memory slots: H200 returns 210 MHz + 0x00B400C3 (~11.8 V) — malformed.
+        for i in [127usize, 128] {
+            raw.entries[i].clock_type = 1;
+            raw.entries[i].point.freq_kHz = 0x00d2_0000;
+            raw.entries[i].point.voltage_uV = 0x00b4_00c3;
+            raw.entries[i].point_overclocked.freq_kHz = 0x00d2_0000;
+            raw.entries[i].point_overclocked.voltage_uV = 0x00b4_00c3;
+        }
+
+        let info = test_info(raw.mask);
+        let curve = VfpCurve::from_raw_v3(&raw, &info).expect("decode");
+        let gfx = curve
+            .points
+            .get(&ClockDomain::Graphics)
+            .expect("graphics domain");
+        assert_eq!(gfx.len(), 3);
+        let find = |idx: usize| {
+            gfx.iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, e)| *e)
+                .expect("point")
+        };
+        let p0 = find(0);
+        assert_eq!(p0.point_type, crate::clock::VfPointType::Fixed);
+        assert_eq!(p0.current.frequency, Kilohertz(210_000));
+        assert_eq!(p0.current.voltage, Microvolts(0));
+        let p10 = find(10);
+        assert_eq!(p10.current.frequency, Kilohertz(345_000));
+        assert_eq!(p10.configured().frequency, Kilohertz(345_000));
+        assert!(p10.overclocked.is_empty());
+        let p126 = find(126);
+        assert_eq!(p126.current.frequency, Kilohertz(2_100_000));
+        assert_eq!(p126.configured().frequency, Kilohertz(2_100_000));
+        assert!(p126.overclocked.is_empty());
+        // Malformed memory records are dropped rather than exposed.
+        assert_eq!(
+            curve
+                .points
+                .get(&ClockDomain::Memory)
+                .map(Vec::len)
+                .unwrap_or(0),
+            0
+        );
+    }
+
+    #[test]
+    fn normal_khz_public_vfp_is_not_treated_as_q16() {
+        let mut raw: NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3 = unsafe { std::mem::zeroed() };
+        raw.version = NvVersion::with_version(0x35b0c);
+        raw.mask.set_bit(0);
+        raw.entries[0].clock_type = 1;
+        raw.entries[0].point.freq_kHz = 1_980_000;
+        raw.entries[0].point.voltage_uV = 900_000;
+        let info = test_info(raw.mask);
+        assert!(!crate::clock::public_vfp_status_q16_mhz(&raw, &info));
+        let curve = VfpCurve::from_raw_v3(&raw, &info).expect("decode");
+        let p = curve
+            .points
+            .get(&ClockDomain::Graphics)
+            .and_then(|v| v.first())
+            .map(|(_, e)| *e)
+            .expect("point");
+        assert_eq!(p.current.frequency, Kilohertz(1_980_000));
+        assert_eq!(p.current.voltage, Microvolts(900_000));
     }
 }
