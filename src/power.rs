@@ -18,7 +18,8 @@ use crate::sys::gpu::power::undocumented::{
     NV_GPU_POWER_MONITOR_DESCRIPTOR_BASE, NV_GPU_POWER_MONITOR_DESCRIPTOR_COUNT,
     NV_GPU_POWER_MONITOR_DESCRIPTOR_STRIDE, NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
     NV_GPU_POWER_MONITOR_GET_INFO_V3_3240, NV_GPU_POWER_MONITOR_GET_INFO_V4,
-    NV_GPU_POWER_MONITOR_GET_INFO_V5, power_monitor_status_v1_slot_offset,
+    NV_GPU_POWER_MONITOR_GET_INFO_V5, NV_GPU_POWER_MONITOR_STATUS_V1_STAMP,
+    power_monitor_status_v1_slot_offset,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -182,8 +183,9 @@ pub struct PowerMonitorStatusSnapshot {
     /// `0x2FF` on Turing), not a strict echo of the request.
     pub channel_mask: u32,
     /// Full-GPU total in mW (+8), when the stamp carries it. Newer stamps
-    /// report the live total; V1 0x10188 reports a total-like value on some
-    /// hosts (Turing 620.70.10) and 0 on others (GB10).
+    /// report the live total; V1 0x10188 has no header total (its +8 is
+    /// channel 0's 12-byte slot, not a board total), so this is always
+    /// `None` for V1. Raw V1 bytes stay available in [`Self::raw`].
     pub total_mw: Option<u32>,
     /// Raw status buffer (length = requested stamp's size).
     pub raw: Vec<u8>,
@@ -352,6 +354,18 @@ fn le_u32(bytes: &[u8], off: usize) -> u32 {
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
         .unwrap_or(0)
+}
+
+/// Decode the header-level total mW at +8 for non-V1 GetStatus stamps.
+/// V1 0x10188 always yields `None`: +8 is channel 0's slot, not a board
+/// total (see `Gpu::power_monitor_status`). Pure so the V1 exclusion is
+/// unit-testable without a GPU.
+pub(crate) fn power_monitor_status_total_mw(stamp: u32, buf: &[u8]) -> Option<u32> {
+    if stamp == NV_GPU_POWER_MONITOR_STATUS_V1_STAMP {
+        return None;
+    }
+    let total = le_u32(buf, 8);
+    (total != 0 && !power_limit_raw_is_sentinel(total)).then_some(total)
 }
 
 /// Decode the fixed-stride descriptor for `bit` (0..32) when its channel-mask
@@ -2308,5 +2322,33 @@ mod power_monitor_fixed_layout_tests {
         assert_eq!(total.curr_corr_offset_ma, -250);
         let fbvdd = channels.iter().find(|c| c.pwr_rail == 247).unwrap();
         assert_eq!(fbvdd.raw_status.unwrap().pwr_avg, 6_000);
+    }
+
+    #[test]
+    fn v1_status_never_reports_header_total_and_sentinels_are_refused() {
+        let mut status = vec![0u8; 392];
+        put_u32(&mut status, 0x08, 22_000);
+        assert_eq!(
+            power_monitor_status_total_mw(NV_GPU_POWER_MONITOR_STATUS_V1_STAMP, &status),
+            None,
+            "V1 +8 is channel 0's slot, not a full-GPU total"
+        );
+        assert_eq!(
+            power_monitor_status_total_mw(0x418A8, &status),
+            Some(22_000)
+        );
+        put_u32(&mut status, 0x08, 5_001_000);
+        assert_eq!(power_monitor_status_total_mw(0x418A8, &status), None);
+        put_u32(&mut status, 0x08, 0);
+        assert_eq!(power_monitor_status_total_mw(0x418A8, &status), None);
+    }
+
+    #[test]
+    fn power_monitor_from_raw_none_keeps_descriptors_without_live_status() {
+        let info = info_with_channels();
+        let channels = power_monitor_from_raw(&info, None);
+        assert_eq!(channels.len(), 4);
+        assert!(channels.iter().all(|c| c.raw_status.is_none()));
+        assert!(channels.iter().any(|c| c.pwr_rail == 245));
     }
 }

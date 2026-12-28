@@ -36,6 +36,7 @@ fn box_zeroed<T>() -> Box<T> {
 
 #[test]
 #[ignore = "live GPU read-only recon"]
+#[allow(deprecated)] // seed B below intentionally pins the legacy all-ones seed layout
 fn blackwell_recon() {
     let idx: usize = std::env::var("NVOC_GPU_IDX")
         .ok()

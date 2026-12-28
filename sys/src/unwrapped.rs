@@ -306,7 +306,7 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         // it takes no versioned struct, so it has no accepted stamp. The
         // "0x50188 / 0x2080A036" pair belongs to
         // Unknown_2AD3DBAB_PowerMonitorGetStatusV45, not this API.
-        accepted_stamps: "undecoded (no versioned struct; RM 0x26, 12 B internal)",
+        accepted_stamps: "none (no versioned struct; RM 0x26, 12 B internal)",
         rm_cmd: "0x26",
         kind: UnwrappedKind::RawWrapper,
     },
@@ -4230,14 +4230,19 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         rm_cmd: "undecoded",
         kind: UnwrappedKind::RawWrapper,
     },
+    // Historical name only: this is NOT a V4/V5 sibling of 0xF40238EF.
+    // Local Linux 620.70.10 handler 0x83750 accepts ONLY stamp 0x50188
+    // (0x40188 rejected -9) and forwards RM control 0x2080A036. The
+    // 0x75fb0 handler_va above is the 621.40-era shim location; keep both
+    // locations documented rather than conflating them.
     UnwrappedApi {
         name: "Unknown_2AD3DBAB_PowerMonitorGetStatusV45",
         id: 0x2ad3dbab,
         api: crate::nvid::Api::Unknown_2AD3DBAB_PowerMonitorGetStatusV45,
         family: "Unknown",
         handler_va: 0x75fb0,
-        accepted_stamps: "undecoded",
-        rm_cmd: "undecoded",
+        accepted_stamps: "620.70.10 local @0x83750: 0x50188 only (0x40188 rejected -9)",
+        rm_cmd: "0x2080A036",
         kind: UnwrappedKind::QueryInterfaceOnly,
     },
     UnwrappedApi {

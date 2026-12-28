@@ -476,7 +476,16 @@ fn e5_top_rels() {
     }
 
     let mut ctrl = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
-    ctrl.seed_mask();
+    // Seed from GetInfo's populated relation mask when available — the
+    // all-ones seed is RM-rejected on subset masks (`seed_mask` deprecated).
+    if st == 0 {
+        ctrl.seed_mask_bytes(&info.relation_mask_bytes());
+    } else {
+        // GetInfo failed: preserve the legacy all-ones probe geometry so
+        // this diagnostic still exercises the old path explicitly.
+        #[allow(deprecated)]
+        ctrl.seed_mask();
+    }
     ctrl.version = NvVersion::with_version(clk_top_rels_control::MAGIC);
     let st = unsafe {
         NvAPI_GPU_ClockClkPropTopRelsGetControl(*gpu.handle(), ptr::from_mut(&mut ctrl).cast())

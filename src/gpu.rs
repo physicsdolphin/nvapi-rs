@@ -1871,13 +1871,14 @@ impl PhysicalGpu {
         })
     }
 
-    /// Probe the accepted PowerMonitor GetInfo stamp ladder and return a
+    /// Probe the safe PowerMonitor GetInfo stamp ladder and return a
     /// version-independent descriptor view. Stamps used here: V4 0x418A8
     /// (6312 B), V3 0x30CA8 (3240 B), V1 0x10AA8 (2728 B), header-only V1
-    /// 0x10194 (404 B). The driver additionally accepts V5 0x5C428 (50216
-    /// B), but its header layout is unverified (RE notes put channel_mask
-    /// at +0x2C, not +0x10) so this ladder does not send it. Echoes the
-    /// requested stamp as dword0; a mismatch is skipped as incompatible.
+    /// 0x10194 (404 B). The driver also accepts V5 0x5C428 (50216 B), but
+    /// its header layout is unverified (RE notes put channel_mask at
+    /// +0x2C, not +0x10), so this ladder deliberately does not send it.
+    /// Echoes the requested stamp as dword0; a mismatch is skipped as
+    /// incompatible.
     fn power_monitor_info(&self) -> crate::NvapiResult<crate::power::PowerMonitorInfo> {
         macro_rules! try_info {
             ($ty:ty, $ver:expr) => {{
@@ -1921,15 +1922,16 @@ impl PhysicalGpu {
             ))
     }
 
-    /// Newer PowerMonitor GetStatus stamp ladder returning the header-level
+    /// PowerMonitor GetStatus stamp ladder returning the header-level
     /// snapshot (echoed stamp, channel mask, and the full-GPU total mW at
-    /// +8). Accepted stamps: 0x52370 (9072 B), 0x124D8 (9432 B), 0x10F20
-    /// (3872 B), 0x1059C (1436 B), V1 0x10188 (392 B). The driver requires
-    /// the requested mask to be a subset of GetInfo's channel_mask (0x7f78
-    /// on GB10; anything else -> RM 0x2080A613 status 0x3B). On GB10 the
-    /// full mask returns 18623/18754 mW on the newer stamps (matching
-    /// nvidia-smi) while V1 reports 0 at +8 — per-channel extraction stays
-    /// on the per-bit V1 path in [`Self::power_rails`].
+    /// +8 for non-V1 stamps). Accepted stamps: 0x52370 (9072 B), 0x124D8
+    /// (9432 B), 0x10F20 (3872 B), 0x1059C (1436 B), V1 0x10188 (392 B).
+    /// The driver requires the requested mask to be a subset of GetInfo's
+    /// channel_mask (0x7f78 on GB10; anything else -> RM 0x2080A613 status
+    /// 0x3B). On GB10 the full mask returns 18623/18754 mW on the newer
+    /// stamps (matching nvidia-smi). V1 has no header total (+8 is channel
+    /// 0's slot), so its `total_mw` is always `None`; per-channel extraction
+    /// stays on the per-bit V1 path in [`Self::power_rails`].
     pub fn power_monitor_status(
         &self,
     ) -> crate::NvapiResult<crate::power::PowerMonitorStatusSnapshot> {
@@ -1986,13 +1988,7 @@ impl PhysicalGpu {
                     // the per-bit fixed-slot path (`power_rails`, declared
                     // total channel); `raw` still carries the V1 bytes for
                     // callers that want to inspect +8 themselves.
-                    let total_mw =
-                        if stamp == power::undocumented::NV_GPU_POWER_MONITOR_STATUS_V1_STAMP {
-                            None
-                        } else {
-                            let total = read_u32(&buf, 8);
-                            (total != 0 && !power_limit_raw_is_sentinel(total)).then_some(total)
-                        };
+                    let total_mw = crate::power::power_monitor_status_total_mw(stamp, &buf);
                     return Ok(crate::power::PowerMonitorStatusSnapshot {
                         stamp,
                         channel_mask: mask,
@@ -2056,11 +2052,11 @@ impl PhysicalGpu {
     /// GPU/driver doesn't expose PowerMonitor.
     pub fn power_rails(&self) -> crate::NvapiResult<crate::power::PowerRails> {
         trace!("gpu.power_rails()");
-        // GetInfo stamp ladder (V4 -> V3 -> V5 -> V1_2728 -> V1_404) for the
-        // descriptor table + channel_mask. The descriptors tell us each
-        // channel's pwr_rail identity — we label each reading by that, NOT by
-        // a hardcoded GetStatus offset (offsets are channel-order-dependent
-        // and differ per GPU).
+        // GetInfo stamp ladder (V4 -> V3 -> V1_2728 -> V1_404; V5 excluded
+        // as unverified layout) for the descriptor table + channel_mask. The
+        // descriptors tell us each channel's pwr_rail identity — we label
+        // each reading by that, NOT by a hardcoded GetStatus offset (offsets
+        // are channel-order-dependent and differ per GPU).
         let info = self.power_monitor_info()?;
 
         // channel_bit -> (pwr_rail, channel_type) from the fixed descriptors.
@@ -9083,14 +9079,16 @@ impl PhysicalGpu {
     /// doesn't expose the private interface.
     pub fn pstate_lock_status_detailed(&self) -> crate::NvapiResult<Option<PStateLockStatusInfo>> {
         trace!("gpu.pstate_lock_status_detailed()");
-        // 164-byte struct — heap-backed. The driver's version magic 0x10088
-        // reports size 136 (v1); write it raw since it doesn't match the
-        // 164-byte buffer the ref tool allocates.
-        let mut buf: Vec<u8> =
-            vec![
-                0u8;
-                std::mem::size_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>()
-            ];
+        // 164-byte struct — stack-backed aligned buffer. The driver's
+        // version magic 0x10088 reports size 136 (v1); write it raw since
+        // it doesn't match the 164-byte buffer the ref tool allocates.
+        // `AlignedBuffer` guarantees the cast below satisfies the struct's
+        // alignment (Vec<u8> only guarantees alignment 1).
+        const PSTATE_LIMIT_STATUS_SIZE: usize =
+            std::mem::size_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>();
+        let mut storage =
+            AlignedBuffer::<PSTATE_LIMIT_STATUS_SIZE>([0u8; PSTATE_LIMIT_STATUS_SIZE]);
+        let buf = &mut storage.0;
         buf[..4].copy_from_slice(&0x10088u32.to_ne_bytes());
         // Issue the FFI first and only then build the shared-borrow view:
         // taking `&T` over `buf` before the call and then handing the same
@@ -9099,13 +9097,17 @@ impl PhysicalGpu {
         let res = unsafe {
             sys::api::NvAPI_GPU_ClientPStateLimitStatus(self.0, buf.as_mut_ptr() as *mut _)
         };
-        // A missing interface means "not exposed on this driver/GPU" (callers
-        // treat None as unsupported); any other failure is a real error the
-        // caller must see rather than a silently empty lock set.
+        // Only NotSupported/NoImplementation mean "interface absent" (callers
+        // treat None as unsupported). Generic Error/IncompatibleStructVersion
+        // are deliberately NOT swallowed here: this private interface has one
+        // fixed stamp/geometry, so those statuses indicate a real driver or
+        // transport fault rather than an expected fallback. All other
+        // failures stay visible instead of becoming a silently empty set.
         if let Err(err) = crate::status_result(sys::Api::NvAPI_GPU_ClientPStateLimitStatus, res) {
-            return match err.status {
-                Status::NotSupported | Status::NoImplementation => Ok(None),
-                _ => Err(err),
+            return if pstate_lock_status_is_unsupported(err.status) {
+                Ok(None)
+            } else {
+                Err(err)
             };
         }
         let status = unsafe {
@@ -16547,6 +16549,15 @@ fn validate_vfe_var_control_raw_block(block: &[u8]) -> crate::Result<(u32, u32)>
     Ok((mask, count))
 }
 
+/// Stack buffer aligned to 16 bytes for FFI writes into otherwise byte-only
+/// structures. 16 exceeds every NVAPI wire struct alignment used here.
+#[repr(C, align(16))]
+struct AlignedBuffer<const N: usize>([u8; N]);
+
+fn pstate_lock_status_is_unsupported(status: Status) -> bool {
+    matches!(status, Status::NotSupported | Status::NoImplementation)
+}
+
 /// Little-endian u32 read at a byte offset (heap-backed NVAPI struct helper).
 #[inline]
 fn read_u32(buf: &[u8], off: usize) -> u32 {
@@ -20780,5 +20791,45 @@ mod promoted_helper_tests {
             sys::gpu::NV_GPU_VBIOS_OEM_INFO_V1::default().version.data,
             0x0001_00C4
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+
+    #[test]
+    fn pstate_lock_status_unsupported_mapping_is_strict() {
+        assert!(pstate_lock_status_is_unsupported(Status::NotSupported));
+        assert!(pstate_lock_status_is_unsupported(Status::NoImplementation));
+        assert!(!pstate_lock_status_is_unsupported(Status::Error));
+        assert!(!pstate_lock_status_is_unsupported(
+            Status::IncompatibleStructVersion
+        ));
+        assert!(!pstate_lock_status_is_unsupported(Status::InvalidArgument));
+        const PSTATE_SIZE: usize =
+            std::mem::size_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>();
+        assert!(
+            std::mem::align_of::<AlignedBuffer<PSTATE_SIZE>>()
+                >= std::mem::align_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>()
+        );
+    }
+
+    #[test]
+    fn vfe_var_control_small_tier_rejects_short_buffers() {
+        use clock::undocumented::vfe_var_control as layout;
+        for len in 0..12usize {
+            let mut buf = vec![0u8; len];
+            if len >= 4 {
+                buf[..4].copy_from_slice(&layout::MAGIC.to_le_bytes());
+            }
+            let err = parse_vfe_var_control(layout::MAGIC, &buf).unwrap_err();
+            let expected = if len < 4 {
+                Status::IncompatibleStructVersion
+            } else {
+                Status::DataNotFound
+            };
+            assert_eq!(err.nvapi_status(), Some(expected), "len={len}");
+        }
     }
 }

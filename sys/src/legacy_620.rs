@@ -219,4 +219,13 @@ mod tests {
             assert!(!entry.note.is_empty());
         }
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "non-legacy API")]
+    fn query_legacy_620_api_rejects_non_legacy_member_in_debug_builds() {
+        let non_legacy = crate::nvid::Api::from_id(0x0150_E828).expect("NvAPI_Initialize");
+        assert!(!LEGACY_620_APIS.iter().any(|e| e.api == non_legacy));
+        let _ = query_legacy_620_api(non_legacy);
+    }
 }

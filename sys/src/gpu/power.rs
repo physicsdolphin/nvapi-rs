@@ -2617,21 +2617,32 @@ pub mod undocumented {
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V3_3240(3) = 3240 }
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V4(4) = 6312 }
 
-    // Additional accepted GetInfo stamps (Linux 620): V5 0x5C428 =
-    // (5<<16)|50216 and header-only V1 0x10194 = (1<<16)|404 (no relmask /
-    // totmask). V5 shares the 0x28-byte header + descriptor region format.
+    // Additional GetInfo stamps (Linux 620): header-only V1 0x10194 =
+    // (1<<16)|404 (no relmask/totmask). V5 0x5C428 = (5<<16)|50216 is
+    // accepted by the driver, but its layout is UNVERIFIED: the RE notes
+    // place channel_mask at +0x2C, not +0x10, so reusing this 0x28-byte
+    // header shape for V5 decoding would misread the mask/descriptor base.
+    // The struct is retained only for size/ABI evidence and is NOT sent by
+    // the production GetInfo ladder (`Gpu::power_monitor_info`).
     powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V5, 50216);
     powermonitor_getinfo_versioned!(NV_GPU_POWER_MONITOR_GET_INFO_V1_404, 404);
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V5(5) = 50216 }
     nvversion! { NV_GPU_POWER_MONITOR_GET_INFO_V1_404(1) = 404 }
 
-    /// Accepted `NvAPI_GPU_PowerMonitorGetInfo` stamps (handler 0x45c10):
-    /// header-only V1 0x10194 (404 B), V1 0x10AA8 (2728 B), V3 0x30CA8
-    /// (3240 B), V4 0x418A8 (6312 B), V5 0x5C428 (50216 B). All share the
-    /// 0x28-byte header + descriptor-region format; 0x10194 has no rel/tot
-    /// masks.
-    pub const NV_GPU_POWER_MONITOR_INFO_ACCEPTED_STAMPS: [u32; 5] =
-        [0x10194, 0x10AA8, 0x30CA8, 0x418A8, 0x5C428];
+    /// Driver-accepted `NvAPI_GPU_PowerMonitorGetInfo` stamp whose assumed
+    /// 0x28-byte header layout is unverified (mask@+0x2C per RE notes).
+    /// Intentionally excluded from the production ladder and from
+    /// [`NV_GPU_POWER_MONITOR_INFO_ACCEPTED_STAMPS`].
+    pub const NV_GPU_POWER_MONITOR_INFO_V5_UNVERIFIED_STAMP: u32 = 0x5C428;
+
+    /// Safe/decodable `NvAPI_GPU_PowerMonitorGetInfo` stamps (handler
+    /// 0x45c10): header-only V1 0x10194 (404 B), V1 0x10AA8 (2728 B), V3
+    /// 0x30CA8 (3240 B), V4 0x418A8 (6312 B). These share the 0x28-byte
+    /// header + descriptor-region format; 0x10194 has no rel/tot masks.
+    /// V5 0x5C428 is deliberately excluded — see its unverified-layout
+    /// constant above.
+    pub const NV_GPU_POWER_MONITOR_INFO_ACCEPTED_STAMPS: [u32; 4] =
+        [0x10194, 0x10AA8, 0x30CA8, 0x418A8];
 
     /// Accepted `NvAPI_GPU_PowerMonitorGetStatus` stamps (handler 0x46dc0):
     /// V1 0x10188 (392 B), 0x1059C (1436 B), 0x10F20 (3872 B), 0x124D8
