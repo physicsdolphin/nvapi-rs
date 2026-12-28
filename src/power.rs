@@ -397,17 +397,29 @@ pub fn power_monitor_descriptors(info: &PowerMonitorInfo) -> Vec<PowerMonitorDes
 /// The GetInfo descriptor table starts at byte offset 0x28 with fixed
 /// 0x3C-byte records; the old signature scan and +0x44 "channel 0" read were
 /// off by 12 bytes and misattributed bit5's slot.
-pub fn power_monitor_from_raw(info: &PowerMonitorInfo, status_bytes: &[u8]) -> PowerMonitor {
+///
+/// `status_bytes` is `None` when the GetStatus call failed: channels keep
+/// their descriptors but carry no `raw_status`, so callers see "no live
+/// reading" instead of a fabricated all-zero measurement.
+pub fn power_monitor_from_raw(
+    info: &PowerMonitorInfo,
+    status_bytes: Option<&[u8]>,
+) -> PowerMonitor {
+    let status_bytes = status_bytes.unwrap_or(&[]);
     let s = |off: usize| -> u32 { le_u32(status_bytes, off) };
     power_monitor_descriptors(info)
         .into_iter()
         .map(|d| {
-            let raw_status = power_monitor_status_v1_slot_offset(d.bit)
-                .filter(|&off| off + 4 <= status_bytes.len())
-                .map(|off| PowerMonitorStatus {
-                    pwr_avg: s(off),
-                    ..Default::default()
-                });
+            let raw_status = if status_bytes.is_empty() {
+                None
+            } else {
+                power_monitor_status_v1_slot_offset(d.bit)
+                    .filter(|&off| off + 4 <= status_bytes.len())
+                    .map(|off| PowerMonitorStatus {
+                        pwr_avg: s(off),
+                        ..Default::default()
+                    })
+            };
             PowerMonitorChannel {
                 byte_offset: d.byte_offset,
                 pwr_device_mask: d.pwr_device_mask,
@@ -2287,7 +2299,7 @@ mod power_monitor_fixed_layout_tests {
         put_u32(&mut status, 0x20, 6_000);
         put_u32(&mut status, 0x74, 21_000);
         put_u32(&mut status, 0xEC, 5_000);
-        let channels = power_monitor_from_raw(&info, &status);
+        let channels = power_monitor_from_raw(&info, Some(&status));
         assert_eq!(channels.len(), 4);
         let total = channels.iter().find(|c| c.pwr_rail == 245).unwrap();
         assert_eq!(total.byte_offset, 0x28 + 9 * 0x3C);

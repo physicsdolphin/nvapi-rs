@@ -2568,12 +2568,17 @@ pub mod undocumented {
         NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1;
 
     impl NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1 {
-        /// Seed the relation mask before GET_CONTROL. Live handler 0x38db0
-        /// copies the 32-byte 256-bit seed mask from user+4..+0x24, so the
-        /// mask occupies rest[0..32] (buffer-absolute +4..+0x24). The old
-        /// implementation wrote 0xFF at +4, filled +8..+0x28, and also
-        /// overwrote record0's tag at +0x64; this writes the exact 32-byte
-        /// mask region without touching any record.
+        /// Seed the relation mask with all-ones before GET_CONTROL.
+        ///
+        /// DEPRECATED: RM rejects an all-ones seed on masks where the GetInfo
+        /// relation mask is a strict subset (`0x20809083` / status 0x25 →
+        /// NVAPI -1; see [`Self::relation_mask_low32`]). The seed must be a
+        /// subset of GetInfo's mask — use
+        /// [`Self::seed_mask_bytes`](`NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::seed_mask_bytes`)
+        /// with `info.relation_mask_bytes()` (the high-level
+        /// `top_rels_control_with_mask` path already does this). Kept only so
+        /// the offset/geometry tests can pin the mask region layout.
+        #[deprecated = "all-ones seed is RM-rejected; seed the GetInfo mask via seed_mask_bytes"]
         pub fn seed_mask(&mut self) {
             self.rest[0..32].fill(0xFF);
         }
@@ -2683,8 +2688,9 @@ pub mod undocumented {
 
     nvapi! {
         /// Private ClockClkProp TopRels GET_CONTROL (ID 0xCBFF71D0). Seed
-        /// [`NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::seed_mask`]
-        /// first; read the GPC→XBAR ratio via
+        /// the GetInfo relation mask first via
+        /// [`NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::seed_mask_bytes`]
+        /// (an all-ones seed is RM-rejected); read the GPC→XBAR ratio via
         /// [`NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL_V1::ratio_raw`].
         pub unsafe fn NvAPI_GPU_ClockClkPropTopRelsGetControl(hPhysicalGPU: NvPhysicalGpuHandle, pRelsControl: *mut NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL) -> NvAPI_Status;
     }
@@ -6665,6 +6671,7 @@ pub mod undocumented {
         /// U16.16 round-trip through resolve/patch on a synthesized control
         /// block (unique 0xE660 fallback resolution path).
         #[test]
+        #[allow(deprecated)] // pins the deprecated all-ones mask-region layout
         fn top_rels_ratio_roundtrip() {
             let mut c = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
             c.seed_mask();
@@ -6681,6 +6688,7 @@ pub mod undocumented {
         }
 
         #[test]
+        #[allow(deprecated)] // pins the deprecated all-ones mask-region layout
         fn top_rels_control_seed_and_record_offsets_match_handler() {
             let mut c = NV_GPU_CLOCK_CLIENT_CLK_PROP_TOP_RELS_CONTROL::zeroed();
             // Seed mask occupies user+4..+0x24 exactly and never touches records.

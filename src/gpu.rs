@@ -1872,9 +1872,11 @@ impl PhysicalGpu {
     }
 
     /// Probe the accepted PowerMonitor GetInfo stamp ladder and return a
-    /// version-independent descriptor view. Accepted stamps (Linux 620):
-    /// V5 0x5C428 (50216 B), V4 0x418A8 (6312 B), V3 0x30CA8 (3240 B),
-    /// V1 0x10AA8 (2728 B), and header-only V1 0x10194 (404 B). Echoes the
+    /// version-independent descriptor view. Stamps used here: V4 0x418A8
+    /// (6312 B), V3 0x30CA8 (3240 B), V1 0x10AA8 (2728 B), header-only V1
+    /// 0x10194 (404 B). The driver additionally accepts V5 0x5C428 (50216
+    /// B), but its header layout is unverified (RE notes put channel_mask
+    /// at +0x2C, not +0x10) so this ladder does not send it. Echoes the
     /// requested stamp as dword0; a mismatch is skipped as incompatible.
     fn power_monitor_info(&self) -> crate::NvapiResult<crate::power::PowerMonitorInfo> {
         macro_rules! try_info {
@@ -1892,10 +1894,13 @@ impl PhysicalGpu {
             }};
         }
         // Newest-first ladder: V4 (6312 B, what modern shipping drivers
-        // accept), V3 (3240 B), V5 (50216 B, newest descriptor family), then
-        // legacy V1 2728/404. V5 must precede V1 so drivers that accept both
-        // use the richer descriptor layout instead of being shadowed by the
-        // older 2728-byte form.
+        // accept), V3 (3240 B), then legacy V1 2728/404. V5 (0x5C428) is
+        // DELIBERATELY absent: the recorded RE evidence says its header
+        // layout differs (channel_mask at +0x2C, not +0x10 — see
+        // sys::nvid 377896 and the gpu_readonly probe note), so decoding a
+        // V5 response with this crate's shared 0x28-header view would
+        // misread the mask and descriptor base. Re-add it only after a live
+        // probe pins the real V5 header offsets.
         try_info!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V4, 4)
             .or_else(|| {
                 try_info!(
@@ -1903,7 +1908,6 @@ impl PhysicalGpu {
                     3
                 )
             })
-            .or_else(|| try_info!(power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V5, 5))
             .or_else(|| {
                 try_info!(
                     power::undocumented::NV_GPU_POWER_MONITOR_GET_INFO_V1_2728,
@@ -1971,11 +1975,24 @@ impl PhysicalGpu {
                         );
                         continue;
                     }
-                    let total = read_u32(&buf, 8);
-                    // V1 +8 carries a valid total-like value on some hosts
-                    // (Turing 620.70.10) and 0 on GB10; keep it whenever nonzero.
+                    // Newer stamps report the full-GPU total (mW) at +8
+                    // under the full mask. V1 0x10188 does NOT: its body is
+                    // the per-channel slot table, so +8 is channel 0's slot
+                    // (8 + 12*bit). On Turing 620.70.10 channel 0 happens to
+                    // be a board-input rail ("InputTotalBoard2") whose
+                    // average looks total-like, but on other hosts it is a
+                    // component rail — reporting it as a full-GPU total
+                    // misattributes a single channel. Board totals come from
+                    // the per-bit fixed-slot path (`power_rails`, declared
+                    // total channel); `raw` still carries the V1 bytes for
+                    // callers that want to inspect +8 themselves.
                     let total_mw =
-                        (total != 0 && !power_limit_raw_is_sentinel(total)).then_some(total);
+                        if stamp == power::undocumented::NV_GPU_POWER_MONITOR_STATUS_V1_STAMP {
+                            None
+                        } else {
+                            let total = read_u32(&buf, 8);
+                            (total != 0 && !power_limit_raw_is_sentinel(total)).then_some(total)
+                        };
                     return Ok(crate::power::PowerMonitorStatusSnapshot {
                         stamp,
                         channel_mask: mask,
@@ -2021,11 +2038,15 @@ impl PhysicalGpu {
         let status = unsafe {
             sys::api::NvAPI_GPU_PowerMonitorGetStatus(self.0, status_buf.as_mut_ptr().cast())
         };
-        // GetStatus is best-effort (may stub on some driver/GPU combos); a
-        // non-Ok status still yields descriptors from GetInfo, just no live
-        // values. Only treat a real Ok as carrying status bytes.
-        let _ = crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetStatus, status);
-        Ok(crate::power::power_monitor_from_raw(&info, &status_buf))
+        // GetStatus is best-effort (may stub on some driver/GPU combos), but
+        // a failed read must not be decoded as "all channels measured 0 mW":
+        // pass None so the parser yields descriptors without live values.
+        let status_ok =
+            crate::status_result(sys::Api::NvAPI_GPU_PowerMonitorGetStatus, status).is_ok();
+        Ok(crate::power::power_monitor_from_raw(
+            &info,
+            status_ok.then_some(status_buf.as_slice()),
+        ))
     }
 
     /// Per-rail power via PowerMonitor GetInfo v4 + GetStatus v1|392 using the
@@ -9071,14 +9092,25 @@ impl PhysicalGpu {
                 std::mem::size_of::<clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS>()
             ];
         buf[..4].copy_from_slice(&0x10088u32.to_ne_bytes());
-        let status: &clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS =
-            unsafe { &*(buf.as_ptr() as *const _) };
+        // Issue the FFI first and only then build the shared-borrow view:
+        // taking `&T` over `buf` before the call and then handing the same
+        // buffer's raw pointer to the driver would be an aliasing violation
+        // (the FFI writes through `&T`).
         let res = unsafe {
             sys::api::NvAPI_GPU_ClientPStateLimitStatus(self.0, buf.as_mut_ptr() as *mut _)
         };
-        if crate::status_result(sys::Api::NvAPI_GPU_ClientPStateLimitStatus, res).is_err() {
-            return Ok(None);
+        // A missing interface means "not exposed on this driver/GPU" (callers
+        // treat None as unsupported); any other failure is a real error the
+        // caller must see rather than a silently empty lock set.
+        if let Err(err) = crate::status_result(sys::Api::NvAPI_GPU_ClientPStateLimitStatus, res) {
+            return match err.status {
+                Status::NotSupported | Status::NoImplementation => Ok(None),
+                _ => Err(err),
+            };
         }
+        let status = unsafe {
+            &*(buf.as_ptr() as *const clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS)
+        };
         use clock::undocumented::NV_GPU_CLIENT_PSTATE_LIMIT_STATUS_V1;
         let entries = status
             .raw_entries()
@@ -12430,8 +12462,8 @@ impl PhysicalGpu {
             Err(e) => return Err(e),
         };
         // Status struct: current speed + fan level + PWM duty per cooler. V2 -> V1.
-        let (_st_stamp, status) = self.fan_cooler_get_status_buf(mask)?;
-        Ok(parse_private_cooler_info(mask, &ctrl, &status))
+        let (st_stamp, status) = self.fan_cooler_get_status_buf(mask)?;
+        Ok(parse_private_cooler_info(mask, &ctrl, &status, st_stamp))
     }
 
     /// Set fan speed by RPM via the private FanCoolerSetControl (NDA
@@ -14640,8 +14672,8 @@ pub struct ClkDomainFieldSlots {
     /// `privateId == 0` variant: freq slot (`Some(1)` for 0x0F, `None` for
     /// legacy records whose freq is at rec+264 outside VALUES[]).
     pub freq_slot_private_id_zero: Option<usize>,
-    /// `privateId == 0` variant: voltage slot (`Some(3)` for 0x0F, `Some(1)`
-    /// for legacy).
+    /// `privateId == 0` variant: voltage slot (`Some(3)` for 0x0F,
+    /// `Some(0)` for legacy — xOCD's `VOLT_SLOT_LEGACY_PID0`).
     pub volt_slot_private_id_zero: Option<usize>,
     /// Always false today — resolving privateId needs the 0x57B5A5DF
     /// routing table, so callers must report the ambiguity explicitly.
@@ -15136,12 +15168,22 @@ fn q16_16_percent(raw: u32) -> u32 {
 /// Parse the private FanCooler control + status buffers into per-cooler
 /// entries. Kept separate from the FFI wrapper so V1/V2 raw fixtures can be
 /// unit-tested without a live driver.
-fn parse_private_cooler_info(mask: u32, ctrl: &[u8], status: &[u8]) -> Vec<PrivateCoolerInfo> {
+fn parse_private_cooler_info(
+    mask: u32,
+    ctrl: &[u8],
+    status: &[u8],
+    status_stamp: u32,
+) -> Vec<PrivateCoolerInfo> {
     use crate::sys::gpu::cooler::undocumented::{
         NV_GPU_FAN_COOLER_ENTRY_STRIDE, NV_GPU_FAN_COOLER_OFF_MAX_RPM,
         NV_GPU_FAN_COOLER_OFF_MIN_RPM, NV_GPU_FAN_COOLER_OFF_ST_CURRENT,
         NV_GPU_FAN_COOLER_OFF_ST_LEVEL, NV_GPU_FAN_COOLER_OFF_ST_PWM, NV_GPU_FAN_COOLER_OFF_TYPE,
+        NV_GPU_FAN_COOLER_STATUS_MAGIC,
     };
+    // dword20 (fan level) / dword24 (PWM duty) geometry is proven for the V2
+    // stamp only; a V1-accepted driver must not get V2 offsets decoded into
+    // its payload.
+    let status_fields_proven = status_stamp == NV_GPU_FAN_COOLER_STATUS_MAGIC;
     let mut out = Vec::new();
     for k in 0..32u32 {
         if mask & (1 << k) == 0 {
@@ -15163,8 +15205,8 @@ fn parse_private_cooler_info(mask: u32, ctrl: &[u8], status: &[u8]) -> Vec<Priva
             min: read_u32(ctrl, base + NV_GPU_FAN_COOLER_OFF_MIN_RPM),
             max: read_u32(ctrl, base + NV_GPU_FAN_COOLER_OFF_MAX_RPM),
             current: read_u32(status, base + NV_GPU_FAN_COOLER_OFF_ST_CURRENT),
-            current_level_percent: q16_16_percent(level),
-            current_pwm_percent: q16_16_percent(pwm),
+            current_level_percent: status_fields_proven.then(|| q16_16_percent(level)),
+            current_pwm_percent: status_fields_proven.then(|| q16_16_percent(pwm)),
         });
     }
     out
@@ -15179,6 +15221,8 @@ fn parse_private_cooler_info(mask: u32, ctrl: &[u8], status: &[u8]) -> Vec<Priva
 /// 20, Q16.16, matches public ClientFanCoolersGetStatus level and NVML
 /// fan.speed); `current_pwm_percent` is the distinct raw PWM duty (status
 /// dword 24, Q16.16) and can legitimately differ from the fan-speed level.
+/// Both are `None` when the accepted GetStatus stamp is the V1 magic (its
+/// payload geometry is unproven — magic/size level only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivateCoolerInfo {
     pub index: u32,
@@ -15193,10 +15237,15 @@ pub struct PrivateCoolerInfo {
     /// Current fan-speed level in percent (status dword 20 Q16.16 × 100 /
     /// 65536, clamped). Cross-checkable against public ClientFanCoolersGetStatus
     /// / NVML fan speed.
-    pub current_level_percent: u32,
+    /// `None` when the accepted GetStatus stamp is the V1 magic: only that
+    /// stamp's magic/size are proven (live verification was magic/size-level
+    /// on a fanless GB10), so the V2 dword-20/24 geometry must not be read
+    /// into a V1 payload.
+    pub current_level_percent: Option<u32>,
     /// Current PWM duty in percent (status dword 24 Q16.16 × 100 / 65536,
-    /// clamped). Distinct from `current_level_percent`.
-    pub current_pwm_percent: u32,
+    /// clamped). Distinct from `current_level_percent`. `None` on the V1
+    /// GetStatus stamp (unproven payload geometry).
+    pub current_pwm_percent: Option<u32>,
 }
 
 /// Result of a `set_fan_rpm` call (private FanCoolerSetControl NDA 0xEB44E8AA).
@@ -15643,6 +15692,15 @@ fn parse_vfe_var_control(stamp: u32, buf: &[u8]) -> crate::Result<crate::clock::
             )));
         }
     } else {
+        // The small tier reads COUNT@+8 (needs ≥12 bytes) before the
+        // per-entry bounds check below can protect the loop — a truncated
+        // 4..12-byte buffer must refuse here, not panic in read_u32.
+        if buf.len() < layout::COUNT + 4 {
+            return Err(crate::Error::Nvapi(crate::NvapiError::new(
+                sys::Api::NvAPI_GPU_PerfVfeVarGetControl,
+                Status::DataNotFound,
+            )));
+        }
         count = read_u32(buf, layout::COUNT);
         let n = (count as usize).min(layout::MAX_ENTRIES);
         for i in 0..n {
@@ -19117,18 +19175,27 @@ mod fixer_regression_tests {
             ),
         ] {
             let (ctrl, status) = build(stamp, size, 0b11);
-            let infos = parse_private_cooler_info(0b11, &ctrl, &status);
+            let infos = parse_private_cooler_info(0b11, &ctrl, &status, stamp);
             assert_eq!(infos.len(), 2);
             assert_eq!(infos[0].index, 0);
             assert_eq!(infos[0].current, 1499);
-            assert_eq!(infos[0].current_level_percent, 40);
-            assert_eq!(infos[0].current_pwm_percent, 31);
-            assert_eq!(infos[1].index, 1);
-            assert_eq!(infos[1].current, 1501);
-            assert_eq!(infos[1].current_level_percent, 41);
-            assert_eq!(infos[1].current_pwm_percent, 32);
-            // V2 dword25 is not used to override the dword24 PWM reading.
-            assert_ne!(infos[1].current_pwm_percent, q16_16_percent(20414));
+            // dword20/24 geometry is proven for the V2 stamp only; a V1-only
+            // driver must carry None rather than V2 offsets decoded blind.
+            if stamp == NV_GPU_FAN_COOLER_STATUS_MAGIC {
+                assert_eq!(infos[0].current_level_percent, Some(40));
+                assert_eq!(infos[0].current_pwm_percent, Some(31));
+                assert_eq!(infos[1].index, 1);
+                assert_eq!(infos[1].current, 1501);
+                assert_eq!(infos[1].current_level_percent, Some(41));
+                assert_eq!(infos[1].current_pwm_percent, Some(32));
+                // V2 dword25 is not used to override the dword24 PWM reading.
+                assert_ne!(infos[1].current_pwm_percent, Some(q16_16_percent(20414)));
+            } else {
+                assert_eq!(infos[0].current_level_percent, None);
+                assert_eq!(infos[0].current_pwm_percent, None);
+                assert_eq!(infos[1].current_level_percent, None);
+                assert_eq!(infos[1].current_pwm_percent, None);
+            }
         }
 
         // Q16.16 conversion: exact raw*100/65536 (not raw/655), clamped to
@@ -19141,9 +19208,10 @@ mod fixer_regression_tests {
         assert_eq!(q16_16_percent(70000), 100);
         assert_eq!(q16_16_percent(u32::MAX), 100);
 
-        // Sparse mask + values >65536 stay in bounds and clamp.
+        // Sparse mask + values >65536 stay in bounds and clamp (V2 stamp —
+        // the only one whose dword20/24 geometry is proven).
         let mut ctrl = vec![0u8; 0x10AC];
-        let mut status = vec![0u8; NV_GPU_FAN_COOLER_STATUS_V1_SIZE];
+        let mut status = vec![0u8; NV_GPU_FAN_COOLER_STATUS_V2_SIZE];
         let base = 2 * NV_GPU_FAN_COOLER_ENTRY_STRIDE;
         put(&mut ctrl, base + NV_GPU_FAN_COOLER_OFF_TYPE, 2);
         put(&mut ctrl, base + NV_GPU_FAN_COOLER_OFF_MIN_RPM, 1500);
@@ -19151,11 +19219,12 @@ mod fixer_regression_tests {
         put(&mut status, base + NV_GPU_FAN_COOLER_OFF_ST_CURRENT, 3500);
         put(&mut status, base + NV_GPU_FAN_COOLER_OFF_ST_LEVEL, 70000);
         put(&mut status, base + NV_GPU_FAN_COOLER_OFF_ST_PWM, u32::MAX);
-        let infos = parse_private_cooler_info(1 << 2, &ctrl, &status);
+        let infos =
+            parse_private_cooler_info(1 << 2, &ctrl, &status, NV_GPU_FAN_COOLER_STATUS_MAGIC);
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].index, 2);
-        assert_eq!(infos[0].current_level_percent, 100);
-        assert_eq!(infos[0].current_pwm_percent, 100);
+        assert_eq!(infos[0].current_level_percent, Some(100));
+        assert_eq!(infos[0].current_pwm_percent, Some(100));
     }
 
     #[test]

@@ -121,7 +121,14 @@ pub const LEGACY_620_APIS: [Legacy620Api; 4] = [
 ///
 /// Performs only `nvapi_QueryInterface` resolution; callers must validate the
 /// versioned out-struct and safety of the entry before calling the pointer.
+/// The `api` is not checked against [`LEGACY_620_APIS`] (QI works for any
+/// registered ID) — debug builds assert membership so a stray ID fails fast
+/// instead of silently probing an unrelated handler.
 pub fn query_legacy_620_api(api: crate::nvid::Api) -> crate::Result<*mut c_void> {
+    debug_assert!(
+        LEGACY_620_APIS.iter().any(|e| e.api == api),
+        "query_legacy_620_api called with a non-legacy API"
+    );
     crate::nvapi::nvapi_QueryInterface(api.id())
 }
 

@@ -302,8 +302,12 @@ pub const UNWRAPPED_APIS: [UnwrappedApi; UNWRAPPED_TOTAL_COUNT] = [
         api: crate::nvid::Api::NvAPI_DIAG_ModeRestrictInfo,
         family: "DIAG",
         handler_va: 0x7c700,
-        accepted_stamps: "620.70.10: 0x50188 only (0x40188 -9)",
-        rm_cmd: "0x2080A036",
+        // ModeRestrictInfo is a 2-arg DIAG wrapper around RM control 0x26 —
+        // it takes no versioned struct, so it has no accepted stamp. The
+        // "0x50188 / 0x2080A036" pair belongs to
+        // Unknown_2AD3DBAB_PowerMonitorGetStatusV45, not this API.
+        accepted_stamps: "undecoded (no versioned struct; RM 0x26, 12 B internal)",
+        rm_cmd: "0x26",
         kind: UnwrappedKind::RawWrapper,
     },
     UnwrappedApi {
@@ -4322,7 +4326,9 @@ nvapi! {
 
     /// Raw ABI wrapper for `NvAPI_DIAG_ModeRestrictInfo` (ID `0x361bf51c`; family `DIAG`).
     ///
-    /// Audit matrix: handler_va `0x7c700`; accepted_stamps `620.70.10: 0x50188 only (0x40188 -9)`; rm_cmd `0x2080A036`.
+    /// Audit matrix: handler_va `0x7c700`; no versioned struct (the
+    /// `0x50188`/`0x2080A036` stamps belong to
+    /// `Unknown_2AD3DBAB_PowerMonitorGetStatusV45`, not this DIAG API).
     ///
     /// ABI (620.73.04 shim handler `0x7c700`): `(hPhysicalGpu, pInfo)`; RM
     /// control `0x26` (12 B internal) writes bit0 into pInfo dword +4.
