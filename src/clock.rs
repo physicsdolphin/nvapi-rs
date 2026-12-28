@@ -806,12 +806,14 @@ pub struct ClkVfPointPrivate {
     /// extension-presence markers (they are non-zero on Turing type-3
     /// pstate-bin records too). Pstate-bin records route their slot-0 pair
     /// to [`Self::pstate_bin_ext`] and leave these arrays zero. Attribution
-    /// is layout-derived: the roster [XBAR, SYS, MSD, HOST] minus every
-    /// domain that has its own main vf_curve block — Turing (only gpc
-    /// main): XBAR/SYS/MSD/HOST (slot labels unverified on Turing, so the
-    /// fabric relation fails closed); Ampere (xbar main): SYS/MSD/HOST;
-    /// Ada (msd main too): SYS/HOST (live A/B: the 35-distinct 225..1335
-    /// slot is HOST, not MSD). Never a generation table.
+    /// is layout-derived and matches the measured per-generation packing
+    /// since Pascal: roster [XBAR, SYS, MSD, HOST] minus every domain that
+    /// has its own main vf_curve block —
+    /// Turing (only gpc main): XBAR/SYS/MSD/HOST (GPC has no fabric WRITE
+    /// bit, so there are no coupling edges); Ampere (xbar main):
+    /// SYS/MSD/HOST; Ada (msd main too): SYS/HOST (live A/B: the
+    /// 35-distinct 225..1335 slot is HOST, not MSD). Never a generation
+    /// table.
     pub domain_freqs_mhz: [u32; 4],
     /// EXTENDED-section per-domain current voltage (µV), same indexing
     /// and curve-only rule as domain_freqs_mhz (record+0x78+0x10*k).
