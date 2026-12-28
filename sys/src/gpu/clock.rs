@@ -4618,9 +4618,22 @@ pub mod undocumented {
     /// payload@296+4k read returned [type, 0, ...]. The small 70344 tier's
     /// 580 converter `0x5b0d0` writes the type at entry+0 and payload slots
     /// from entry+0x24 (36)..entry+0x89, never at entry+4..35.
+    ///
+    /// Evidence/contract: the small-tier geometry (mask@+4, entries@+72
+    /// stride 148, type@entry+0) was pinned on RTX 4060 Laptop R610.74,
+    /// while both populated payload windows (small entry+0x24, large
+    /// record+0x234) are verified against the **Linux 580** shim handlers
+    /// (`0x5b0d0` / `0x5e670`). The old `type+4` read only ever saw
+    /// never-written zero bytes; the 0x24/0x234 windows are used
+    /// unconditionally with no OS/driver-family gate because no
+    /// contradictory layout evidence exists, and the echoed stamp plus
+    /// per-entry bounds checks remain the validity gate. A build with a
+    /// different payload placement surfaces zero/short dwords, not
+    /// out-of-bounds reads.
     pub mod vfe_var_info {
-        /// live-verified magic (0x112C8) — layout below calibrated against
-        /// THIS tier on 4060L R610.74; larger tiers use different offsets
+        /// live-verified magic (0x112C8) — entry geometry calibrated against
+        /// THIS tier on 4060L R610.74; populated payload offset `PAYLOAD` is
+        /// from the Linux 580 converter `0x5b0d0` (see module doc)
         pub const MAGIC: u32 = 70344;
         /// total struct size for MAGIC
         pub const SIZE: usize = 70344;
@@ -4942,11 +4955,14 @@ pub mod undocumented {
                 .map(|v| v as i32)
         }
 
-        /// First `n` dwords of entry `i` from record start (dword 0 is the
-        /// type tag; the 580-populated payload prefix starts at
-        /// [`vfe_var_info::PAYLOAD`], not dword 1).
+        /// First `n` populated payload dwords of entry `i`, starting at
+        /// [`vfe_var_info::PAYLOAD`] (entry+0x24 on the 580-verified small
+        /// tier). The type tag at entry+0 is exposed separately by
+        /// [`Self::entry_type`]; dword 1..8 are never populated on 580.
         pub fn entry_dwords(&self, i: usize, n: usize) -> Option<Vec<u32>> {
-            let base = vfe_var_info::ENTRIES + vfe_var_info::STRIDE * i;
+            let base = vfe_var_info::ENTRIES
+                .checked_add(vfe_var_info::STRIDE.checked_mul(i)?)?
+                .checked_add(vfe_var_info::PAYLOAD)?;
             (0..n).map(|k| self.u32_at(base + 4 * k)).collect()
         }
     }
@@ -5083,15 +5099,17 @@ pub mod undocumented {
             let base = vfe_var_info::ENTRIES + vfe_var_info::STRIDE * 5;
             put_u32(&mut s.rest, base + vfe_var_info::TYPE, 13);
             put_u32(&mut s.rest, base + vfe_var_info::PAYLOAD, 42);
+            put_u32(&mut s.rest, base + vfe_var_info::PAYLOAD + 4, 43);
+            put_u32(&mut s.rest, base + 4, 0xDEAD_BEEF); // never-written window
             assert_eq!(vfe_var_info::PAYLOAD, 0x24);
             assert_eq!(vfe_var_info::LARGE_PAYLOAD, 0x234);
             assert_eq!(s.mask_bit(21), Some(true));
             assert_eq!(s.mask_bit(22), Some(false));
             assert_eq!(s.mask_bit(vfe_var_info::MAX_ENTRIES), None);
             assert_eq!(s.entry_type(5), Some(13));
-            // entry_dwords reads raw dwords from record start (type at +0);
-            // the populated payload begins at +PAYLOAD, so dword[1] stays 0.
-            assert_eq!(s.entry_dwords(5, 2), Some(vec![13, 0]));
+            // entry_dwords reads the populated payload prefix at +PAYLOAD,
+            // not the type tag at entry+0 or the never-written entry+4 window.
+            assert_eq!(s.entry_dwords(5, 2), Some(vec![42, 43]));
             let payload_off = base + vfe_var_info::PAYLOAD - 4;
             assert_eq!(
                 u32::from_le_bytes(s.rest[payload_off..payload_off + 4].try_into().unwrap()),

@@ -52,7 +52,8 @@ fn r535_stamp_whitelist_probe() {
 
     // ---- GetStatus ladder (IDA whitelist R535: {85016, 158200, 214652, 300164}) ----
     // canonical (300164) needs the 512-bit mask windows seeded; every other
-    // stamp takes the 128B +4 seed.
+    // stamp takes the full 256-byte per-bank mask windows from GetInfo
+    // (seed_status_header; 580 handlers consume +4 and +0xF4304).
     let info_stamp = 83_996u32; // the accepted legacy GetInfo stamp
     let mut info = unsafe {
         let b = Box::<NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_INFO_PRIVATE>::new_zeroed();

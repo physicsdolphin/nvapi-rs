@@ -114,7 +114,7 @@ fn capture_status(
         b.version = NvVersion::with_version(2000388u32);
         b
     };
-    status.rest[..128].copy_from_slice(&info.rest[..128]); // seed masks
+    info.seed_status_header(&mut status); // seed full 256-byte per-bank masks
     let st = unsafe {
         NvAPI_GPU_ClockClkVfPointsGetStatus(*gpu.handle(), ptr::from_mut(&mut *status).cast())
     };

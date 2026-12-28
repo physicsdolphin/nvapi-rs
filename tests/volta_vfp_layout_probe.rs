@@ -112,7 +112,7 @@ fn volta_vfp_layout_probe() {
                 b.version = NvVersion::with_version(status_stamp);
                 b
             };
-            status.rest[..128].copy_from_slice(&info.rest[..128]);
+            info.seed_status_header(&mut status); // full 256-byte per-bank masks
             let st = unsafe {
                 NvAPI_GPU_ClockClkVfPointsGetStatus(
                     *gpu.handle(),
@@ -160,7 +160,7 @@ fn volta_legacy_record_census() {
             NvVersion::with_version(NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_PRIVATE::MAGIC_LEGACY);
         b
     };
-    status.rest[..128].copy_from_slice(&info.rest[..128]);
+    info.seed_status_header(&mut status); // full 256-byte per-bank masks
     let st = unsafe {
         NvAPI_GPU_ClockClkVfPointsGetStatus(*gpu.handle(), core::ptr::from_mut(&mut *status).cast())
     };

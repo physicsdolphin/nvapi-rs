@@ -308,6 +308,9 @@ pub struct GpuStatus {
     pub utilization: Utilizations,
     pub power: BTreeMap<PowerTopologyChannelId, Percentage>,
     /// `(descriptor, celsius)` thermal readings with sub-degree precision.
+    /// A sensor whose GetInfo range was rejected as implausible carries
+    /// `SensorDesc.range == 0..0` (no note field, to keep the serialized/API
+    /// shape stable); inspect raw Q8 bounds through `thermal_channel_info()`.
     pub sensors: Vec<(SensorDesc, f32)>,
     pub coolers: BTreeMap<FanCoolerId, CoolerStatus>,
     pub perf: PerfStatus,
@@ -2865,6 +2868,11 @@ pub struct SensorDesc {
     )]
     pub controller: ThermalController,
     pub target: ThermalTarget,
+    /// Driver-reported GetInfo min/max range. When the raw Q8 bounds fail
+    /// the plausibility gate (e.g. H200 ch6 sentinel [-256, 255] C) this
+    /// collapses to `Range::default()` (0..0) with no per-sensor flag; the
+    /// raw `min_temp`/`max_temp` Q8 fields remain available on
+    /// `ChannelInfo` via `thermal_channel_info()`.
     pub range: Range<Celsius>,
     /// The RTSS ThermChannel channel index this reading comes from. Channel
     /// 0 = GPU_AVG (Core), 1 = GPU_MAX (Hot Spot), etc. — indexed directly by
@@ -2982,7 +2990,9 @@ fn sensor_desc_for_channel(
     // `scaling`), so decode to integer degrees (truncating divide, matching
     // the /256 decode convention) for a sensible display. Implausible/sentinel
     // windows leave `Range::default()` (0..0) unavailable instead of emitting
-    // nonsense, while the raw min/max fields remain on `ChannelInfo`.
+    // nonsense; there is no note/marker field on SensorDesc (kept API/serde
+    // compatible), so the raw Q8 min/max remain on `ChannelInfo` for callers
+    // that need to distinguish "no range" from "rejected range".
     if let Some(c) = info {
         if let Some(range) = decode_channel_range_q8(c.min_temp, c.max_temp) {
             desc.range = range;

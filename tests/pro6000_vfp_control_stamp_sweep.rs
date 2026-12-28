@@ -172,7 +172,7 @@ fn pro6000_vfp_control_cli_sequence_repro() {
                 };
                 eprintln!("  seeded {ctag}: status={:#x}", stc as i32);
                 if stc == 0 {
-                    // masks echoed? bank1 mask @+4 (128B)
+                    // masks echoed? bank1 mask @+4 (256 B per bank)
                     let words: Vec<u32> = (0..8)
                         .map(|i| {
                             u32::from_le_bytes(ctrl.rest[i * 4..i * 4 + 4].try_into().unwrap())

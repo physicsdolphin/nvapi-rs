@@ -1391,10 +1391,14 @@ NvAPI_GPS_GetPM1Available = 0x7a2d309e,
 /// struct (magic 0x432D0 = version 4 | size); the source of the ref tool's
 /// `-pstate` GET "Level[N] P*.Max/P*.Min" table. Layout (byte offsets from the
 /// version dword): valid-pstate bitmask @ 0x88 (dword 34); version @ 0x8C
-/// (dword 35 low byte); a slot table (one pstate_idx per present pstate) base
-/// 0x2114, stride 0x2090; and a freq table indexed BY pstate number with
-/// min_kHz @ 0x22C8 / max_kHz @ 0x22F0, stride 0x9C. See
-/// NV_GPU_PERF_PSTATES_INFO_PRIVATE accessors for the decoded view.
+/// (dword 35 low byte); a slot table base 0x2114, stride 0x2090 indexed by
+/// the ACTUAL mask-bit index (580 handler 0x71720 advances 0x2090 for every
+/// bit, set or clear, writing the pstate number at 0x2114 + bit*0x2090); and
+/// a freq table at min_kHz @ 0x22C8 / max_kHz @ 0x22F0 + bit*0x2090 +
+/// domain*0x9C (also mask-bit indexed, not pstate-number indexed). GB10/GB20B
+/// tables instead carry per-domain records at slot+0x250 stride 0xDC (min
+/// +0x24 / max +0x4C). See NV_GPU_PERF_PSTATES_INFO_PRIVATE accessors for the
+/// decoded view.
 /// YOFOO alias: `NvAPI_GPU_PerfPstatesGetInfo` (same ID 0x7b30ae0d; name kept as RE'd above).
 NvAPI_GPU_PerfPstatesGetInfoPrivate = 0x7b30ae0d,
 /// `NvAPI_Diag_GetGC6DebugInfo` — aggregator sub-call (used by pollCtac @0x14002c990)
@@ -1539,8 +1543,9 @@ NvAPI_GPU_PerfPerfCfTopologyGetStatus = 0x3b421ef9,
 ///
 /// Live rail voltages (the reading melonVolt "intentionally does not display"):
 /// `fn(hGPU, ctrl_struct)` — 2760 B version 0x10AC8 (68296; NOT the 6220 B rail V2), with
-/// mask u32 @+4 + dense 84-byte-stride entries seeded (type u32 @entry+72 from the rail
-/// builder, same as GetControl). Out: per-rail type + 6×u32 @+76.. — LIVE-VERIFIED 610.74
+/// mask u32 @+4 + MASK-BIT-INDEXED 84-byte-stride entries (slot base = 84 * rail_bit;
+/// 580 handler 0x15ea0) seeded from the rail builder (type u32 @entry+72, same as
+/// GetControl). Out: per-rail type + 6×u32 @+76.. — LIVE-VERIFIED 610.74
 /// RTX 4060 Laptop rail0: [630000, 1005000, 0, 1200000, 1005000, 630000] µV (0.63 V current,
 /// 1.005 V target/limit, 1.2 V cap).
 NvAPI_GPU_VoltVoltRailsGetStatus = 0x5d0634ee,
@@ -1966,8 +1971,9 @@ Unknown_7B9681DA = 0x7b9681da,
     NvAPI_GPU_SetPMGRVoltageRequestArbiterValues = 0x9c4bb8d0,
     /// melonVolt's "getter": `fn(hGPU, ctrl_struct)` — control-object GET. Ctrl struct
     /// V2 version 0x20AC8 = 2760 B (V1 0x10AC8 accepted, same size). In: mask u32 @+4 +
-    /// dense per-rail entries at 84-byte stride, seed/type u32 @entry+72 copied from the
-    /// rail-builder entry (+192*bit+76). Out: type validated @+72, then SIX u32 filled
+    /// MASK-BIT-INDEXED per-rail entries at 84-byte stride (slot base = 84 * rail_bit;
+    /// 580 handler 0x17590), seed/type u32 @entry+72 copied from the rail-builder entry
+    /// (+192*bit+76). Out: type validated @+72, then SIX u32 filled
     /// @+76..+100 (spanning past the 84-byte slot stride — driver copies exactly these).
     /// RM layer: escape 0x07000191, ctrl cmd 0x2080A613. LIVE-VERIFIED 610.74 RTX 4060
     /// Laptop: rail0 control entry type=0 (no offset control on Ada mobile), values 0.

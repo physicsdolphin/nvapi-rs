@@ -899,20 +899,27 @@ nvapi! {
 // NvAPI_GPU_PerfPerfLimitsSetControl (0x8159B63F)
 // ---------------------------------------------------------------------------
 
-opaque_tier! {
+opaque_default_tier! {
     /// Opaque V1 perf-limits set-control params (stamp `0x14EF8`, 20216 B).
+    /// Matches the sibling `PerfPerfLimitsGetControl/GetInfo/GetStatus` V1
+    /// defaults and the 580-accepted V1 stamp family (`0x14EF8`); 621.40
+    /// accepts V1 and V2, while the 580 handler rejects the V2 stamp with
+    /// `-9`. The unversioned alias and `Default` are pinned here for
+    /// compatibility with both drivers.
     NV_GPU_PERF_LIMITS_SET_CONTROL_V1,
     NV_GPU_PERF_LIMITS_SET_CONTROL_V1_STAMP,
+    NV_GPU_PERF_LIMITS_SET_CONTROL,
     1,
     0x4EF8,
     0x0001_4EF8
 }
 
-opaque_default_tier! {
+opaque_tier! {
     /// Opaque V2 perf-limits set-control params (stamp `0xE60B0`, 24752 B).
+    /// Accepted by 621.40; 580 rejects it with `-9`. Available as an explicit
+    /// tier struct/constant only.
     NV_GPU_PERF_LIMITS_SET_CONTROL_V2,
     NV_GPU_PERF_LIMITS_SET_CONTROL_V2_STAMP,
-    NV_GPU_PERF_LIMITS_SET_CONTROL,
     14,
     0x60B0,
     0x000E_60B0
@@ -925,8 +932,13 @@ nvapi! {
     ///
     /// 621.40 audit: handler VA `0x1802AA330`; caller-struct version gate at +0
     /// (`0x1802AA50C`/`0x1802AA513`) accepts stamps `0x14EF8` (V1, 0x4EF8 B)
-    /// and `0xE60B0` (V2, 0x60B0 B), mismatch `-9`. Layout beyond the stamped
-    /// size is opaque. Mutating surface.
+    /// and `0xE60B0` (V2, 0x60B0 B), mismatch `-9`.
+    /// Linux 580 audit: the sibling PerfPerfLimits Get* handlers accept ONLY
+    /// their V1 stamps and reject V2 with `-9`; SetControl's V1 stamp shares
+    /// the V1 `0x14EF8` layout with GetControl, so the unversioned alias /
+    /// `Default` are pinned to V1 just like the Get* wrappers. Explicit V1/V2
+    /// structs and constants remain available for 621.40 callers.
+    /// Layout beyond the stamped size is opaque. Mutating surface.
     ///
     /// Raw NVAPI ABI entry point: caller must ensure NVAPI is initialized,
     /// `hPhysicalGpu` (when present) is a valid handle, every pointer is valid
@@ -1806,8 +1818,8 @@ mod perf_b_typed_tests {
         );
         assert_default_alias!(
             NV_GPU_PERF_LIMITS_SET_CONTROL,
-            NV_GPU_PERF_LIMITS_SET_CONTROL_V2_STAMP,
-            0x60B0
+            NV_GPU_PERF_LIMITS_SET_CONTROL_V1_STAMP,
+            0x4EF8
         );
         // Stale/incorrect internal constants must not be accepted stamps.
         assert_ne!(NV_GPU_PERF_LIMITS_GET_INFO_V1_STAMP, 0x0001_2308);

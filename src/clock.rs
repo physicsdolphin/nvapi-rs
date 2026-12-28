@@ -650,7 +650,8 @@ pub struct VfeVarInfo {
     pub stamp: u32,
     /// false when the tier's entry offsets are unmodeled
     pub entries_decoded: bool,
-    /// indices with mask bit set (0..255)
+    /// indices with mask bit set within the modeled entry range
+    /// (`0..MAX_ENTRIES`, i.e. 0..=254; bit 255 is out of range)
     pub mask_bits: Vec<u32>,
     pub entries: Vec<VfeVarInfoEntry>,
 }
@@ -1729,13 +1730,16 @@ impl<T: Default + PartialEq> VfpEntry<T> {
 /// table for inspection but must not drive derived `vfp_limits` ranges.
 pub(crate) const PUBLIC_VFP_MAX_PLAUSIBLE_VOLTAGE_UV: u32 = 2_000_000;
 
-/// True when any populated plane of a public VFP entry carries an
-/// implausible/placeholder voltage (> 2 V). Only range derivation consults
-/// this; the raw point records themselves are never dropped or edited.
-pub(crate) fn vfp_entry_voltage_malformed<K>(e: &VfpEntry<K>) -> bool {
+/// True when any populated (nonzero-frequency) plane of a public VFP entry
+/// carries an implausible/placeholder voltage (> 2 V). A zero-frequency
+/// default/overclocked plane may retain stale voltage payload and is not
+/// treated as malformed. Only range derivation consults this; the raw point
+/// records themselves are never dropped or edited.
+pub(crate) fn vfp_entry_voltage_malformed<K: Default + PartialEq>(e: &VfpEntry<K>) -> bool {
+    let zero = K::default();
     [&e.current, &e.default, &e.overclocked]
         .into_iter()
-        .any(|p| p.voltage.0 > PUBLIC_VFP_MAX_PLAUSIBLE_VOLTAGE_UV)
+        .any(|p| p.frequency != zero && p.voltage.0 > PUBLIC_VFP_MAX_PLAUSIBLE_VOLTAGE_UV)
 }
 
 impl<T: Default> From<VfPoint<T>> for VfpEntry<T> {
@@ -1809,8 +1813,20 @@ impl RawConversion for power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINT_STA
 const PUBLIC_VFP_MAX_FREQ_KHZ: u32 = 10_000_000;
 const PUBLIC_VFP_MAX_FREQ_MHZ: u32 = 10_000;
 
+/// Per-entry plausibility for the driver's default/overclocked planes: only
+/// exact integer-MHz U16.16 values are trusted there, because the 580 shim's
+/// signed-overflow scaling corrupts the overclocked copy into arbitrary bit
+/// patterns (the current plane is converted via table-level detection below).
 fn public_vfp_q16_freq_plausible(raw: u32) -> bool {
     raw != 0 && raw & 0xffff == 0 && (1..=PUBLIC_VFP_MAX_FREQ_MHZ).contains(&(raw >> 16))
+}
+
+/// Table-level Q16 predicate: accepts fractional-MHz U16.16 values (nonzero
+/// low 16 bits) as long as the integer-MHz field is in range. The detector's
+/// `max_raw > PUBLIC_VFP_MAX_FREQ_KHZ` gate is what separates this from normal
+/// kHz tables.
+fn public_vfp_q16_freq_in_range(raw: u32) -> bool {
+    raw != 0 && (1..=PUBLIC_VFP_MAX_FREQ_MHZ).contains(&(raw >> 16))
 }
 
 fn public_vfp_q16_to_khz(raw: u32) -> u32 {
@@ -1826,10 +1842,15 @@ fn public_vfp_q16_to_khz(raw: u32) -> u32 {
 /// corrupting `point_overclocked.freq_kHz`.
 ///
 /// A normal table reports kHz values (e.g. 2_100_000) with arbitrary low
-/// 16 bits. The Hopper signature is every masked nonzero current frequency
-/// being an exact integer-MHz Q16.16 value and the max raw value exceeding
+/// 16 bits and never exceeds the plausible kHz ceiling. The Hopper signature
+/// is every masked nonzero current frequency having an in-range integer-MHz
+/// Q16 field (fractional low 16 bits allowed) while the max raw value exceeds
 /// the plausible kHz ceiling. Table-level detection avoids misdecoding an
 /// isolated coincidence on other drivers.
+///
+/// Limitation: a Q16.16 table whose highest frequency is below ~152.6 MHz
+/// (raw <= `PUBLIC_VFP_MAX_FREQ_KHZ`) is indistinguishable from normal kHz
+/// and still decodes as kHz.
 pub(crate) fn public_vfp_status_q16_mhz(
     raw: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3,
     info: &VfpInfo,
@@ -1842,7 +1863,7 @@ pub(crate) fn public_vfp_status_q16_mhz(
             if f == 0 {
                 continue;
             }
-            if !public_vfp_q16_freq_plausible(f) {
+            if !public_vfp_q16_freq_in_range(f) {
                 return false;
             }
             saw = true;
@@ -1850,6 +1871,42 @@ pub(crate) fn public_vfp_status_q16_mhz(
         }
     }
     saw && max_raw > PUBLIC_VFP_MAX_FREQ_KHZ
+}
+
+/// Detect a corrupted public-VFP V1 table before decoding. Linux 580
+/// Hopper returns U16.16 MHz from RM, and its V1 converter (`sub_2A030`)
+/// copies the shim-corrupted overclocked pair into V1 freq/volt, so the V1
+/// table cannot recover the curve. Fail closed when any masked nonzero raw
+/// frequency exceeds the plausible kHz ceiling (covers both Q16 values and
+/// overflow-corrupted copies above it), or when a multi-point table matches
+/// the exact integer-MHz Q16 pattern (every nonzero entry exact Q16) even
+/// below the ceiling; normal kHz V1 tables are untouched. Returns the
+/// offending raw frequency.
+fn public_vfp_v1_corrupted_raw(
+    raw: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1,
+    info: &VfpInfo,
+) -> Option<u32> {
+    let mut nonzero = 0usize;
+    let mut all_exact_q16 = true;
+    let mut max_raw = 0u32;
+    for d in &info.domains.domains {
+        for (_, p) in info.index(d.domain, &raw.entries[..]) {
+            let f = p.freq_kHz;
+            if f == 0 {
+                continue;
+            }
+            nonzero += 1;
+            max_raw = max_raw.max(f);
+            if f > PUBLIC_VFP_MAX_FREQ_KHZ {
+                return Some(f);
+            }
+            all_exact_q16 &= public_vfp_q16_freq_plausible(f);
+        }
+    }
+    if nonzero >= 2 && all_exact_q16 {
+        return Some(max_raw);
+    }
+    None
 }
 
 /// Convert one Hopper/580 Q16.16-MHz V3 record. Driver-reported point
@@ -1933,10 +1990,20 @@ impl VfpCurve {
         })
     }
 
+    /// Decode a public-VFP V1 status table (current-only 28-byte entries).
+    /// Fails closed when the raw frequencies carry the Q16.16 / corrupted
+    /// signature (see [`public_vfp_v1_corrupted_raw`]): on Linux 580 Hopper
+    /// the V1 converter copies the corrupted overclocked pair and cannot
+    /// recover the curve. Normal kHz V1 tables decode unchanged.
     pub fn from_raw_v1(
         raw: &power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1,
         info: &VfpInfo,
     ) -> crate::Result<Self> {
+        if let Some(bad) = public_vfp_v1_corrupted_raw(raw, info) {
+            return Err(crate::Error::ArgumentRange(sys::ArgumentRangeError::new(
+                i64::from(bad),
+            )));
+        }
         Ok(Self {
             points: info
                 .domains
@@ -1977,6 +2044,8 @@ impl VfpCurve {
     /// this helper exists for callers that already hold both raw buffers.
     /// V1 entries are 28-byte {clock_type@+0, freq_kHz@+4, voltage_uV@+8}
     /// — current-only; clock_type doubles as the region tag (0=core/1=mem).
+    /// `from_raw_v1` fails closed on the 580 Hopper Q16.16/corrupted
+    /// signature rather than returning misdecoded garbage.
     pub fn from_raw_versioned(
         v3: Option<&power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS>,
         v1: Option<&power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1>,
@@ -2424,10 +2493,16 @@ pub struct PerfStatus {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub active: Option<PerfFlags>,
-    /// Raw nanoseconds counter from the status params (semantics unconfirmed).
+    /// Raw nanoseconds counter from the status params. Observed on Linux 580
+    /// H200 and Windows 621.01 as a wall-clock Unix-epoch nanosecond timestamp
+    /// (the CLI labels the raw value `unix_epoch`); kept raw because the
+    /// exact driver contract is not specified (a driver could expose a
+    /// different clock domain).
     #[cfg_attr(feature = "serde", serde(default))]
     pub timer_ns: u64,
-    /// Per-policy nanosecond timers (raw; unconfirmed companion fields).
+    /// Per-policy nanosecond timers (raw). Observed on Linux 580 H200 as host
+    /// boot-uptime nanosecond counters (CLI labels them `boot_uptime`); the
+    /// exact per-entry semantics remain unconfirmed, so values stay raw.
     #[cfg_attr(feature = "serde", serde(default))]
     pub policy_timers_ns: [u64; 3],
 }
@@ -3216,5 +3291,136 @@ mod vfp_q16_tests {
             .expect("point");
         assert_eq!(p.current.frequency, Kilohertz(1_980_000));
         assert_eq!(p.current.voltage, Microvolts(900_000));
+    }
+
+    #[test]
+    fn fractional_q16_public_vfp_is_normalized_to_khz() {
+        let mut raw: NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3 = unsafe { std::mem::zeroed() };
+        raw.version = NvVersion::with_version(0x35b0c);
+        raw.mask.set_bit(0);
+        raw.mask.set_bit(1);
+        raw.entries[0].clock_type = 1;
+        raw.entries[0].point.freq_kHz = 0x00d2_8000; // 210.5 MHz as U16.16
+        raw.entries[1].clock_type = 1;
+        raw.entries[1].point.freq_kHz = 0x0159_4000; // 345.25 MHz as U16.16
+        let info = test_info(raw.mask);
+        assert!(crate::clock::public_vfp_status_q16_mhz(&raw, &info));
+        let curve = VfpCurve::from_raw_v3(&raw, &info).expect("decode");
+        let gfx = curve
+            .points
+            .get(&ClockDomain::Graphics)
+            .expect("graphics domain");
+        let find = |idx: usize| {
+            gfx.iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, e)| *e)
+                .expect("point")
+        };
+        assert_eq!(find(0).current.frequency, Kilohertz(210_500));
+        assert_eq!(find(1).current.frequency, Kilohertz(345_250));
+    }
+
+    #[test]
+    fn low_max_q16_table_stays_ambiguous_and_decodes_as_khz() {
+        // A Q16 table whose max frequency is below ~152.6 MHz never exceeds
+        // the kHz ceiling, so detection deliberately leaves it alone. This
+        // pins the documented limitation (100 MHz Q16 = 6_553_600).
+        let mut raw: NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V3 = unsafe { std::mem::zeroed() };
+        raw.version = NvVersion::with_version(0x35b0c);
+        raw.mask.set_bit(0);
+        raw.entries[0].clock_type = 1;
+        raw.entries[0].point.freq_kHz = 100u32 << 16;
+        let info = test_info(raw.mask);
+        assert!(!crate::clock::public_vfp_status_q16_mhz(&raw, &info));
+        let curve = VfpCurve::from_raw_v3(&raw, &info).expect("decode");
+        let p = curve
+            .points
+            .get(&ClockDomain::Graphics)
+            .and_then(|v| v.first())
+            .map(|(_, e)| *e)
+            .expect("point");
+        assert_eq!(p.current.frequency, Kilohertz(6_553_600));
+    }
+
+    #[test]
+    fn v1_public_vfp_corrupted_q16_fails_closed_and_khz_still_works() {
+        use crate::sys::gpu::power::undocumented::NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1;
+        let mut raw: NV_GPU_CLOCK_CLIENT_CLK_VF_POINTS_STATUS_V1 = unsafe { std::mem::zeroed() };
+        raw.version = NvVersion::with_version(0x21c28);
+        raw.mask.set_bit(0);
+        raw.mask.set_bit(1);
+        raw.entries[0].clock_type = 1;
+        raw.entries[0].freq_kHz = 1_800_000;
+        raw.entries[0].voltage_uV = 800_000;
+        raw.entries[1].clock_type = 0;
+        raw.entries[1].freq_kHz = 2_100_000;
+        raw.entries[1].voltage_uV = 900_000;
+        let info = test_info(raw.mask);
+        let curve = VfpCurve::from_raw_v1(&raw, &info).expect("normal kHz V1 table");
+        let gfx = curve
+            .points
+            .get(&ClockDomain::Graphics)
+            .expect("graphics domain");
+        assert_eq!(gfx.len(), 2);
+        assert_eq!(gfx[0].1.current.frequency, Kilohertz(1_800_000));
+        assert_eq!(gfx[1].1.point_type, crate::clock::VfPointType::Prog);
+        assert_eq!(gfx[1].1.current.frequency, Kilohertz(2_100_000));
+
+        // 210 MHz as U16.16 = 13_762_560 (above the 10 GHz kHz ceiling):
+        // 580's V1 converter copies the corrupted overclocked pair, so the
+        // V1 path must fail closed instead of misdecoding it as 13.7 GHz.
+        raw.entries[0].freq_kHz = 0x00d2_0000;
+        assert!(matches!(
+            VfpCurve::from_raw_v1(&raw, &info),
+            Err(crate::Error::ArgumentRange(_))
+        ));
+        // Fractional Q16 is caught by the same ceiling gate.
+        raw.entries[0].freq_kHz = 0x00d2_8000;
+        assert!(matches!(
+            VfpCurve::from_raw_v1(&raw, &info),
+            Err(crate::Error::ArgumentRange(_))
+        ));
+        assert!(matches!(
+            VfpCurve::from_raw_versioned(None, Some(&raw), &info),
+            Err(crate::Error::ArgumentRange(_))
+        ));
+        // Multi-point exact integer-MHz Q16 below the ceiling (100/120 MHz)
+        // is still caught by the table-level Q16 pattern check.
+        raw.entries[0].freq_kHz = 100u32 << 16;
+        raw.entries[1].freq_kHz = 120u32 << 16;
+        assert!(matches!(
+            VfpCurve::from_raw_v1(&raw, &info),
+            Err(crate::Error::ArgumentRange(_))
+        ));
+    }
+
+    #[test]
+    fn vfp_entry_voltage_malformed_ignores_unpopulated_planes() {
+        use crate::clock::{VfPoint, VfPointType, VfpEntry, vfp_entry_voltage_malformed};
+        let stale = 0x00B4_00C3;
+        let entry = VfpEntry::<Kilohertz> {
+            point_type: VfPointType::Prog,
+            current: VfPoint {
+                frequency: Kilohertz(210_000),
+                voltage: Microvolts(800_000),
+            },
+            default: VfPoint {
+                frequency: Kilohertz(0),
+                voltage: Microvolts(stale),
+            },
+            overclocked: VfPoint {
+                frequency: Kilohertz(0),
+                voltage: Microvolts(stale),
+            },
+        };
+        assert!(!vfp_entry_voltage_malformed(&entry));
+        let bad = VfpEntry {
+            current: VfPoint {
+                frequency: Kilohertz(210_000),
+                voltage: Microvolts(stale),
+            },
+            ..entry
+        };
+        assert!(vfp_entry_voltage_malformed(&bad));
     }
 }

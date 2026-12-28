@@ -70,15 +70,14 @@ fn ctrl_get(
     // seed version + mask + per-entry type bytes directly in the byte buffer
     buf[0..4].copy_from_slice(&stamp.to_le_bytes());
     buf[4..8].copy_from_slice(&info.rail_mask.to_le_bytes());
-    let mut dense = 0usize;
     for bit in 0..32u32 {
         if info.rail_mask & (1 << bit) == 0 {
             continue;
         }
         let typ = info.rail_type(bit).unwrap_or(0).to_le_bytes();
-        let base = ctrl_entry::STRIDE * dense + ctrl_entry::TYPE;
+        // Bit-indexed 84-B slots: base = 84 * rail_bit (580 handlers).
+        let base = ctrl_entry::STRIDE * bit as usize + ctrl_entry::TYPE;
         buf[base..base + 4].copy_from_slice(&typ);
-        dense += 1;
     }
     let st = unsafe { NvAPI_GPU_VoltVoltRailsGetControl(handle, buf.as_mut_ptr().cast()) };
     CtrlBuf {
@@ -279,23 +278,19 @@ fn volt_rails_blackwell_write_probe() {
     // C: per-rail single-slot +step diff write (slot 0 only — the wired offset)
     let mut c_arm = Vec::new();
     let mut d_arm = Vec::new();
-    let dense_count = rail_mask.count_ones() as usize;
-    for dense in 0..dense_count {
-        let bit = (0..32u32)
-            .filter(|b| rail_mask & (1 << b) != 0)
-            .nth(dense)
-            .unwrap();
+    for bit in (0..32u32).filter(|b| rail_mask & (1 << b) != 0) {
         let snap = ctrl_get(handle, &info, stamp, size);
         assert_eq!(snap.status, 0, "snapshot GET failed");
         let snap_bytes = snap.bytes.clone();
 
-        // values[] rest-relative base for this dense entry
-        let val_off = |slot: usize| ctrl_entry::STRIDE * dense + ctrl_entry::VALUES - 8 + slot * 4;
+        // values[] rest-relative base for this bit-indexed entry
+        let val_off =
+            |slot: usize| ctrl_entry::STRIDE * bit as usize + ctrl_entry::VALUES - 8 + slot * 4;
         let old0 = get_u32(&snap_bytes, val_off(0));
         let perturbed = (old0 as i32).wrapping_add(step as i32) as u32;
 
         // --- C: slot 0 += step ---
-        println!("--- C rail{bit} (dense{dense}) slot0: {old0} -> {perturbed} (stamp {tag}) ---");
+        println!("--- C rail{bit} (mask bit {bit}) slot0: {old0} -> {perturbed} (stamp {tag}) ---");
         let mut patched = snap_bytes.clone();
         set_u32(&mut patched, val_off(0), perturbed);
         let st_set = ctrl_set(handle, &patched);
@@ -380,9 +375,10 @@ fn volt_rails_blackwell_write_probe() {
         }
     }
 
-    // --- F: V2-stamp (0x20AC8) slot0 payload write on dense0 — mVolt+ drives
-    // V2 while the C arm above picked the first accepted stamp (V1 here); this
-    // closes the "V1 vs V2 SET behaves differently" question.
+    // --- F: V2-stamp (0x20AC8) slot0 payload write on the first set rail
+    // bit — mVolt+ drives V2 while the C arm above picked the first accepted
+    // stamp (V1 here); this closes the "V1 vs V2 SET behaves differently"
+    // question.
     // --- G: control buffer +8 channel — mVolt+ 0.50.13's boost write
     // (sub_1402085C0 pattern: cached block copy + buf[8] = percent + SET) and
     // the field READ BACK 100 on this machine while target wall sat at the
@@ -394,7 +390,7 @@ fn volt_rails_blackwell_write_probe() {
     let mut g_arm = Vec::new();
     if snap2.status == 0 {
         let bit0 = (0..32u32).find(|b| rail_mask & (1 << b) != 0).unwrap_or(0);
-        let off0 = ctrl_entry::STRIDE * 0 + ctrl_entry::VALUES - 8; // dense0 slot0 rest offset = 68
+        let off0 = ctrl_entry::STRIDE * bit0 as usize + ctrl_entry::VALUES - 8; // bit-indexed slot0
 
         // F: slot0 += step under the V2 stamp
         let old0 = get_u32(&snap2.bytes, off0);

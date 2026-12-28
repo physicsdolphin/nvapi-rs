@@ -102,9 +102,9 @@ fn private_vfp_probe() {
             b
         };
         if seed {
-            // copy +4..+132 from info_old (R610 MASK1 region) as the seed
-            let src = &info_old.rest[..128];
-            status.rest[..128].copy_from_slice(src);
+            // seed the full 256-byte per-bank mask windows from info_old
+            // (580 handlers consume +4 and +0xF4304, not the old 128B seed)
+            info_old.seed_status_header(&mut status);
         }
         let st = unsafe {
             NvAPI_GPU_ClockClkVfPointsGetStatus(

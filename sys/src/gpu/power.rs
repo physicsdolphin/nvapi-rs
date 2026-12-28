@@ -74,10 +74,12 @@ pub mod undocumented {
     //
     // Layout (opaque beyond the documented header; accessors use byte offsets):
     //   rail-info entries: 192-byte stride indexed by rail BIT, type u32 @+76
-    //   ctrl/status entries: 84-byte stride indexed DENSELY (set bits only),
-    //     seed/type u32 @+72 seeded from rail entry +192*bit+76, then SIX u32
-    //     @+76..+100 which SPAN PAST the slot stride — the driver's own getter
-    //     copies exactly those six.
+    //   ctrl/status entries: 84-byte stride indexed by rail MASK BIT
+    //     (slot base = 84 * bit; 580 handlers 0x17590/0x15ea0/0x14650 use the
+    //     bit index directly, never a dense popcount), seed/type u32 @+72
+    //     seeded from rail entry +192*bit+76, then SIX u32 @+76..+100 which
+    //     SPAN PAST the slot stride — the driver's own getter copies exactly
+    //     those six.
     // RM layer (full marshal RE, docs/reverse-engineering/nvapi/
     // voltrails-family-full-layout-r610.md): escape 0x07000191 through
     // sub_180389320 with a 500,008-byte (0x7A118) request buffer
@@ -295,9 +297,13 @@ pub mod undocumented {
         /// where the V2 stamp ((2<<16)|6220) is rejected with
         /// IncompatibleStructVersion. V1 uses the 84-B bit-indexed rail
         /// descriptor layout (class/type @+76, uvA @+84, uvB @+112; 580
-        /// converter 0x14650), NOT V2's 192-B stride — the header also
-        /// differs: V1 carries NO rail mask (single fixed rail; entry 0 live
-        /// on V100 with type=1).
+        /// converter 0x14650), NOT V2's 192-B stride.
+        ///
+        /// V1 rail mask: live V100 leaves the header +4 dword zero (single
+        /// rail; entry 0 populated with type=1), which callers normalize to
+        /// bit 0 only when slot 0 is populated. When a V1 driver reports a
+        /// nonzero mask at +4 it is honored bit-indexed (`84 * bit`), same
+        /// as the 580 V1 converter; there is no dense-indexed V1 layout.
         pub const MAGIC_V1: u32 = 0x10ACC;
 
         /// Type discriminator of the rail entry for `bit` (u32 @+192*bit+76).

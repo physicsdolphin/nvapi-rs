@@ -1,6 +1,6 @@
 // Raw dword dump of the VoltVoltRails family (GetInfo/GetControl/GetStatus)
 // on the live GPU — find undecoded fields beyond the known
-// type@+72 / values@+76 dense-entry map.
+// type@+72 / values@+76 mask-bit-indexed entry map (slot base = 84 * bit).
 //
 // Run: cargo test -p nvapi --test volt_rails_raw_dump -- --nocapture --ignored
 
